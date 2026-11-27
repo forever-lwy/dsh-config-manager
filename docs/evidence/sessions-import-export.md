@@ -72,3 +72,45 @@
 ## 插件内置技能（source='bundled'）不能备份，导入侧也要拦
 
 - **插件内置技能（source='bundled'）不能备份，导入侧也要拦**（issue #102，2026-10）：`ctx.skills.list()` 合并了**插件 registerProvider 注册的技能**与 `$DSH_HOME/skills` 磁盘技能，但技能端口**只暴露 `SKILL.md` 正文**，插件技能目录里的 `scripts/`、资源文件读不到 ⇒ 把 `source==='bundled'` 的条目按「磁盘技能」写进备份，副本必然残缺（真机：磁盘 20 个技能导出成 21 个 / 228 文件，多出的那个是 `@deepseek-ai/dsh-sandbox-windows-acl` 的 `diagnose-windows-sandbox-acl`，没有 `scripts/`）。三条边界：① 判据只有一个导出函数 `isMigratableSkillSource(source?: string)`（`src/adapters/skills.ts`）—— **只有 `'bundled'` 不可迁移，`undefined` 必须放行**（旧宿主不报 `source`，一律拦会让旧宿主一个技能都备份不到）；② 导出侧在 `listRelPaths()` 的服务合并循环里跳过（`onDisk.has(rel)` 只说明「同路径有磁盘文件」，不说明条目可迁移）；③ 导入侧 `SkillsAdapter.analyzeImport` 覆写：一次性 `ctx.target.skills.list()` 建 Set（**不要逐文件查**: 计划项数 × list 是 O(n²)），命中的计划项改成 `Skip` + `adapter.skillBundledSkipped` 说明，**旧备份里的残缺影子因此不再写进 `$DSH_HOME/skills`**（此前影子与插件自带版本同 rank 抢生效，取决于 provider 注册顺序）。**不要在宿主 façade（`toSkillSummaryView`）过滤 `bundled`** —— 端口语义是「有哪些技能」，过滤会污染未来消费者。
+
+## 会话附件的引用面 = 会话日志里的 `"attachmentId":"sha256:<hex>"`
+
+- **附件分区的收集面由引用决定，不由目录决定**（P1，2026-11-21 真机量化）：`~/.dsh/attachments` 全库 **233 MB = 1374 个对象（228.4 MB）+ request-images 1.5 MB + tmp 0**，而本机 336 个会话日志只引用 **595 个 id**，物理存在且被引用 **590 个 / 159.9 MB**，**68.4 MB（约 30%）是从未被任何对话引用的孤儿**。所以「整目录搬」= 每次备份多背 30% 垃圾，还把这些孤儿带到目标机。判据只有一条正则：`"attachmentId"\s*:\s*"sha256:[a-f0-9]{64}"`（`src/utils/attachment-refs.ts`）；**不能**用裸 `/sha256:[a-f0-9]{64}/` —— 会话里粘贴的源码会命中 `x-oss-content-sha256` 这类文本，实测会误收。图片与文件附件同一 id 形状（`@deepseek-ai/dsh-attachment-local` 的 `FILE_ID_PATTERN`），物理布局三种（`v1/objects/<2>/<sha>`、`v1/file-objects/<2>/<sha>`、`v1/files/<2>/<sha>/<name>`）用「路径里首个 64 位 hex 段」反推 id 即可，不硬编码深度。**降级方向只有一个：宁可多带，不可静默丢图** —— zstd 不可用 / 日志读失败 / 帧头坏（有魔数解不开）一律退回整库并告警，绝不当作「零引用」；只有 `includeItems.sessions=[]`（用户明确一条会话都不要）才产出空集。适配器必须挂在 `sessions` **之后**（`src/adapters/index.ts`），顺序反了会静默当成未收窄全集。
+
+## 导入前逐条比对：六态，且 cwd 必须先归一
+
+- **同名会话必须先比对再覆盖**（P3，2026-11-21）：本插件是**备份恢复**口径（以包为准覆盖），所以「导入会把本机新消息冲掉」这件事必须在点执行之前就报数。六态：`new`（本机无同名会话）/ `identical`（含只差 bookkeeping 行）/ `packAhead` / `localAhead`（本机是包的超集 → **导入会覆盖掉本机多出的 N 条**）/ `diverged` / `unreadable`（本机那份读不出，不猜）。**事件行比对前必须做两件归一**：① JSON 键排序（同一条消息的键序在不同 DSH 版本可能不同）；② **键名为 `cwd` 的值一律归一成 `<cwd>`** —— 包内首帧 cwd 是导出机路径、导入会按映射改写（`SessionsAdapter.finalizeApply` 只改首帧），不归一的话**任何跨机恢复都会误判 diverged**。bookkeeping 行（`session-log-*` 前缀与 `session/end-seed`）不参与判等，前缀一致但尾部全是它 → `identical`。**解不出就不出结论**：包内日志解不开 → 计入 `skipped`（报告必须写「另有 N 条未比对」），本机目录在但没有可配对日志 → `unreadable`，只有「目录形态都探不到」才是 `new`。附件缺口在同一趟解码里收集（`attachmentsReferenced` / `attachmentsMissing`），再由 analyzer 与包内 `attachments` 分区对账 —— **缺口数不能因比对预算被截断而少报**。
+
+## 归档集与工作区顺序托管给宿主，缺能力只告警
+
+- **归档状态与显示顺序都随备份恢复，但两者都不是「记录上的字段」**（P2，2026-11-21，宿主 0.1.0-rc.8 实查）：归档集是**注册表级** `workspaceRegistry.archivedSessionIds`（`node_modules/@deepseek-ai/dsh-workspace/lib/types/index.d.ts:116`）+ `archiveSession()`；显示顺序是 `workspaceIds` 的权威序，客户端只能用 `insertBefore(id, beforeId)` 逐对还原（`registry.list()` 的顺序即导出顺序）。**该版本（0.1.0-rc.8）宿主没有 pin/unpin**（全树 grep `pinnedSessionIds|pinSession` 零命中），当时的结论是置顶不做、也不写进包里冒充支持；0.2.2-rc.5 补上了 `pinnedSessionIds` / `pinSession` / `unpinSession`，本轮已按同一托管口径支持（见下节「置顶」）。三条硬口径：① 归档集导出时**按被选中工作区声明的 sessionIds 收窄**（全局归档集若带上未勾选工作区的会话，导入会去动本机不该被碰的会话）；② 包里**缺** `archivedSessionIds` = 老包，导入侧**绝不做任何归档动作**，绝不「对齐成空集」反归档；③ 宿主没暴露能力时只产一条 warning（`host.workspaceArchiveUnavailable`），不阻断导入、不谎报成功。
+
+## 置顶随备份恢复：倒序置顶、归档优先（2026-11-21，宿主 0.2.2-rc.5 实查）
+
+- **宿主侧事实**（`D:\Apps\DSH\resources\app\dsh\node_modules\@deepseek-ai\dsh-workspace`，版本 `0.2.2-rc.5`）：`get pinnedSessionIds()` 在 `src/index.ts:439`（`spec.ts:52-63` 声明为 **registry-global pin set in pin order**，默认 `[]`）；`pinSession(sessionId)` 在 `src/index.ts:450` —— 已置顶**幂等返回**（`:454`）、**已归档直接抛** `WorkspaceArchivedSessionPinError`（类定义 `:75`，消息 `cannot pin session '<id>': the session is archived`）、未知会话抛 `WorkspaceUnknownSessionError`、落库写法是 `pinnedSessionIds: [sessionId, ...state.pinnedSessionIds]`（`:464` **前插**）；`unpinSession()` 在 `:477`。`archiveSession()` 在**同一次 durable write** 里 `pinnedSessionIds.filter(id => id !== sessionId)`（`:399`）⇒ **归档即掉置顶**，置顶与归档互斥且归档优先。
+- **门面不升级依赖也能用**：`devDependency` 仍是 `@deepseek-ai/dsh-workspace ^0.1.0-rc.6`，但 `src/core/host-workspace-facade.ts` 的 `registry()` 是自声明的结构化类型 ⇒ 只要能取到 `pinnedSessionIds` / `pinSession` 就能调用；取不到（老宿主）时 `listPinnedSessionIds()` 返回 **`undefined`（读不到）**，与 `[]`（确实为空）严格区分。
+- **三条硬口径**：① 导出与归档集同款收窄（只保留被选中工作区 `sessionIds` 里声明过的 id），**顺序原样搬运**；② 包里缺 `pinnedSessionIds` = 老包 ⇒ 导入侧**一条 pin 都不做**（绝不「对齐成空集」去反置顶）；③ 导入必须**倒序**逐条 `pinSession`（宿主前插，正序调用会把顺序整个翻过来），并且**先算归档集、跳过已归档的 id**，最后才执行归档（`finalizeImport` 顺序：工作区顺序 → 置顶 → 归档）。宿主缺能力只产一条 `host.workspacePinUnavailable` warning，不阻断导入、不谎报成功。
+- **已知边界（不要写成「顺序恒等于包内顺序」）**：`pinSession()` 对**已置顶**的 id 是幂等直返（`src/index.ts:454`，不重排），所以目标机**原本就有**置顶时，那些会话会留在最前面，拼出来的顺序可能与包内不同；只有「目标机原本没有置顶」（全新恢复机的正常情形）才与包内逐项一致。
+- 钉住它的测试：`src/adapters/workspaces.test.ts` 的 P2-11..P2-18（收窄/缺席≠空集/读失败/倒序/归档优先/无能力/部分失败/老包零动作）。
+
+## P1–P4 复审后的六条硬口径（2026-11-21）
+
+- **顺序恢复必须按 path 对齐真实记录，对齐不上就告警**：宿主 `workspaceRegistry.create(path, title)` **不接受 id**，新机记录必然是新 id ⇒ 包内 id 一条都对不上（旧实现直接拿包内 id 调 `insertBefore`，失败被吞，顺序在真机上静默没恢复）。现在先 `listRecords()`，用「已过映射的 path」优先、title 兜底把包内记录映射到真实 id，全部对不上时产 `adapter.workspaceReorderSkipped` 并**一次都不调**宿主。
+- **未配对的会话日志必须参与判定**：本机多出一份代际日志（`session.jsonl.zstd` + `session.v3.jsonl.zstd`）而包内只有一份时，只比同名那份会把「本机整份日志都是新增」误判成 `identical`；现在份数不等一律 `unreadable`（`src/adapters/sessions.ts`）。
+- **空 diffs ≠ 本机没有该会话**：`aggregateSessionRows([])` 返回 `unreadable`（没有可比数据就出不了结论）；`new` 只由「目录形态都探不到」这一条路径直接产出。
+- **引用面缓存必须可证伪**：键 = 每个日志的 `路径:mtime`，**任一条拿不到 mtime 就整批不缓存**，TTL 60 s（导出预览与真实导出各扫一遍 225 MB 日志的代价）；测试用 `resetAttachmentsScanCache()` 隔离，生产失效不依赖它。
+- **Error 项不降级：severity 只许改显示级别，不得撤销阻断**：`markSessionVerdicts`（`src/core/session-verdict-plan.ts`）的降级条件必须同时满足「`row.verdict` 是 `localAhead` 或 `diverged`」与「计划项 `kind !== 'Error'`」才置 `severity: 'warning'`。`kind==='Error'` 的项**一个字都不写** —— SEC-05 的红标正是「为什么不导」，被降成 warning 会让用户以为只是提醒，而 `sessionVerdict` 仍照写（展示事实与决定去留是两回事）。旧实现无条件覆盖 `severity`，连 `severity: 'error'` 的错误项也会被降级；`src/core/session-verdict-plan.test.ts` 的 P3-P1（`kind:'Error'` + `severity:'error'` + `localAhead` ⇒ 仍是 `'error'`）钉住它。
+## 导出树里的跨分区子行，以及引用面为什么要落盘（G5，2026-11-21）
+
+- **跨分区子行只做展示，勾选仍走同一份 `excluded`**：附件单元带 `parentUnitIds: string[]`（完整单元 id，如 `sessions:<projectKey>/<sessionId>`），选择器按它把附件行渲染到会话行下面；`childUnitsOf()` / `nestedChildUnitIds()` 只读这份字段，**不引入第二套勾选状态** —— 勾会话时 `applySessionAttachmentCoupling()` 用同一个 `toggleUnit()` 把子附件同步成同一状态，导出侧照旧只收到 `includeItems`，所以「导出结果不变」是可验证的（不是靠文案保证）。两条边界：① 同一附件被多条会话引用时**在每处都出现**（`shared=each`），任一处取消即整条不带走；② 批量动作（`change` 缺省）**不联动** —— 一次「全选会话」静默带上几百 MB 附件是用户没同意的事。附件分区自己那一排会滤掉已嵌套的单元（同一对象列两次会被读成两份），并留一行「N 个附件已挂在各自会话行下面」。
+- **归属关系只有宿主能算，所以 `listUnits()` 不许去算它**：`FileCollectionAdapter.listUnits()` 是零 I/O 纯函数，读日志算归属会让它在每次切换分区时扫 230 MB。因此新增可选钩子 `enrichUnits(ctx, units)`，**唯一调用点**是 `/export-preview`；返回 `null`（日志读不出 / 超过 2000 份 / 引用面不可用）时界面退回扁平渲染 —— 算不出归属不等于「这些会话没有附件」。
+- **引用面必须落盘，否则每次导出都重付 7 秒**：本机实测 339 份日志 / 230 MB / 108517 个 zstd 帧，**逐帧解压 6.96 s**（切帧 0.01 s、抽正则 0.27 s —— 成本全在逐帧调用开销），并发 8/16/32 实测无改善（纯 CPU）。落盘缓存 `dsh-config-manager/cache/attachment-refs.v1.json`，键 = 日志相对路径，采信条件是 **`mtime` 与 `size` 同时相等**；任一读不到就整条不用缓存（重扫），`merged.size === 0` 时**不写空文件**（空缓存对下次无用，却会让「有没有缓存」变成误导性观测）。读写失败一律静默降级 —— 缓存只影响速度，不许影响「带哪些附件」。
+- **告警要在算完数字之后再推**：`export.attachmentsAllSessions` 曾把带占位符的文案直接推到 `warnings` 里（`{total}`、`{count}` 原样出现在界面上）。凡带参数的文案，push 点必须在所有参数确定之后；`attachments.test.ts` 的 P1-7 用完整句子钉住它。
+
+## 附件分区为什么从选择器里删掉，以及子代理缩进（G6，2026-11-21）
+
+- **「会话附件」分区整行不渲染，但分区本身还在**：596 条哈希行对用户零信息量，且和挂在会话行下的同一批附件重复。现在 `ContentPicker` 用 `shownNodes = nodes.filter(n => n.section !== 'attachments')` 只控制**渲染**，`nodes` 仍完整传入（子行渲染、导出请求、合计都要它）。删分区（而不是隐藏行）会破坏三处：`buildExportRequest` 推不出白名单、`childUnitsOf` 拿不到父链、`pickerSummary` 少算体积。
+- **导出请求按「哪些对话被勾选」推导附件白名单**：`buildExportRequest` 先跳过 attachments 分区（否则「勾了会话又整段取消」会留下无对话引用的附件），再在末尾按 `parentUnitIds` 与「未排除的 sessions 单元」求交，得到 `includeItems.attachments` 白名单。**一律写死白名单**，不写成「整分区 + 排除项」：将来清单里多出孤儿对象时，整分区口径会把它们一起带走，白名单口径不会。`A6-1..A6-4`（`src/ui/selection-model.test.ts`）钉住这四条：勾满会话 ⇒ only 含 attachments 且白名单两项、只勾附件分区 ⇒ `{ only: [] }`、取消单张 ⇒ 白名单少一项、取消一条会话 ⇒ 只被它引用的附件退出而共用附件留下。
+- **合计必须用同一份白名单算**：`ExportView` 的「本次将导出」用 `effectiveNodes`（attachments 单元按白名单过滤）与 `effectiveValue`（临时把 attachments 视作已选）喂给 `pickerSummary`。否则界面会拿整库 596 个 / 162 MB 去描述一个只带 12 张图的导出 —— 与 §「未读到的分区绝不显示 0」同一条诚实原则的两端。
+- **子代理缩进只展一层，父行缺失就留顶层**：`sessionChildUnits(nodes)` 用 `sessionIdOfUnit + sessionIdKey` 把子会话按 `parentSessionId` 挂到父行；父行不在清单（被搜索过滤 / 不属于本分区）或父即自身时**跳过索引**，子会话留在顶层 —— 收纳可视化的前提是不许让任何一行凭空消失。渲染深度上限 3（会话 → 子代理会话 → 附件），`depth > 0` 时不再向下找会话子行，父链成环也不会栈溢出（`A5-1` / `A5-2` 钉住索引与嵌套集合）。
+

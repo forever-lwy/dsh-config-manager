@@ -351,6 +351,30 @@ export function applySessionParentLinks<T extends { id: string; parentSessionId?
 }
 
 /**
+ * 导入计划项版的 `applySessionParentLinks`：给 sessions 计划项补「父对话」。
+ *
+ * 与导出侧只差一个 id 形状问题：计划项 id 是「分区:相对路径」、末段是**文件名**
+ * （`session.jsonl` / `session.jsonl.zstd`），直接解析拿不到会话目录 → 必须用 `unitId`
+ * （`sessions:<项目键>/<会话目录>`，与附件 `parentUnitIds` 同一口径）。
+ * `parentOf` 由宿主 `sessions.parentRelations()` 经 `subagentParentMap()` 归一化；
+ * 查不到 / 非 sessions 分区一律原样返回（不猜）。
+ */
+export function applySessionParentLinksToPlanItems<
+  T extends { id: string; adapter: string; unitId?: string; parentSessionId?: string },
+>(items: readonly T[], parentOf: ReadonlyMap<string, string> | undefined, sectionId = 'sessions'): T[] {
+  if (parentOf === undefined || parentOf.size === 0) return [...items];
+  return items.map((item) => {
+    if (item.adapter !== sectionId) return item;
+    const [probe] = applySessionParentLinks<{ id: string; parentSessionId?: string }>(
+      [{ id: item.unitId ?? item.id }],
+      parentOf,
+      sectionId,
+    );
+    return probe?.parentSessionId === undefined ? item : { ...item, parentSessionId: probe.parentSessionId };
+  });
+}
+
+/**
  * 给**会话体检行**补上「界面标题」（行上的 `sessionId` = 会话目录名，索引键是裸键 → 查表前必须归一化）。
  *
  * 为什么需要：体检列表此前只显示目录名（`session-20d2722c-…`），用户在同一屏十几条里认不出哪条是自己的
@@ -436,4 +460,34 @@ export function applySessionMeta(
     const diff = atOf(b) - atOf(a);
     return diff !== 0 ? diff : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   });
+}
+
+/**
+ * sessions 计划项的一次性标注：会话标题/工作区分组 + 子代理父子链接（导入选择器的展示与勾选联动）。
+ *
+ * 两条都是「读不到就原样」：宿主不提供 storages 或 parentRelations、解析失败、形状不符 —— 一律保持
+ * 目录名与扁平结构，绝不让计划生成失败，也不凭 id 编造归属（宁可不联动，不猜）。
+ * 语义边界（父子链接）：只认**本机**已知关系，包内新会话在本机还不存在就保持扁平。
+ */
+export async function annotateSessionsPlanItems<
+  T extends { id: string; adapter: string; unitId?: string; label?: string; group?: string; parentSessionId?: string },
+>(items: readonly T[], host: HostContext, sectionId = 'sessions'): Promise<(T & { blank?: boolean })[]> {
+  if (!items.some((item) => item.adapter === sectionId)) return [...items];
+  let out = [...items] as (T & { blank?: boolean })[];
+  try {
+    const ids = out.filter((item) => item.adapter === sectionId).map((item) => item.unitId ?? item.id);
+    out = applySessionMetaToPlanItems(out, await readSessionMetaWithTitles(host, ids), sectionId);
+  } catch {
+    /* 保持目录名（旧行为） */
+  }
+  const relations = host.sessions?.parentRelations;
+  if (relations !== undefined && host.sessions !== undefined) {
+    try {
+      // this 绑定必须留在门面对象上（宿主实现内部读 this 状态）
+      out = applySessionParentLinksToPlanItems(out, subagentParentMap(await relations.call(host.sessions)), sectionId);
+    } catch {
+      /* 读不到就不标 */
+    }
+  }
+  return out;
 }

@@ -5,7 +5,7 @@
  *  ① 形态（路径 / header / 事件序列）；
  *  ② 拒绝面（不认识的格式版本、缺 cwd、非法 id 一律跳过并报码，不产出半成品）；
  *  ③ **用 DSH 自己的 codec 验证产物**（encode 已按 v3 规则对齐，这里再把产物解码回逻辑事件）。
- *     ③ 需要本机装有 DSH（codec 在 profiles 的 node_modules 里）；找不到就 skip，不伪装通过。
+ *     ③ 使用指定目录、开发依赖或本机 DSH 的 codec；确实缺失时才跳过。
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -25,11 +25,11 @@ function line(o: unknown): string {
   return JSON.stringify(o);
 }
 
-function sessionText(): string {
+function sessionText(cwd = CWD): string {
   return [
-    line({ type: 'user', uuid: 'aaaaaaaa-0000-4000-8000-000000000001', timestamp: '2026-10-01T10:00:00.000Z', cwd: CWD, message: { role: 'user', content: '帮我看看这个 bug' } }),
+    line({ type: 'user', uuid: 'aaaaaaaa-0000-4000-8000-000000000001', timestamp: '2026-10-01T10:00:00.000Z', cwd, message: { role: 'user', content: '帮我看看这个 bug' } }),
     line({
-      type: 'assistant', uuid: 'aaaaaaaa-0000-4000-8000-000000000002', timestamp: '2026-10-01T10:00:05.000Z', cwd: CWD,
+      type: 'assistant', uuid: 'aaaaaaaa-0000-4000-8000-000000000002', timestamp: '2026-10-01T10:00:05.000Z', cwd,
       message: {
         model: 'claude-sonnet-4',
         usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 2 },
@@ -40,11 +40,11 @@ function sessionText(): string {
       },
     }),
     line({
-      type: 'user', uuid: 'aaaaaaaa-0000-4000-8000-000000000003', timestamp: '2026-10-01T10:00:06.000Z', cwd: CWD,
+      type: 'user', uuid: 'aaaaaaaa-0000-4000-8000-000000000003', timestamp: '2026-10-01T10:00:06.000Z', cwd,
       message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'entry1' }] },
     }),
-    line({ type: 'assistant', uuid: 'aaaaaaaa-0000-4000-8000-000000000004', timestamp: '2026-10-01T10:00:07.000Z', cwd: CWD, message: { model: 'claude-sonnet-4', content: [{ type: 'text', text: '修好了' }] } }),
-    line({ type: 'attachment', uuid: 'aaaaaaaa-0000-4000-8000-000000000005', timestamp: '2026-10-01T10:00:08.000Z', cwd: CWD }),
+    line({ type: 'assistant', uuid: 'aaaaaaaa-0000-4000-8000-000000000004', timestamp: '2026-10-01T10:00:07.000Z', cwd, message: { model: 'claude-sonnet-4', content: [{ type: 'text', text: '修好了' }] } }),
+    line({ type: 'attachment', uuid: 'aaaaaaaa-0000-4000-8000-000000000005', timestamp: '2026-10-01T10:00:08.000Z', cwd }),
     '{ 这不是合法 JSON',
   ].join(NL) + NL;
 }
@@ -140,6 +140,7 @@ test('t2 拒绝面：不认识的格式版本 / 缺 cwd / 非法 id 一律跳过
 test('t3 产物可被 DSH 自己的 codec 解码回逻辑事件（本机无 codec 则 skip）', async (t) => {
   const dirs = [
     process.env['DSH_SESSION_CODEC_DIR'],
+    path.resolve(import.meta.dirname, '../../node_modules/@deepseek-ai'),
     path.join(os.homedir(), '.dsh', 'profiles', 'node_modules', '@deepseek-ai'),
   ].filter((d): d is string => typeof d === 'string' && d !== '');
   let codecMod: unknown;
@@ -154,12 +155,14 @@ test('t3 产物可被 DSH 自己的 codec 解码回逻辑事件（本机无 code
     }
   }
   if (codecMod === undefined || formatMod === undefined) {
-    t.skip('未找到 DSH 会话 codec（仅本机安装 DSH 时可用）');
+    t.skip('开发依赖和本机 DSH 均未提供会话 codec');
     return;
   }
   const codec = (codecMod as Record<string, any>)['releasedV3SessionFormatCodec'];
   const Collector = (formatMod as Record<string, any>)['SessionFormatEventCollector'];
-  const result = transcodeClaudeSession({ id: ID, text: sessionText() }, { formatVersion: 3 });
+  // The released codec validates cwd against the operating system that decodes it.
+  const cwd = path.join(os.tmpdir(), 'dsh-claude-project');
+  const result = transcodeClaudeSession({ id: ID, text: sessionText(cwd) }, { formatVersion: 3 });
   assert.ok(result.session);
   const shape = readSessionLogShapeFromBytes(result.session.data);
   assert.equal(shape.ok, true);
@@ -167,6 +170,7 @@ test('t3 产物可被 DSH 自己的 codec 解码回逻辑事件（本机无 code
 
   const header = codec.decodeHeader(shape.headerValue);
   assert.equal(header.id, ID);
+  assert.equal(header.cwd, cwd);
   const collector = new Collector();
   const decoder = codec.createDecoder(shape.headerValue, collector);
   for (const row of shape.rows) decoder.decodeRow(row, collector);

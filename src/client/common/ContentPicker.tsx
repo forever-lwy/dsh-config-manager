@@ -30,6 +30,7 @@ import {
   selectAll, selectedUnitCount, tailWeightedEllipsis, togglePluginEntry, togglePluginTree, toggleSection,
   toggleUnit, toggleUnitGroup,
   unitChecked, visibleUnits,
+  applyChildUnitParentCoupling, applySessionAttachmentCoupling, childUnitsOf, nestedChildUnitIds, sessionChildUnits,
   type PluginLeafKind, type Selection, type SelectionSection, type SelectionUnit, type SessionParentChange,
   type SessionWorkspaceCouplingFocus,
 } from '../../ui/selection-model.ts'
@@ -156,6 +157,18 @@ export function ContentPicker({
    */
   const [expandedPlugins, setExpandedPlugins] = useState<Record<string, boolean>>({})
   /**
+   * 单元行自身的展开态（键 = 单元 id；目前只有会话行会有子行）。**默认折叠** ——
+   * 会话行不再把它下面的子代理会话与附件直接平铺出来（用户要求：对话要有展开/收起 icon）。
+   */
+  const [expandedUnits, setExpandedUnits] = useState<Record<string, boolean>>({})
+  /**
+   * 单元行下**两条子树**的展开态（键 = `<单元id>::subagents` / `<单元id>::attachments`）。默认折叠。
+   *
+   * 为什么子树还要单独一层：一个对话常挂十几条子代理会话 + 十几张图，展开对话就把两类
+   * 混在一起铺开 —— 那正是用户要求改掉的「分不开」。折叠只影响渲染，勾选状态完全不受影响。
+   */
+  const [expandedChildGroups, setExpandedChildGroups] = useState<Record<string, boolean>>({})
+  /**
    * 待补勾队列（键 = 「插件」一级区块或某个插件名）。
    *
    * 为什么需要它：分区清单是**惰性**读取的 —— 勾一级区块/插件时，它名下还有区域没读到（unread），
@@ -163,7 +176,37 @@ export function ContentPicker({
    * 所以：先勾已知的 + 触发读取 + 入队；清单到货后（nodes 变化）自动补齐并出队。
    */
   const [pendingChecks, setPendingChecks] = useState<{ key: string; kind: 'root' | 'entry' }[]>([])
-  const visible = useMemo(() => filterSections(nodes, query), [nodes, query])
+  /**
+   * 看得见的分区 = 全部节点 − 附件分区（A6：附件不再有自己的行）。
+   *
+   * 附件分区**仍然在 nodes 里**：会话行下面的附件子行要靠它的单元渲染（parentUnitIds 是宿主算出的
+   * 归属），也要靠它出现在导出请求里。只是不给它一行勾选框 —— 附件随对话走，用户不必（也无法）
+   * 单独「勾选整个附件库」。
+   *
+   * 唯一例外 = **导入模式下的孤儿附件**（包里带了、却没有任何会话引用它）：它们没有父行可挂，
+   * 藏起来就等于「默认会导入、界面上却看不见也取消不了」。孤儿只会出现在导入包（导出侧按勾选
+   * 会话推导白名单，孤儿永不入包），所以这一行只在 mode==='import' 时存在。
+   */
+  const shownNodes = useMemo(() => {
+    const out: SelectionSection[] = []
+    for (const node of nodes) {
+      if (node.section !== 'attachments') {
+        out.push(node)
+        continue
+      }
+      if (mode !== 'import') continue
+      const orphans = node.units.filter((unit) => (unit.parentUnitIds ?? []).length === 0)
+      if (orphans.length === 0) continue
+      out.push({
+        ...node,
+        count: orphans.length,
+        sizeBytes: node.units.length === 0 ? 0 : Math.round((node.sizeBytes * orphans.length) / node.units.length),
+        units: orphans,
+      })
+    }
+    return out
+  }, [nodes, mode])
+  const visible = useMemo(() => filterSections(shownNodes, query), [shownNodes, query])
   /** 「按插件看」的树：同一份 nodes 的第二个投影（纯函数在 src/ui/selection-model.ts） */
   /** 「按插件看」的完整树（无搜索过滤；纯函数在 src/ui/selection-model.ts） */
   const fullTree = useMemo(() => pluginTree(nodes), [nodes])
@@ -185,7 +228,24 @@ export function ContentPicker({
    */
   const treeSectionIds = visible.filter((n) => isPluginTreeSection(n.section)).map((n) => n.section)
   const firstTreeSection = treeSectionIds[0]
-  const summary = pickerSummary(value, nodes)
+  // 合计只算看得见的分区：把隐藏的附件单元算进「已选 n/m」，分母会凭空多出 596 条
+  const summary = pickerSummary(value, shownNodes)
+  /**
+   * 跨分区子行（G5）：`parentUnitIds` → 「会话行下面的附件行」。
+   *
+   * 归属由宿主读会话日志算出（`enrichUnits`），本组件只负责渲染同一份单元 —— 勾选仍走
+   * toggleUnit(同一 id)，所以导出请求与 `includeItems` 过滤口径一字不改。
+   */
+  const childIndex = useMemo(() => childUnitsOf(nodes), [nodes])
+  /** 会话区内的父子嵌套（A5）：子代理会话缩进在父对话行下面，不再平铺在分区顶层。 */
+  const sessionIndex = useMemo(() => sessionChildUnits(nodes), [nodes])
+  const nestedIds = useMemo(() => nestedChildUnitIds(nodes), [nodes])
+  /** 单元 id → 它所属的分区节点（子行要知道自己属于哪个分区才能勾选/计数）。 */
+  const unitSection = useMemo(() => {
+    const map = new Map<string, SelectionSection>()
+    for (const node of nodes) for (const unit of node.units) map.set(unit.id, node)
+    return map
+  }, [nodes])
   /**
    * 未读到清单的分区数（在途 + 失败，去重；G-02）：> 0 时 footer 合计必须标注
    * 「含未读取分区，实际不少于该值」—— 与导出页卡片同一口径（同一个字典键）。
@@ -202,10 +262,37 @@ export function ContentPicker({
   const commit = (
     next: Selection,
     focus: SessionWorkspaceCouplingFocus = 'both',
-    parentChange?: SessionParentChange,
+    parentChange?: SessionParentChange | readonly SessionParentChange[],
   ): void => {
-    const coupled = applySessionParentCoupling(next, nodes, parentChange)
-    onChange(applySessionWorkspaceCoupling(coupled, nodes, focus))
+    /**
+     * 联动顺序固定，**先集合闭合、后按差异同步附件**：
+     *  ① 会话父↔子（勾父带子代理、勾子代理带父）；
+     *  ② 子行 → 父行（A3：勾附件/子代理把所属父对话勾上，父对话再带上它全部附件）；
+     *  ③ 会话 ↔ 工作区；
+     *  ④ 会话 ↔ 附件 —— 必须最后、并以**点击前**的 `value` 作基线做差：前面三条会连带翻动
+     *     别的会话，只看 `next` 会漏掉「被连带勾上的会话」的附件。
+     *
+     * `parentChange` 收单条或一组：组行勾选一次动多个子行，每个子行都要走一遍 ② 才能把
+     * 各自的父对话带上（只传第一条会漏父）。
+     */
+    const changes: readonly SessionParentChange[] = parentChange === undefined
+      ? []
+      : Array.isArray(parentChange)
+        ? (parentChange as readonly SessionParentChange[])
+        : [parentChange as SessionParentChange]
+    let coupled = next
+    if (changes.length === 0) {
+      // 批量动作（分区/分组/全选/清单到货补跑）没有单一方向：只做正向闭包，绝不取消任何东西
+      coupled = applySessionParentCoupling(coupled, nodes)
+      coupled = applyChildUnitParentCoupling(coupled, nodes)
+    } else {
+      for (const change of changes) {
+        coupled = applySessionParentCoupling(coupled, nodes, change)
+        coupled = applyChildUnitParentCoupling(coupled, nodes, change)
+      }
+    }
+    const settled = applySessionWorkspaceCoupling(coupled, nodes, focus)
+    onChange(applySessionAttachmentCoupling(value, settled, nodes))
   }
   /** 该分区属于哪一侧（决定联动方向）：会话侧 / 工作区侧 / 其它（两条都跑）。 */
   const focusOf = (section: SectionId): SessionWorkspaceCouplingFocus => (
@@ -252,12 +339,127 @@ export function ContentPicker({
    * 必须同等待遇 —— 显示文本与 title 都先过 redact，且**先脱敏、后省略**（反过来的话，
    * 被截断的密钥不再匹配值形状模式而漏网）。
    */
-  const renderUnitRow = (node: SelectionSection, u: SelectionUnit, nested: boolean): ReactNode => {
-    const safeLabel = redact(u.label)
+  /**
+   * 单元行下面的一条**子树**（「子代理会话」/「附件」）。
+   *
+   * 组行**自己能勾选**（A3，2026-11-21 用户要求）：勾它 = 组内逐条 `toggleUnit`（分区成员、
+   * 稀疏排除、会话↔附件联动、导出请求的附件白名单都还走原来那一套，这里不多一份语义），
+   * 部分勾选时显示 indeterminate；勾上的子行会连带勾上它所属的父对话。
+   *
+   * @param depth 子行自己的缩进层级（组本身再占一层，见 renderUnitRow 的说明）。
+   */
+  const renderChildGroup = (
+    groupKey: string,
+    title: string,
+    children: readonly SelectionUnit[],
+    depth: number,
+  ): ReactNode => {
+    // 搜索时强制展开：命中的子行藏在折叠节点里会看起来像「没有匹配」（与插件区块同一口径）
+    const open = query.trim() !== '' || expandedChildGroups[groupKey] === true
+    // DOM id 里换成安全字符：单元 id 含 ':' '/'，直接拼进 id 合法但难排查，统一归一化
+    const bodyId = 'picker-child-group-' + groupKey.replace(/[^A-Za-z0-9_-]/g, '_')
+    const picked = children.filter((child) => {
+      const owner = unitSection.get(child.id)
+      return owner !== undefined && unitChecked(value, owner.section, child.id)
+    }).length
+    /** 全选态与部分选中态（A3）：勾选框自己表达「全勾」，横线表达「勾了一部分」。 */
+    const allPicked = children.length > 0 && picked === children.length
     return (
-      <div key={u.id} className={nested ? css.pickerUnit + ' ' + css.pickerUnitNested : css.pickerUnit}>
-        {/* 占位对齐：让单元行的勾选框与分组行（chevron 之后）的勾选框同一左缘 */}
-        {nested && <span className={css.pickerChevronSpacer} aria-hidden="true" />}
+      <div key={groupKey} className={css.pickerGroup}>
+        {/* 组行与单元行同构：chevron + 勾选框等宽占位 + 标题。占位不能省 —— 没有它，
+            父行勾选框把文字推右 22px，组行标题反而比父行更靠左，层级就看不出来了。 */}
+        <div className={css.pickerChildGroupRow}>
+          <button
+            type="button"
+            className={css.iconBtn}
+            data-size="sm"
+            aria-expanded={open}
+            aria-controls={bodyId}
+            aria-label={open ? t('picker.collapse') : t('picker.expand')}
+            title={open ? t('picker.collapse') : t('picker.expand')}
+            onClick={() => { setExpandedChildGroups({ ...expandedChildGroups, [groupKey]: !open }) }}
+          >
+            <ExpandChevron open={open} />
+          </button>
+          <Checkbox
+            checked={allPicked}
+            indeterminate={picked > 0 && !allPicked}
+            onChange={(checked) => {
+              /**
+               * 组行勾选 = 组内逐条 `toggleUnit`（分区成员/稀疏排除/反向收口一字不改），
+               * 再把「子行 → 父行」交给 commit：勾上附件组时父对话随之勾上，于是它的**全部**
+               * 附件一起进包 —— 与「勾会话带附件」同一口径，界面与包内容不会各说各话。
+               */
+              let next = value
+              for (const child of children) next = toggleUnit(next, nodes, child.id, checked)
+              commit(next, 'both', children.map((child) => ({ unitId: child.id, checked })))
+            }}
+            label={
+              <span className={css.categoryItem}>
+                <span className={css.pickerUnitName}>{title}</span>
+                <span className={css.pickerCount}>
+                  {t('picker.selectedOf', { selected: String(picked), total: String(children.length) })}
+                </span>
+              </span>
+            }
+          />
+        </div>
+        <Collapse open={open} id={bodyId}>
+          <div className={css.pickerChildren}>
+            {children.map((child) => {
+              const owner = unitSection.get(child.id)
+              // 找不到所属分区 = 清单自相矛盾：宁可不渲染，也不猜它该按哪个分区勾选
+              return owner === undefined ? null : renderUnitRow(owner, child, depth)
+            })}
+          </div>
+        </Collapse>
+      </div>
+    )
+  }
+
+  /**
+   * @param depth 缩进层级：0 = 分区/分组顶层行，≥1 = 挂在父行下面。
+   *   第 0 层（会话行）展开后不直接铺子行，而是先给两条子树各一行（子代理会话 / 附件）；
+   *   子代理会话行还能再展开它自己的附件 —— 视觉上最多五层，附件行没有子行，
+   *   递归因此有界，父链成环也不会栈溢出（界面不能因坏元数据白屏）。
+   */
+  const renderUnitRow = (node: SelectionSection, u: SelectionUnit, depth: number): ReactNode => {
+    const safeLabel = redact(u.label)
+    /**
+     * 挂在**本行下面**的子单元，按两类分开：① 会话区内的子代理会话（A5，只在顶层展开一次）；
+     * ② 跨分区的附件子行（G5，会话行与子代理会话行都展开它们自己的附件）。
+     *
+     * 分成两组而不是拼成一个数组：用户要能一眼看出「这条是子代理、那条是图」，
+     * 混排时两者完全没有区分标志（子代理名与文件名在视觉上同一层级）。
+     */
+    const subagents = depth === 0 ? (sessionIndex.get(u.id) ?? []) : []
+    const attachments = childIndex.get(u.id) ?? []
+    const hasChildren = subagents.length > 0 || attachments.length > 0
+    // 搜索时强制展开（与子树同一口径）：否则命中的子行藏在两级折叠里＝看不见
+    const open = hasChildren && (query.trim() !== '' || expandedUnits[u.id] === true)
+    const bodyId = 'picker-unit-children-' + u.id.replace(/[^A-Za-z0-9_-]/g, '_')
+    return (
+      <Fragment key={u.id}>
+      {/* 盒模型与「占位对齐」对每一行一致（勾选框与分组行 chevron 之后的勾选框同一左缘）；
+          真正的缩进由父行的 .pickerChildren 提供，不靠这里改盒模型 */}
+      <div className={css.pickerUnit + ' ' + css.pickerUnitNested}>
+        {hasChildren ? (
+          <button
+            type="button"
+            className={css.iconBtn}
+            data-size="sm"
+            aria-expanded={open}
+            aria-controls={bodyId}
+            aria-label={open ? t('picker.collapse') : t('picker.expand')}
+            title={open ? t('picker.collapse') : t('picker.expand')}
+            onClick={() => { setExpandedUnits({ ...expandedUnits, [u.id]: !open }) }}
+          >
+            <ExpandChevron open={open} />
+          </button>
+        ) : (
+          /* 没有子行的单元保留占位：勾选框必须与有 chevron 的行**同一左缘**（DESIGN §9.5） */
+          <span className={css.pickerChevronSpacer} aria-hidden="true" />
+        )}
         <Checkbox
           checked={unitChecked(value, node.section, u.id)}
           onChange={(checked) => { commit(toggleUnit(value, nodes, u.id, checked), focusOf(node.section), { unitId: u.id, checked }) }}
@@ -287,6 +489,18 @@ export function ContentPicker({
           }
         />
       </div>
+      {hasChildren && (
+        <Collapse open={open} id={bodyId}>
+          {/* 容器自带竖线与缩进（.pickerChildren），层级靠它表达而不是靠行内间距 */}
+          <div className={css.pickerChildren}>
+            {subagents.length > 0
+              && renderChildGroup(u.id + '::subagents', t('picker.subagentsGroup'), subagents, depth + 1)}
+            {attachments.length > 0
+              && renderChildGroup(u.id + '::attachments', t('picker.attachmentsGroup'), attachments, depth + 1)}
+          </div>
+        </Collapse>
+      )}
+      </Fragment>
     )
   }
 
@@ -493,7 +707,7 @@ export function ContentPicker({
             </div>
             <Collapse open={open} id={bodyId}>
               <div className={css.pickerChildren}>
-              {units.shown.map((u) => renderUnitRow(node, u, true))}
+              {units.shown.map((u) => renderUnitRow(node, u, 0))}
               {units.hidden > 0 && (
                 <div className={css.pickerMore}>
                   <button
@@ -580,8 +794,9 @@ export function ContentPicker({
           placeholder={t('picker.search')}
           onChange={(e: ChangeEvent<HTMLInputElement>) => { setQuery(e.target.value) }}
         />
-        <Button size="sm" onClick={() => { commit(selectAll(nodes, true)) }}>{t('picker.selectAll')}</Button>
-        <Button size="sm" onClick={() => { commit(selectAll(nodes, false)) }}>{t('picker.selectNone')}</Button>
+        {/* 全选只作用于看得见的分区：附件随会话自动带上，不能再被「全选」一次性塞进包里 */}
+        <Button size="sm" onClick={() => { commit(selectAll(shownNodes, true)) }}>{t('picker.selectAll')}</Button>
+        <Button size="sm" onClick={() => { commit(selectAll(shownNodes, false)) }}>{t('picker.selectNone')}</Button>
         {/* 工具条常驻「已选 N / M」（稿 D-14b:114）：与分区行同一字典键、同一 .pickerCount 盒模型，
             合计仍在页脚（分区/单元/体积）—— 这里只回答「我勾了多少」。 */}
         <span className={css.pickerCount + ' ' + css.pickerToolbarCount}>
@@ -630,8 +845,13 @@ export function ContentPicker({
               if (!open && node.unitsUnread === true) onRequestUnits?.(node.section)
               setExpanded({ ...expanded, [node.section]: !open })
             }
+            /**
+             * 已经挂到会话行下面的条目不再在这里重复列（G5）：同一个附件出现两次会被读成
+             * 「有两份」，而取消其中之一其实只影响同一个对象。分区行只留开关与计数。
+             */
+            const ownUnits = node.units.filter((u) => !nestedIds.has(u.id))
             /** 本帧要渲染的单元（按页渐进披露，每页 UNIT_RENDER_LIMIT 条；UI-15） */
-            const units = visibleUnits(node.units, unitPages[node.section] ?? 1)
+            const units = visibleUnits(ownUnits, unitPages[node.section] ?? 1)
             return (
               <Fragment key={node.section}>
                 {groupTitle !== undefined && (
@@ -756,11 +976,11 @@ export function ContentPicker({
                               </div>
                             )}
                             {group.label === null
-                              ? group.units.map((u) => renderUnitRow(node, u, true))
+                              ? group.units.map((u) => renderUnitRow(node, u, 0))
                               : (
                                 <Collapse open={groupOpen} id={groupBodyId}>
                                   <div className={css.pickerChildren}>
-                                    {group.units.map((u) => renderUnitRow(node, u, true))}
+                                    {group.units.map((u) => renderUnitRow(node, u, 0))}
                                   </div>
                                 </Collapse>
                               )}

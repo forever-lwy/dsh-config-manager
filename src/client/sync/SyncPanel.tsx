@@ -78,13 +78,14 @@ import {
   buildSelectionRequest, buildSyncChannelBody, buildSyncConfigBody, buildSyncPushBody,
   channelBackfillFromStatus, channelRemoteReady, computeEncryptInvalid, encryptToggle,
   githubPollDecision, hasSelectedSections, includeSecretsToggle, isGithubFlowInFlight, pickSyncPrimary, resolveInitialChannel,
-  needsSessionInventory, saveQueueOnFlush, saveQueueOnRequest, saveQueueOnSettled, toggleSectionSelection,
+  needsSessionInventory, saveQueueOnFlush, saveQueueOnRequest, saveQueueOnSettled, syncChannelSkeletonPlan, toggleSectionSelection,
   validateCloudForm, DEFAULT_S3_PROVIDER,
   SYNC_CONFIG_SAVE_DEBOUNCE_MS,
 } from '../../ui/sync-settings-view.ts'
-import type { CloudFormIssue, SaveQueueState, SyncFormSnapshot } from '../../ui/sync-settings-view.ts'
+import type { CloudFormIssue, SaveQueueState, SyncChannelSkeletonPlan, SyncFormSnapshot } from '../../ui/sync-settings-view.ts'
 // t42 物理拆分：渲染段各自成文件（本领域目录平铺，不新增子目录），主文件只做装配
 import { SyncChannelEntryCard } from './SyncChannelEntryCard.tsx'
+import { SyncChannelSection } from './SyncChannelSection.tsx'
 import { AddChannelCard } from './AddChannelCard.tsx'
 import { ChannelConfigDialog } from './ChannelConfigDialog.tsx'
 import { ChannelClearConfirmDialog } from './ChannelClearConfirmDialog.tsx'
@@ -349,6 +350,7 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
    * 一个弹窗，页面只剩一行摘要）。瞬态 UI：改动在弹窗内即时生效并持久化，关闭即完成。
    */
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsTab, setSettingsTab] = useState<'content' | 'settings'>('content')
   /**
    * P0-3：会话单元清单（逐会话勾选的数据源）。
    *
@@ -392,8 +394,9 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
    * 打开同步设置弹窗：同样先切到该通道 —— 弹窗内的勾选/会话点名/加密与密码都写进**该通道**的切片。
    * （§8 的关键修正：这些设置属于通道，不是全局一节。）
    */
-  const openSyncSettingsFor = (channel: SyncChannel): void => {
+  const openSyncSettingsFor = (channel: SyncChannel, tab: 'content' | 'settings' = 'content'): void => {
     switchChannel(channel)
+    setSettingsTab(tab)
     setSettingsOpen(true)
   }
 
@@ -1237,16 +1240,12 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
     return (
       <>
         <SyncChannelEntryCard
-          t={t}
-          channel={channel}
-          statusInfo={state.statusInfo}
-          remoteReady={ready}
-          repoUrl={state.repoUrl}
-          webdavUrl={state.webdavUrl}
-          s3Endpoint={state.s3Endpoint}
-          gistId={state.gistId}
+          t={t} channel={channel} statusInfo={state.statusInfo} remoteReady={ready}
+          repoUrl={state.repoUrl} webdavUrl={state.webdavUrl} s3Endpoint={state.s3Endpoint} gistId={state.gistId}
           onOpen={() => { openChannelDialogFor(channel) }}
           onClear={() => { setClearTarget(channel) }}
+          onReviewMerge={() => { void runSyncSmart(channel) }}
+          onOpenAutosync={() => { openSyncSettingsFor(channel, 'settings') }}
           expanded={ready ? isChannelExpanded(channel) : undefined}
           contentId={ready ? channelContentId(channel) : undefined}
           onToggleExpanded={ready ? () => { toggleChannelExpanded(channel) } : undefined}
@@ -1356,14 +1355,14 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
     )
   }
 
+  const channelSkeleton: SyncChannelSkeletonPlan | null = state.loading && state.statusInfo === null ? syncChannelSkeletonPlan({ form: formOf(state), channel: state.channel }) : null
   /* ------------------------------------------------ 渲染 */
   return (
     <div className={css.viewBody}>
       <SectionTitle title={t('section.label')} tooltip={t('section.description')} />
 
-          {/* M-16：页面级加载失败就地提示（此前 loadError 只写不读，宿主不可达时整页显示
-              「未配置」假象）。此处保留可就地重试的 ErrorBanner —— 它是**页面是否可用**
-              的前提条件，必须常驻到用户重试成功，不能交给会自动消失的 Toast。 */}
+          {/* M-16：页面级加载失败就地提示（此前 loadError 只写不读，宿主不可达时整页显示「未配置」假象）。
+              ErrorBanner 必须常驻到重试成功 —— 它是**页面是否可用**的前提，不能交给会自动消失的 Toast。 */}
           {state.loadError !== null && (
             <ErrorBanner
               error={t('load.failed') + t('common.labelSeparator') + redact(state.loadError)}
@@ -1375,12 +1374,15 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
 
           {/* 2026-11-14 用户要求：页面只留**已配置**的通道卡，其余通道收进末尾那张「添加通道」卡
               （点开选通道 → 进配置弹窗）。此前四张恒显示、理由是「配完 Git 找不到 WebDAV 会被当成
-              bug」；那条理由现在由 AddChannelCard 承接 —— 只要还有未配置通道，它就常驻页面末尾。 */}
-          {renderChannelCard('git')}
-          {renderChannelCard('webdav')}
-          {renderChannelCard('s3')}
-          {renderChannelCard('gist')}
-          <AddChannelCard t={t} channels={SYNC_CHANNEL_ORDER.filter((c) => !remoteReadyOf(c))} onPick={openChannelDialogFor} />
+              bug」；那条理由现在由 AddChannelCard 承接 —— 只要还有未配置通道，它就常驻页面末尾。
+              2026-11-19：首屏（首次加载、未拿到 status）交给 SyncChannelSection 铺真实尺寸骨架。 */}
+          <SyncChannelSection skeleton={channelSkeleton} label={t('common.loading')}>
+            {renderChannelCard('git')}
+            {renderChannelCard('webdav')}
+            {renderChannelCard('s3')}
+            {renderChannelCard('gist')}
+            <AddChannelCard t={t} channels={SYNC_CHANNEL_ORDER.filter((c) => !remoteReadyOf(c))} onPick={openChannelDialogFor} />
+          </SyncChannelSection>
           {/* 通道配置弹窗（渲染段拆到 ChannelConfigDialog，t42）：只配置**打开它的那条通道**，弹窗内不提供切换 */}
           <ChannelConfigDialog
             open={channelOpen}
@@ -1420,11 +1422,8 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
               页面只留一行摘要。内含三个页签：「同步内容」（分区 + 会话点名）/「自动同步」
               （整块复用 AutosyncCard）/「加密与密码」；通道卡只保留快照行与两枚方向按钮。 */}
           <SyncSettingsDialog
-            open={settingsOpen}
-            t={t}
-            cmT={cmT}
-            uiT={uiT}
-            sectionName={sectionName}
+            open={settingsOpen} initialTab={settingsTab}
+            t={t} cmT={cmT} uiT={uiT} sectionName={sectionName}
             catalog={state.catalog}
             sections={chState.syncSections}
             sessionsLimit={chState.sessionsLimit}

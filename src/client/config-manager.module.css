@@ -1508,6 +1508,19 @@ body {
   animation: checkStroke var(--cm-motion-draw) var(--cm-motion-ease-draw) forwards;
 }
 
+/* 部分选中（子树只勾了一部分）：与勾选同一套自绘管线，只把勾形换成一条粗横线。
+   为什么不用灰色方块：灰色会被读成「禁用」，而这里是「可点的第三种状态」——
+   背景仍是 brand 色，与勾选态同一强度，差别只在形（横线 vs 勾）。 */
+.section input[type='checkbox']:indeterminate {
+  border-color: var(--cm-brand);
+  background-color: var(--cm-brand);
+}
+
+.section input[type='checkbox']:indeterminate::after {
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='3.4' stroke-linecap='round'%3E%3Cpath d='M5 12h14'/%3E%3C/svg%3E");
+  clip-path: inset(0 0 0 0);
+}
+
 @keyframes checkStroke {
   from {
     clip-path: inset(0 100% 0 0);
@@ -1970,6 +1983,94 @@ body {
   flex: none;
   width: 56px;
   height: 20px;
+}
+
+/* —— 通道区首屏骨架（client/sync/SyncChannelSkeleton.tsx）——
+   形状由**真实容器类**给出（.card / .cardTitleRow / .statRow / .factGrid / .actionRowTop /
+   .syncChannelBody / .sectionPickerRow / .snapshotPickerRow / .addChannelCard 原样复用），
+   这里只补每个「文字 / 控件」占位块的宽高。高度取自真实元素的**行盒**：
+   .section 的 line-height: 1.5 是数字（按各自 font-size 相乘）⇒ 11px 文本 16.5px、
+   12px 文本 18px、12.5px 文本 18.75px；控件沿用 §3 的三档高度（--cm-h-md / 28px）
+   与 .badge 的 19px。于是骨架卡与真实卡的每一行同高 —— 数据到货时页面不抖。 */
+.skcCardTitle {
+  width: 78px;
+  height: 16.5px;
+  border-radius: var(--cm-r-2);
+}
+
+.skcInline {
+  width: 120px;
+  height: 16.5px;
+}
+
+.skcBadge {
+  width: 62px;
+  height: 19px;
+  border-radius: var(--cm-r-pill);
+}
+
+.skcFactLabel {
+  width: 48px;
+  height: 16.5px;
+}
+
+.skcFactValue {
+  width: 62%;
+  height: 18px;
+}
+
+/* 动作行 / 摘要行里的按钮位：与 Button（md = 28px）同高 */
+.skcBtn {
+  width: 64px;
+  height: var(--cm-h-md);
+}
+
+/* 折叠箭头位：与 .iconBtn[data-size='sm']（18px）同尺寸 */
+.skcIconSm {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--cm-r-1);
+}
+
+/* 快照行的两枚 28px 图标按钮（刷新 / 只读自检） */
+.skcIcon {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--cm-r-2);
+}
+
+.skcGroupLabel {
+  width: 40px;
+  height: 16.5px;
+}
+
+.skcCategoryDesc {
+  width: 88px;
+  height: 16.5px;
+}
+
+/* 快照下拉位：与 .selectTrigger 同高、撑满所在事实格 */
+.skcSelect {
+  width: 100%;
+  height: var(--cm-h-md);
+}
+
+/* 「添加通道」行：图标 14px（Icon size=14）、标题 12.5px 行盒、右端通道清单 11px 行盒 */
+.skcAddIcon {
+  width: 14px;
+  height: 14px;
+  border-radius: var(--cm-r-1);
+}
+
+.skcAddLabel {
+  width: 64px;
+  height: 18.75px;
+}
+
+.skcAddHint {
+  margin-left: auto;
+  width: 46%;
+  height: 16.5px;
 }
 
 /* 指标段的「值」占位（首页状态条）：首屏数据没到时用一条骨架替代 <b> 的数字，
@@ -4458,6 +4559,20 @@ body {
   gap: 4px;
 }
 
+/* 「子代理会话」/「附件」这类**组行**：chevron + 勾选框 + 标题，与单元行同构。
+   （2026-11-21 用户实测两轮）第一版组行只有 chevron、没有勾选框，.pickerChildren 的 13px 推进
+   抵不过父行勾选框的 16px + gap 6px，标题反而比父行**左移 25px**（实测 80px → 55px），
+   看起来成了父级的兄弟行 —— 用户原话「看不出是对话的子集」；第二版补等宽占位后 +13px 合格，
+   但用户要求组行**真的能勾选**，占位因此换成真勾选框（Checkbox 自带 16px + label 内 gap 6px，
+   比占位版少 2px 行内 gap，padding-left 相应从 18px 收到 16px，实测仍差一层 13px）。 */
+.pickerChildGroupRow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 0 4px 16px;
+  min-width: 0;
+}
+
 /* 「显示全部（共 N 条）」行（UI-15）：单元列表折叠后的渐进披露入口，与单元行同缩进 */
 .pickerMore {
   display: flex;
@@ -4467,6 +4582,8 @@ body {
   padding: 4px 0 2px 16px;
 }
 
+/* 分区级说明行（G5：附件已挂到会话行下时的一句交代）。
+   与 .pickerMore 同缩进，但左对齐、用次要色 —— 它是说明，不是可点的入口。 */
 .pickerUnitDetail {
   max-width: 220px;
   overflow: hidden;

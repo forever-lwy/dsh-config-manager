@@ -21,6 +21,29 @@ import { channelMap } from './sync-config.ts';
 import type { SyncTransportType } from './sync-config.ts';
 import { parseJsonSafe, stringifyJsonSafe } from '../utils/json.ts';
 import { atomicWriteFile } from '../utils/atomic-write.ts';
+import {
+  DEFAULT_AUTOSYNC_AUTO_APPLY_TIER,
+  DEFAULT_AUTOSYNC_CONFLICT_POLICY,
+  DEFAULT_AUTOSYNC_REALTIME,
+  DEFAULT_AUTOSYNC_REMOTE_CHECK_MS,
+  MIN_AUTOSYNC_REMOTE_CHECK_MS,
+  MAX_AUTOSYNC_REMOTE_CHECK_MS,
+  clampRemoteCheckMs,
+  type AutosyncAutoApplyTier,
+  type AutosyncConflictPolicy,
+} from '../utils/shared-constants.ts';
+
+export {
+  DEFAULT_AUTOSYNC_AUTO_APPLY_TIER,
+  DEFAULT_AUTOSYNC_CONFLICT_POLICY,
+  DEFAULT_AUTOSYNC_REALTIME,
+  DEFAULT_AUTOSYNC_REMOTE_CHECK_MS,
+  MIN_AUTOSYNC_REMOTE_CHECK_MS,
+  MAX_AUTOSYNC_REMOTE_CHECK_MS,
+  clampRemoteCheckMs,
+  type AutosyncAutoApplyTier,
+  type AutosyncConflictPolicy,
+};
 
 export const AUTOSYNC_CONFIG_FILE = 'sync-autosync.json';
 export const AUTOSYNC_CONFIG_SCHEMA_VERSION = 2;
@@ -34,49 +57,7 @@ export const DEFAULT_AUTOSYNC_INTERVAL: AutosyncInterval = '30m';
 /** 缺省启动触发最小间隔阈值（5 分钟，防频繁重启反复同步） */
 export const DEFAULT_STARTUP_MIN_INTERVAL_MS = 5 * 60 * 1000;
 
-/** 缺省开启「本地改动即时触发」（真·自动同步；关闭后退回纯定时器） */
-export const DEFAULT_AUTOSYNC_REALTIME = true;
-
-/**
- * 缺省远端轮询间隔（realtime 开启时与本地监听并行：本地改动即时上行，远端改动最迟 5 分钟内下行）。
- *
- * 2026-11-09 由 60s 改为 5 分钟（用户拍板）：远端探测本身很便宜，但过去每轮还会顺带做一次本地
- * 全量导出判定，plugins 分区要为每个本机源插件跑 npm pack（真机 12 个 ≈12 s、单个 210MB 44.7 s）
- * ⇒ 60 s 一轮等于长期占用一个核。本地改动的即时性由文件监听负责（local-change 触发），
- * 兜底由 interval 负责，远端「有没有新快照」不需要 1 分钟一问。旧配置里已写死的值不在此处迁移
- * （用户显式选过的值优先），需要改的走 POST /sync/autosync 的 remoteCheckMs。
- */
-export const DEFAULT_AUTOSYNC_REMOTE_CHECK_MS = 5 * 60 * 1000;
-
-/** 远端轮询间隔下限（15 s）：再短只是空转 fetch，收益为零 */
-export const MIN_AUTOSYNC_REMOTE_CHECK_MS = 15 * 1000;
-
-/** 远端轮询间隔上限（60 min）：比这更慢就不该叫「实时」了 */
-export const MAX_AUTOSYNC_REMOTE_CHECK_MS = 60 * 60 * 1000;
-
-/** 自动应用的最高风险等级（low = 只有低风险分区自动落盘；medium = 中风险 plugins/mcp 也自动落盘） */
-export type AutosyncAutoApplyTier = 'low' | 'medium';
-
-/** 缺省自动应用等级：medium（用户拍板：plugins/mcp 的中风险改动也要真自动，否则「同步所有改动」是假的） */
-export const DEFAULT_AUTOSYNC_AUTO_APPLY_TIER: AutosyncAutoApplyTier = 'medium';
-
-/**
- * 双侧都改（真冲突）时的自动裁决策略：
- *  - 'ask'   ：缺省 —— 保留冲突待人工裁决，冲突期间**零写入**（下行不动、上行不 force）；
- *  - 'local' ：用户显式选中才生效 —— **保留本机并推上去**（VS Code 风格）：本机版本成为新的
- *              远端最新，被覆盖的远端版本仍留在远端历史快照里，随时可回滚。
- *
- * SYN-05 为什么把缺省从 'local' 改成 'ask'：'local' 缺省会在「首轮」与「远端刚出现新快照」
- * 这两个高危时刻静默用本机覆盖远端最新（用户根本没看见那段远端改动就被盖掉）。缺省必须选
- * **安全且可逆**的一侧 = ask；想覆盖必须自己选，且首轮 / 远端有新快照时仍降级为 ask（forced）。
- *
- * 刻意**不提供** 'remote'：采用远端需要走 applyMergeResolutions，那条路径会整体应用所有
- * 可决断分区、绕过 risk.ts 的风险分级（audit-sync sync-F5），与「分区逐档放行」冲突。
- */
-export type AutosyncConflictPolicy = 'ask' | 'local';
-
-/** 缺省冲突策略：ask（冲突待人工裁决；显式写过 local 的旧配置仍按 local 生效） */
-export const DEFAULT_AUTOSYNC_CONFLICT_POLICY: AutosyncConflictPolicy = 'ask';
+/** 远端轮询间隔定义与 clampRemoteCheckMs 统一从 shared-constants.ts 复用（前后端同源，H 项倒计时不漂移）。 */
 
 /** 最近一次自动同步执行状态 */
 export type AutosyncRunStatus = 'success' | 'skipped' | 'failed' | 'partial';
@@ -104,11 +85,29 @@ export interface AutosyncConfig {
   autoApplyTier?: AutosyncAutoApplyTier;
   /** 双侧都改时的自动裁决策略（缺省 local：保留本机并推上去） */
   conflictPolicy?: AutosyncConflictPolicy;
-  /** 连续失败计数（用于通知判定） */
+  /** 连续失败计数（真实失败轮递增，真实成功/非空轮清零；upToDate 与 mutation-locked 绝不清零） */
   consecutiveFailures: number;
-  /** 最近一次自动同步执行时间（ISO-8601 UTC）；''/undefined = 从未执行 */
+  /**
+   * 最近一次自动同步**检查时间**（ISO-8601 UTC；含 upToDate 空轮、跳过、失败、成功等每一轮均刷新）；
+   * ''/undefined = 从未检查。启动触发不再使用本字段节流（见 lastSuccessAt）。
+   */
   lastRunAt?: string;
-  /** 最近一次自动同步执行状态 */
+  /**
+   * 最近一次检查的结果 snapshot：`'upToDate'`（本次检查无变化）或真实同步状态。
+   * 仅作 check 组事实记录：upToDate 空轮不覆写「最近一次真实同步结论」字段组，藉本字段区分「从未检查」与「已检查无变化」。
+   */
+  lastCheckStatus?: 'upToDate' | AutosyncRunStatus;
+  /**
+   * 最近一次**真实同步结论**的时间（ISO-8601 UTC；仅真实同步/失败/非 upToDate 跳过写入）；
+   * upToDate 空轮绝不刷新本字段（防止失败状态与真实结论时间被空轮检查覆盖）。
+   */
+  lastSyncAt?: string;
+  /**
+   * 最近一次自动同步**真实成功同步时间**（ISO-8601 UTC；upToDate 空轮、skipped、partial、failed 均不刷新）。
+   * 用途：`shouldTriggerStartupRun` 的重启节流基线；读不到（旧配置 / 从未成功同步）视为从未成功（立即跑启动轮）。
+   */
+  lastSuccessAt?: string;
+  /** 最近一次真实同步执行状态（upToDate 空轮不覆写，防止 failed 被洗白） */
   lastRunStatus?: AutosyncRunStatus;
   lastRunMessage?: string;
   /**
@@ -124,6 +123,8 @@ export interface AutosyncConfig {
   lastRunSkipCount?: number;
   /** 最近一次自动同步触发的同步历史条目 id */
   lastRunHistoryId?: string;
+  /** J 项：连续失败后的下次允许后台重试时刻（ISO-8601 UTC；成功/手动配置变更清空） */
+  lastRunNextRetryAt?: string;
 }
 
 /** 全通道配置视图（v2 文件直接读取；status 路由一次返回两个通道的状态）。 */
@@ -141,12 +142,6 @@ export function defaultAutosyncConfig(): AutosyncConfig {
     autoApplyTier: DEFAULT_AUTOSYNC_AUTO_APPLY_TIER,
     conflictPolicy: DEFAULT_AUTOSYNC_CONFLICT_POLICY,
   };
-}
-
-/** 远端轮询间隔夹取（非数字 / 越界一律回落到边界值，绝不写入 NaN）。 */
-export function clampRemoteCheckMs(value: number): number {
-  if (!Number.isFinite(value)) return DEFAULT_AUTOSYNC_REMOTE_CHECK_MS;
-  return Math.min(MAX_AUTOSYNC_REMOTE_CHECK_MS, Math.max(MIN_AUTOSYNC_REMOTE_CHECK_MS, Math.round(value)));
 }
 
 /** 从 v1 顶层字段（缺 schemaVersion 或 schemaVersion=1）解析单通道配置；非法字段回退缺省。 */
@@ -168,6 +163,17 @@ function parseV1Channel(obj: Record<string, unknown>): AutosyncConfig {
     cfg.conflictPolicy = obj['conflictPolicy'];
   }
   if (typeof obj['lastRunAt'] === 'string' && obj['lastRunAt'] !== '') cfg.lastRunAt = obj['lastRunAt'];
+  if (
+    obj['lastCheckStatus'] === 'upToDate'
+    || obj['lastCheckStatus'] === 'success'
+    || obj['lastCheckStatus'] === 'skipped'
+    || obj['lastCheckStatus'] === 'failed'
+    || obj['lastCheckStatus'] === 'partial'
+  ) {
+    cfg.lastCheckStatus = obj['lastCheckStatus'];
+  }
+  if (typeof obj['lastSyncAt'] === 'string' && obj['lastSyncAt'] !== '') cfg.lastSyncAt = obj['lastSyncAt'];
+  if (typeof obj['lastSuccessAt'] === 'string' && obj['lastSuccessAt'] !== '') cfg.lastSuccessAt = obj['lastSuccessAt'];
   if (typeof obj['lastRunStatus'] === 'string' && (obj['lastRunStatus'] === 'success' || obj['lastRunStatus'] === 'skipped' || obj['lastRunStatus'] === 'failed' || obj['lastRunStatus'] === 'partial')) {
     cfg.lastRunStatus = obj['lastRunStatus'];
   }
@@ -180,6 +186,9 @@ function parseV1Channel(obj: Record<string, unknown>): AutosyncConfig {
     cfg.lastRunSkipCount = obj['lastRunSkipCount'];
   }
   if (typeof obj['lastRunHistoryId'] === 'string') cfg.lastRunHistoryId = obj['lastRunHistoryId'];
+  if (typeof obj['lastRunNextRetryAt'] === 'string' && obj['lastRunNextRetryAt'] !== '') {
+    cfg.lastRunNextRetryAt = obj['lastRunNextRetryAt'];
+  }
   return cfg;
 }
 
@@ -272,6 +281,7 @@ export function clearLastRunResult(cfg: AutosyncConfig): AutosyncConfig {
   delete next.lastRunMessage;
   delete next.lastRunSkipReason;
   delete next.lastRunSkipCount;
+  delete next.lastRunNextRetryAt;
   return next;
 }
 
@@ -313,12 +323,16 @@ function toChannelPayload(cfg: AutosyncConfig): Record<string, unknown> {
     conflictPolicy: cfg.conflictPolicy ?? DEFAULT_AUTOSYNC_CONFLICT_POLICY,
   };
   if (cfg.lastRunAt !== undefined && cfg.lastRunAt !== '') payload['lastRunAt'] = cfg.lastRunAt;
+  if (cfg.lastCheckStatus !== undefined) payload['lastCheckStatus'] = cfg.lastCheckStatus;
+  if (cfg.lastSyncAt !== undefined && cfg.lastSyncAt !== '') payload['lastSyncAt'] = cfg.lastSyncAt;
+  if (cfg.lastSuccessAt !== undefined && cfg.lastSuccessAt !== '') payload['lastSuccessAt'] = cfg.lastSuccessAt;
   if (cfg.lastRunStatus !== undefined) payload['lastRunStatus'] = cfg.lastRunStatus;
   if (cfg.lastRunMessage !== undefined && cfg.lastRunMessage !== '') payload['lastRunMessage'] = cfg.lastRunMessage;
   // 空串/undefined 一律不写 → 本轮成功时，上一轮的跳过码/旧消息在文件里被真正清掉（issue #79）
   if (cfg.lastRunSkipReason !== undefined && cfg.lastRunSkipReason !== '') payload['lastRunSkipReason'] = cfg.lastRunSkipReason;
   if (cfg.lastRunSkipCount !== undefined) payload['lastRunSkipCount'] = cfg.lastRunSkipCount;
   if (cfg.lastRunHistoryId !== undefined && cfg.lastRunHistoryId !== '') payload['lastRunHistoryId'] = cfg.lastRunHistoryId;
+  if (cfg.lastRunNextRetryAt !== undefined && cfg.lastRunNextRetryAt !== '') payload['lastRunNextRetryAt'] = cfg.lastRunNextRetryAt;
   return payload;
 }
 

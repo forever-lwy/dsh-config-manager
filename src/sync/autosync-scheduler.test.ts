@@ -709,18 +709,126 @@ test('#146（follow-up）：引擎回 skipped:all-conflicted → 台账不得记
   assert.equal(skipped.status, 'skipped', '一个分区都没上行 = 成功但跳过（不是 failed，也不是 success）');
   assert.equal(skipped.skipReason, 'all-conflicted');
 });
-test('runOnce: startup 变体 → 只做 pull 合并，不上传', async () => {
+test('runOnce: startup 变体（本地无改动）→ 只做 pull 合并，不上传', async () => {
   const cfg: AutosyncConfig = { enabled: true, interval: '30m', startupMinIntervalMs: 300000, consecutiveFailures: 0 };
   const pushCalls: string[] = [];
   const engine = {
+    hasLocalChanges: async () => false,
     merge: async (): Promise<MergePlan> => makeMergePlan([['settings', 'useRemote']]),
     applyMergePlan: async () => ({ ok: true, applied: ['settings'], restoreId: 'r1', rolledBack: false, review: [], warnings: [] }),
     push: async () => { pushCalls.push('push'); return { ok: true, snapshotId: 'x', sections: [] as never, warnings: [] }; },
   };
   const { scheduler } = makeScheduler({ cfg, engine, history: [] });
   const result = await scheduler.runOnce('git', { startup: true });
-  assert.equal(result.direction, 'pull', 'startup 不上传');
-  assert.equal(pushCalls.length, 0, 'startup 变体不调用 push');
+  assert.equal(result.direction, 'pull', '本地无改动时不上传');
+  assert.equal(pushCalls.length, 0, '本地无改动不调用 push');
+});
+
+test('Group B(a): remote-poll upToDate 只刷 lastRunAt 不刷 lastSuccessAt；重启仍跑启动轮', async () => {
+  const MIN = 60_000;
+  let nowMs = Date.parse('2026-11-18T12:00:00.000Z');
+  let gitCfg: AutosyncConfig = {
+    enabled: true, interval: '30m', startupMinIntervalMs: 5 * MIN, consecutiveFailures: 0, realtime: false,
+    lastSuccessAt: new Date(nowMs - 10 * MIN).toISOString(),
+  };
+  let mergeCount = 0;
+  const engine = {
+    hasNewRemoteSnapshot: async () => false,
+    hasLocalChanges: async () => false,
+    merge: async (): Promise<MergePlan> => { mergeCount += 1; return makeMergePlan([]); },
+  };
+  const s1 = new AutoSyncScheduler({
+    syncDir: '/tmp/b-a1',
+    host: { log: nullLogger() },
+    makeSyncEngine: () => engine as unknown as SyncEngine,
+    msg: (k: string) => k,
+    runs: new RunRegistry(),
+    now: () => new Date(nowMs),
+    readConfig: async (ch) => (ch === 'git' ? gitCfg : { enabled: false, interval: '30m', startupMinIntervalMs: 5 * MIN, consecutiveFailures: 0, realtime: false }),
+    writeConfig: async (ch, c) => { if (ch === 'git') gitCfg = c; },
+    readSyncConfigFn: async () => ({ schemaVersion: 2, transport: 'git', git: { repoUrl: 'git@github.com:foo/bar.git' } }),
+    readHistoryFn: async () => ({ schemaVersion: 1, autosyncEntries: [], updatedAt: '' }),
+    appendHistoryFn: async () => {},
+  });
+  const emptyPoll = await s1.runOnce('git', { reason: 'remote-poll' });
+  assert.equal(emptyPoll.skipReason, 'upToDate');
+  assert.equal(gitCfg.lastRunAt, new Date(nowMs).toISOString(), 'lastRunAt 必须记录上次检查时间');
+  assert.equal(gitCfg.lastSuccessAt, new Date(nowMs - 10 * MIN).toISOString(), 'upToDate 空轮不得刷新 lastSuccessAt');
+
+  // 1 分钟后重启宿主（远低于 5 分钟 startupMinIntervalMs，但距 lastSuccessAt 已超 11 分钟）
+  nowMs += 60_000;
+  let startupRan = false;
+  const s2 = new AutoSyncScheduler({
+    syncDir: '/tmp/b-a2',
+    host: { log: nullLogger() },
+    makeSyncEngine: () => ({
+      hasNewRemoteSnapshot: async () => { startupRan = true; return false; },
+      hasLocalChanges: async () => false,
+      merge: async (): Promise<MergePlan> => { mergeCount += 1; return makeMergePlan([]); },
+    }) as unknown as SyncEngine,
+    msg: (k: string) => k,
+    runs: new RunRegistry(),
+    now: () => new Date(nowMs),
+    readConfig: async (ch) => (ch === 'git' ? gitCfg : { enabled: false, interval: '30m', startupMinIntervalMs: 5 * MIN, consecutiveFailures: 0, realtime: false }),
+    writeConfig: async (ch, c) => { if (ch === 'git') gitCfg = c; },
+    readSyncConfigFn: async () => ({ schemaVersion: 2, transport: 'git', git: { repoUrl: 'git@github.com:foo/bar.git' } }),
+    readHistoryFn: async () => ({ schemaVersion: 1, autosyncEntries: [], updatedAt: '' }),
+    appendHistoryFn: async () => {},
+    setTimer: () => 0 as unknown as ReturnType<typeof setTimeout>,
+    clearTimer: () => {},
+  });
+  s2.start();
+  await new Promise((r) => setTimeout(r, 20));
+  s2.stop();
+  assert.equal(startupRan, true, '空轮后 1 分钟重启必须仍执行启动检查（按 lastSuccessAt 节流）');
+  assert.equal(mergeCount, 0);
+});
+
+test('Group B(b): 启动轮 localDirty 时真的 push，且遇冲突仍受 SYN-05 降级 ask（绝不隐式 force）', async () => {
+  // 1) 无冲突：启动轮应合并远端后立即上行离线本地改动，并刷新 lastSuccessAt
+  const cfgClean: AutosyncConfig = { enabled: true, interval: '30m', startupMinIntervalMs: 300000, consecutiveFailures: 0 };
+  const pushCalls1: Array<{ force?: boolean } | undefined> = [];
+  const engine1 = {
+    hasNewRemoteSnapshot: async () => true,
+    hasLocalChanges: async () => true,
+    merge: async (): Promise<MergePlan> => makeMergePlan([['settings', 'useRemote']]),
+    applyMergePlan: async () => ({ ok: true, applied: ['settings'] as never, restoreId: 'r1', rolledBack: false, review: [], warnings: [] }),
+    push: async (opts?: { force?: boolean }) => {
+      pushCalls1.push(opts);
+      return { ok: true, snapshotId: 'snap-startup-up', sections: ['settings', 'skills'] as never, warnings: [] };
+    },
+  };
+  const h1 = makeScheduler({ cfg: cfgClean, engine: engine1, history: [] });
+  const r1 = await h1.scheduler.runOnce('git', { startup: true, reason: 'startup' });
+  assert.equal(r1.status, 'success');
+  assert.equal(r1.direction, 'both');
+  assert.equal(r1.pushedSnapshotId, 'snap-startup-up');
+  assert.equal(pushCalls1.length, 1, '启动轮离线改动必须触发 push');
+  assert.equal(pushCalls1[0]?.force, undefined, '绝不隐式 force');
+  assert.ok(h1.getConfig().lastSuccessAt, '真实同步成功后必须记录 lastSuccessAt');
+
+  // 2) 冲突 + 显式 local：启动轮仍强制降级 ask（SYN-05 forcedAsk）
+  const cfgLocal: AutosyncConfig = {
+    enabled: true, interval: '30m', startupMinIntervalMs: 300000, consecutiveFailures: 0,
+    conflictPolicy: 'local', lastSuccessAt: '2026-11-01T10:00:00.000Z',
+  };
+  const pushCalls2: Array<{ force?: boolean } | undefined> = [];
+  const engine2 = {
+    hasNewRemoteSnapshot: async () => true,
+    hasLocalChanges: async () => true,
+    merge: async (): Promise<MergePlan> => makeMergePlan([['settings', 'conflict']]),
+    push: async (opts?: { force?: boolean }) => {
+      pushCalls2.push(opts);
+      return { ok: false, snapshotId: '', sections: [] as never, warnings: [], conflict: true, message: '远端已推进' };
+    },
+  };
+  const h2 = makeScheduler({ cfg: cfgLocal, engine: engine2, history: [] });
+  const r2 = await h2.scheduler.runOnce('git', { startup: true, reason: 'startup' });
+  assert.equal(pushCalls2.length, 1);
+  assert.equal(pushCalls2[0]?.force, undefined, '启动轮遇冲突+remoteNew 时绝不绕过 SYN-05');
+  assert.equal(r2.forced, true, '必须记录 forced=true');
+  assert.equal(r2.skipReason, 'conflict');
+  assert.equal(h2.getConfig().lastSuccessAt, '2026-11-01T10:00:00.000Z', '冲突跳过不得刷新 lastSuccessAt');
 });
 
 test('runOnce: 连续两次执行不再 skip(conflict)（run 完成收尾）', async () => {
@@ -863,24 +971,26 @@ test('runOnce(#136)：纯下行（不上传）扣下叶级冲突 → partial(con
   assert.ok(getEntries().some((e) => e.status === 'partial' && e.direction === 'pull'), '历史留 partial');
 });
 
-test('incomplete downlink does not upload the partial local state over the remote snapshot', async () => {
-  const cfg: AutosyncConfig = { enabled: true, interval: '30m', startupMinIntervalMs: 300000, consecutiveFailures: 0 };
-  let pushed = false;
-  const engine = {
-    merge: async (): Promise<MergePlan> => makeMergePlan([['settings', 'useRemote']]),
-    applyMergePlan: async () => ({ ok: true, applied: ['settings'] as never, restoreId: 'retryable', rolledBack: false,
-      review: [], warnings: ['mode definition was not applied; baseline preserved'],
-      ineffective: [{ itemId: 'patch:dsh-modes-custom', adapter: 'plugins' }],
-    }),
-    push: async () => { pushed = true; return { ok: true, snapshotId: 'must-not-upload', sections: [] as never, warnings: [] }; },
-  };
-  const { scheduler, getEntries } = makeScheduler({ cfg, engine, history: [] });
-  const result = await scheduler.runOnce('git');
-  assert.equal(pushed, false);
-  assert.equal(result.status, 'partial');
-  assert.equal(result.skipReason, 'warning');
-  assert.ok(getEntries().some((entry) => entry.status === 'partial'));
-});
+for (const startup of [false, true]) {
+  test(`incomplete downlink preserves the remote snapshot (startup=${startup})`, async () => {
+    const cfg: AutosyncConfig = { enabled: true, interval: '30m', startupMinIntervalMs: 300000, consecutiveFailures: 0 };
+    let pushed = false;
+    const engine = {
+      merge: async (): Promise<MergePlan> => makeMergePlan([['settings', 'useRemote']]),
+      applyMergePlan: async () => ({ ok: true, applied: ['settings'] as never, restoreId: 'retryable', rolledBack: false,
+        review: [], warnings: ['mode definition was not applied; baseline preserved'],
+        ineffective: [{ itemId: 'patch:dsh-modes-custom', adapter: 'plugins' }],
+      }),
+      push: async () => { pushed = true; return { ok: true, snapshotId: 'must-not-upload', sections: [] as never, warnings: [] }; },
+    };
+    const { scheduler, getEntries } = makeScheduler({ cfg, engine, history: [] });
+    const result = await scheduler.runOnce('git', { startup });
+    assert.equal(pushed, false);
+    assert.equal(result.status, 'partial');
+    assert.equal(result.skipReason, 'warning');
+    assert.ok(getEntries().some((entry) => entry.status === 'partial'));
+  });
+}
 
 test('runOnce(#136)：只有下行告警、没有叶级冲突 → partial(warning)，不冒充 conflict', async () => {
   const cfg: AutosyncConfig = { enabled: true, interval: '30m', startupMinIntervalMs: 300000, consecutiveFailures: 0 };
@@ -1065,7 +1175,9 @@ test('双通道：git/webdav 同时 enabled → 各自独立排期；runOnce 写
   const result = await scheduler.runOnce('webdav');
   assert.equal(result.status, 'success', 'webdav 通道照常执行');
   assert.deepEqual(configs.git, gitBefore, 'git 通道配置未被 webdav 运行改变');
-  assert.equal(configs.webdav.lastRunStatus, 'success', 'webdav 通道写入自己的运行状态');
+  assert.equal(configs.webdav.lastCheckStatus, 'upToDate', 'webdav 通道记录本次检查状态为 upToDate');
+  assert.ok(configs.webdav.lastRunAt, 'webdav 通道写入自己的检查时间');
+  assert.equal(configs.webdav.lastRunStatus, undefined, 'upToDate 空轮不得写入真实同步结论');
 });
 test('审计 P5-2：一条通道到点只重排它自己，不得连带清掉另一条通道的定时器', async () => {
   const configs = {} as Record<SyncTransportType, AutosyncConfig>;
@@ -1909,6 +2021,429 @@ test('P2 反向控制：干净的成功轮不写待裁决（不能凭空挂一�
   const result = await scheduler.runOnce('git');
   assert.equal(result.status, 'success');
   assert.deepEqual(recorded, []);
+});
+
+test('Group C(a): autoApplyTier=low 纯下行扣下中风险分区 → pendingMerge 落盘 + partial(conflict) + 历史 conflictedSections 含该分区', async () => {
+  const cfg: AutosyncConfig = {
+    enabled: true, interval: '30m', startupMinIntervalMs: 300000, consecutiveFailures: 0,
+    autoApplyTier: 'low',
+  };
+  const recorded: string[][] = [];
+  const applied: string[][] = [];
+  const engine = {
+    hasNewRemoteSnapshot: async () => true,
+    hasLocalChanges: async () => false,
+    merge: async (): Promise<MergePlan> => makeMergePlan([['settings', 'useRemote'], ['plugins', 'useRemote']]),
+    applyMergePlan: async (plan: { autoApply: MergeSectionResult[] }) => {
+      const ids = plan.autoApply.map((s) => s.id);
+      applied.push(ids);
+      return { ok: true, applied: ids, restoreId: 'r1', rolledBack: false, review: [], warnings: [] };
+    },
+    push: async () => { throw new Error('纯下行轮不应 push'); },
+    recordPendingMerge: async (sections: readonly string[]) => { recorded.push([...sections]); return null; },
+  };
+  const { scheduler, getEntries } = makeScheduler({ cfg, engine: engine as unknown as SyncEngine, history: [] });
+  const result = await scheduler.runOnce('git');
+  assert.deepEqual(applied, [['settings']]);
+  assert.equal(result.status, 'partial', 'deferredSections 非空时纯下行轮绝不能报 success');
+  assert.equal(result.skipReason, 'conflict');
+  assert.deepEqual(result.conflictedSections, ['plugins']);
+  assert.deepEqual(recorded, [['plugins']], '纯下行扣下的 deferredSections 必须写入 pendingMerge');
+  const hist = getEntries().find((e) => e.status === 'partial');
+  assert.deepEqual(hist?.conflictedSections, ['plugins']);
+  assert.equal(hist?.skipReason, 'conflict');
+});
+
+test('Group C(b): 启动轮纯下行扣下叶级冲突（heldLeafSections）→ pendingMerge 必有记录', async () => {
+  const cfg: AutosyncConfig = { enabled: true, interval: '30m', startupMinIntervalMs: 300000, consecutiveFailures: 0 };
+  const recorded: string[][] = [];
+  const engine = {
+    hasNewRemoteSnapshot: async () => true,
+    hasLocalChanges: async () => false,
+    merge: async (): Promise<MergePlan> => makeMergePlan([['settings', 'useRemote'], ['plugins', 'useRemote']]),
+    applyMergePlan: async () => ({
+      ok: true,
+      applied: ['settings'] as never,
+      restoreId: 'r1',
+      rolledBack: false,
+      review: [{ id: 'patch:line-a', sectionId: 'plugins' as never, kind: 'key' as const, description: '叶级冲突' }],
+      warnings: ['有 1 个叶级冲突未裁决（分区：plugins）'],
+    }),
+    recordPendingMerge: async (sections: readonly string[]) => { recorded.push([...sections]); return null; },
+  };
+  const { scheduler } = makeScheduler({ cfg, engine: engine as unknown as SyncEngine, history: [] });
+  const result = await scheduler.runOnce('git', { startup: true, reason: 'startup' });
+  assert.equal(result.status, 'partial');
+  assert.equal(result.skipReason, 'conflict');
+  assert.deepEqual(recorded, [['plugins']], '启动轮扣下的叶级冲突必须进 pendingMerge');
+});
+
+test('Group D（P0-2）：upToDate 空轮不洗白 failed 状态与连续失败计数；3 连败告警照常触发；真实成功后才清零', async () => {
+  let nowMs = Date.parse('2026-11-18T10:00:00.000Z');
+  const warnings: string[] = [];
+  let shouldFail = true;
+  let dirty = true;
+  const cfg: AutosyncConfig = {
+    enabled: true, interval: '30m', startupMinIntervalMs: 300000, consecutiveFailures: 0, realtime: true,
+  };
+  let saved = cfg;
+  const engine = {
+    hasNewRemoteSnapshot: async () => false,
+    hasLocalChanges: async () => dirty,
+    push: async () => {
+      if (shouldFail) throw new Error('502 Bad Gateway');
+      return { ok: true, snapshotId: 'snap-ok', sections: [] as never, warnings: [] };
+    },
+  };
+  const logger = {
+    level: 'info' as const,
+    debug: () => {},
+    info: () => {},
+    warn: (m: string) => { warnings.push(m); },
+    error: () => {},
+  };
+  const scheduler = new AutoSyncScheduler({
+    syncDir: '/tmp',
+    host: { log: logger },
+    makeSyncEngine: () => engine as unknown as SyncEngine,
+    msg: (k: string) => k,
+    runs: new RunRegistry(),
+    now: () => new Date(nowMs),
+    readConfig: async () => saved,
+    writeConfig: async (_ch, c) => { saved = c; },
+    readSyncConfigFn: async () => ({ schemaVersion: 2, transport: 'git', git: { repoUrl: 'git@github.com:foo/bar.git' } }),
+    readHistoryFn: async () => ({ schemaVersion: 1, autosyncEntries: [], updatedAt: '' }),
+    appendHistoryFn: async () => {},
+  });
+
+  // 第 1 次真实失败（T0）
+  const r1 = await scheduler.runOnce('git', { reason: 'local-change' });
+  assert.equal(r1.status, 'failed');
+  assert.equal(saved.lastRunStatus, 'failed');
+  assert.equal(saved.consecutiveFailures, 1);
+  assert.equal(saved.lastRunMessage, '502 Bad Gateway');
+  assert.equal(saved.lastSyncAt, '2026-11-18T10:00:00.000Z');
+
+  // 第 1 次 remote-poll 空轮（T0 + 5m）：localCheck=false → upToDate
+  nowMs += 5 * 60_000;
+  const poll1 = await scheduler.runOnce('git', { reason: 'remote-poll' });
+  assert.equal(poll1.skipReason, 'upToDate');
+  assert.equal(poll1.consecutiveFailures, 1);
+  assert.equal(saved.lastRunAt, '2026-11-18T10:05:00.000Z', '检查时间刷新');
+  assert.equal(saved.lastCheckStatus, 'upToDate');
+  assert.equal(saved.lastSyncAt, '2026-11-18T10:00:00.000Z', '真实结论时间保持失败那一刻');
+  assert.equal(saved.lastRunStatus, 'failed', 'upToDate 空轮不得洗白 failed');
+  assert.equal(saved.lastRunMessage, '502 Bad Gateway', '错误原文必须保留');
+  assert.equal(saved.consecutiveFailures, 1, '连续失败计数不得归零');
+
+  // 第 2 次失败（T0 + 10m）+ 第 2 次 remote-poll（T0 + 15m）
+  nowMs += 5 * 60_000;
+  await scheduler.runOnce('git', { reason: 'local-change' });
+  assert.equal(saved.consecutiveFailures, 2);
+  nowMs += 5 * 60_000;
+  await scheduler.runOnce('git', { reason: 'remote-poll' });
+  assert.equal(saved.consecutiveFailures, 2);
+  assert.equal(saved.lastRunStatus, 'failed');
+  assert.equal(warnings.length, 0, '2 连败尚未达告警阈值');
+
+  // 第 3 次失败（T0 + 20m）→ 跨过空轮后仍顺利累计到 3 并触发告警
+  nowMs += 5 * 60_000;
+  await scheduler.runOnce('git', { reason: 'local-change' });
+  assert.equal(saved.consecutiveFailures, 3);
+  assert.ok(warnings.some((w) => w.includes('连续失败 3 次')), '跨空轮 3 连败必须触发告警: ' + JSON.stringify(warnings));
+
+  // 第 4 次：网络恢复且真实 push 成功（T0 + 25m）→ 清零失败计数、恢复 success
+  nowMs += 5 * 60_000;
+  shouldFail = false;
+  dirty = true;
+  const okRun = await scheduler.runOnce('git', { reason: 'local-change' });
+  assert.equal(okRun.status, 'success');
+  assert.equal(okRun.consecutiveFailures, 0);
+  assert.equal(saved.lastRunStatus, 'success');
+  assert.equal(saved.consecutiveFailures, 0);
+  assert.equal(saved.lastRunMessage, '');
+  assert.equal(saved.lastSyncAt, '2026-11-18T10:25:00.000Z');
+  assert.equal(saved.lastSuccessAt, '2026-11-18T10:25:00.000Z');
+});
+
+test('I 项：单轮自动同步（远端有新快照 + 本地有改动）复用本地导出，未改动分区最多 export 一次且写盘分区按需失效', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-autosync-round-cache-'));
+  try {
+    const devA = makeContext('win32', 'C:\\Users\\alice');
+    devA.settings.ns.set('general', { value: { theme: 'light' }, revision: 1, secrets: [] });
+    await devA.fs.writeFile('AGENTS.md', new TextEncoder().encode('# base rules\n'));
+    // devB 初始注册同 namespace（供 settings importer 写入）但取不同值，拉取 initPlan 后建立同一祖先基线
+    const devB = makeContext('win32', 'C:\\Users\\alice');
+    devB.settings.ns.set('general', { value: { theme: 'init' }, revision: 0, secrets: [] });
+
+    const adaptersA = createAdapters({ namespaces: ['general'] });
+    const adaptersB = createAdapters({ namespaces: ['general'] });
+    const transport = new E2eTransport();
+    const stateB = path.join(tmp, 'state-b');
+    await fs.mkdir(stateB, { recursive: true });
+
+    const engineA = new SyncEngine({
+      ctx: devA,
+      transport,
+      stateDir: path.join(tmp, 'state-a'),
+      adapters: adaptersA,
+      sections: ['settings', 'agentInstructions', 'plugins'],
+      importer: new Importer({ ctx: devA, adapters: adaptersA, snapshotStore: new MemSnapshotStore() }),
+      now: () => new Date('2026-11-18T12:00:00.000Z'),
+    });
+    await engineA.push({ force: true });
+
+    // 计数包装 adaptersB 各个 adapter.export（直接覆写实例属性，保留适配器类原型方法供 Importer 使用）
+    const exportCounts = new Map<string, number>();
+    for (const adapter of adaptersB) {
+      const origExport = adapter.export.bind(adapter);
+      adapter.export = async (...args: Parameters<typeof adapter.export>) => {
+        exportCounts.set(adapter.id, (exportCounts.get(adapter.id) ?? 0) + 1);
+        return origExport(...args);
+      };
+    }
+
+    const engineB = new SyncEngine({
+      ctx: devB,
+      transport,
+      stateDir: stateB,
+      localSnapshotsDir: path.join(tmp, 'local-snaps-b'),
+      adapters: adaptersB,
+      sections: ['settings', 'agentInstructions', 'plugins'],
+      importer: new Importer({ ctx: devB, adapters: adaptersB, snapshotStore: new MemSnapshotStore() }),
+      now: () => new Date('2026-11-18T12:05:00.000Z'),
+    });
+    // devB 先拉一次并以 useRemote 建好同一起点基线
+    const initPlan = await engineB.merge();
+    const initReport = await engineB.applyMergeResolutions(
+      initPlan.sections
+        .filter((s) => s.decision === 'conflict')
+        .map((s) => ({ id: s.id, action: 'useRemote' as const })),
+    );
+    assert.equal(initReport.ok, true, 'initReport: ' + JSON.stringify(initReport));
+    assert.deepEqual(initReport.pendingConflicts, [], 'init pending: ' + JSON.stringify(initReport));
+
+    // devA 改 settings 并推送远端新快照；devB 本机只改 agentInstructions；plugins 两端均未写 →
+    // 触发「远端有新 + 本地有改」一轮完整双向同步
+    devA.settings.ns.set('general', { value: { theme: 'dark' }, revision: 2, secrets: [] });
+    await engineA.push({ force: true });
+    await devB.fs.writeFile('AGENTS.md', new TextEncoder().encode('# local updated rules\n'));
+
+    exportCounts.clear();
+    let cfg: AutosyncConfig = {
+      enabled: true, interval: '30m', startupMinIntervalMs: 300000, consecutiveFailures: 0, realtime: true,
+    };
+    const scheduler = new AutoSyncScheduler({
+      syncDir: stateB,
+      host: { log: nullLogger() },
+      makeSyncEngine: () => engineB,
+      msg: (k: string) => k,
+      runs: new RunRegistry(),
+      now: () => new Date('2026-11-18T12:10:00.000Z'),
+      readConfig: async (_channel: SyncTransportType) => cfg,
+      writeConfig: async (_channel: SyncTransportType, next: AutosyncConfig) => { cfg = next; },
+      readSyncConfigFn: async (_channel: SyncTransportType) =>
+        ({ schemaVersion: 2, transport: 'git', git: { repoUrl: 'https://example.com/repo.git' } }) as SyncConfig,
+      readHistoryFn: async () => ({ schemaVersion: 1, autosyncEntries: [], updatedAt: '' }),
+      appendHistoryFn: async () => {},
+      setTimer: () => 0 as unknown as ReturnType<typeof setTimeout>,
+      clearTimer: () => {},
+      minTriggerGapMs: 0,
+    });
+
+    const res = await scheduler.runOnce('git', { reason: 'local-change' });
+    assert.equal(res.direction, 'both', 'unexpected direction: ' + JSON.stringify(res));
+    assert.ok(Boolean(res.pushedSnapshotId), '本地改动必须推上远端: ' + JSON.stringify(res));
+    assert.equal((devB.settings.ns.get('general')?.value as { theme?: string } | undefined)?.theme, 'dark', '远端 settings 改动必须正常写盘');
+    assert.equal(
+      exportCounts.get('plugins'),
+      1,
+      `未被 applyMergePlan 写入的 plugins 整轮（hasLocalChanges + merge + push）只允许 export 1 次，实测=${exportCounts.get('plugins')}`,
+    );
+    assert.equal(
+      exportCounts.get('settings'),
+      3,
+      `被 applyMergePlan 写入的 settings 仅在写入前 1 次 + exportAppliedSections 1 次 + 失效后 push 1 次，实测=${exportCounts.get('settings')}`,
+    );
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('J 项：连续失败按指数退避拉长定时器与 lastRunNextRetryAt（1h 封顶），恢复成功后清零退避', async () => {
+  let nowMs = Date.parse('2026-11-18T12:00:00.000Z');
+  let shouldFail = true;
+  let pushCalls = 0;
+  const scheduledDelays: number[] = [];
+  const timerCallbacks: Array<{ fn: () => void; ms: number; cleared: boolean }> = [];
+
+  let cfg: AutosyncConfig = {
+    enabled: true,
+    interval: '30m',
+    startupMinIntervalMs: 300_000,
+    consecutiveFailures: 0,
+    realtime: true,
+    remoteCheckMs: 5 * 60_000,
+    // 跳过启动轮以便精确观察定时器和失败退避演变
+    lastSuccessAt: '2026-11-18T11:59:00.000Z',
+  };
+  const scheduler = new AutoSyncScheduler({
+    syncDir: '/tmp',
+    host: { log: nullLogger() },
+    makeSyncEngine: () => ({
+      listSnapshots: async () => [],
+      hasNewRemoteSnapshot: async () => false,
+      hasLocalChanges: async () => true,
+      async push() {
+        pushCalls += 1;
+        if (shouldFail) throw new Error('connect ETIMEDOUT');
+        return { ok: true, snapshotId: 'snap-recovered', sections: ['settings'], warnings: [] };
+      },
+    } as unknown as SyncEngine),
+    msg: (k: string) => k,
+    runs: new RunRegistry(),
+    now: () => new Date(nowMs),
+    readConfig: async () => cfg,
+    writeConfig: async (_ch, next) => { cfg = next; },
+    readSyncConfigFn: async () => ({ schemaVersion: 2, transport: 'git', git: { repoUrl: 'https://example.com/repo.git' } }) as SyncConfig,
+    readHistoryFn: async () => ({ schemaVersion: 1, autosyncEntries: [], updatedAt: '' }),
+    appendHistoryFn: async () => {},
+    setTimer: (fn, ms) => {
+      const entry = { fn, ms, cleared: false };
+      timerCallbacks.push(entry);
+      scheduledDelays.push(ms);
+      return entry as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimer: (handle) => {
+      (handle as unknown as { cleared: boolean }).cleared = true;
+    },
+    minTriggerGapMs: 0,
+  });
+
+  scheduler.start();
+  await tick();
+  await tick();
+  assert.ok(scheduledDelays.includes(5 * 60_000), '初始 remote-poll 为 5m: ' + JSON.stringify(scheduledDelays));
+
+  // 第 1 次失败（T0）→ 5m * 2 = 10m
+  await scheduler.runOnce('git', { reason: 'local-change' });
+  await tick();
+  assert.equal(cfg.consecutiveFailures, 1);
+  assert.equal(cfg.lastRunNextRetryAt, new Date(nowMs + 10 * 60_000).toISOString());
+  const activePollDelay1 = timerCallbacks.filter((t) => !t.cleared).map((t) => t.ms);
+  assert.ok(activePollDelay1.includes(10 * 60_000), '1 连败后定时器重排为 10m: ' + JSON.stringify(activePollDelay1));
+
+  // 退避窗口内 trigger('remote-poll') 必须被节流，而 manual 照常执行
+  const beforePollCalls = pushCalls;
+  nowMs += 5 * 60_000;
+  scheduler.trigger('git', 'remote-poll');
+  await tick();
+  assert.equal(pushCalls, beforePollCalls, '退避期内不得再跑 remote-poll 形成失败风暴');
+
+  // 推进到第 1 次退避窗口之后再败 3 次：20m → 40m → 60m（1h 封顶）
+  nowMs += 6 * 60_000; // T0 + 11m
+  await scheduler.runOnce('git', { reason: 'manual' });
+  assert.equal(cfg.consecutiveFailures, 2);
+  assert.equal(cfg.lastRunNextRetryAt, new Date(nowMs + 20 * 60_000).toISOString());
+
+  nowMs += 25 * 60_000;
+  await scheduler.runOnce('git', { reason: 'manual' });
+  assert.equal(cfg.consecutiveFailures, 3);
+  assert.equal(cfg.lastRunNextRetryAt, new Date(nowMs + 40 * 60_000).toISOString());
+
+  nowMs += 45 * 60_000;
+  await scheduler.runOnce('git', { reason: 'manual' });
+  assert.equal(cfg.consecutiveFailures, 4);
+  assert.equal(cfg.lastRunNextRetryAt, new Date(nowMs + 60 * 60_000).toISOString(), '连续失败 >=4 次退避封顶 1h');
+
+  // 恢复成功后必须清除退避时间，定时恢复为 5m
+  shouldFail = false;
+  nowMs += 65 * 60_000;
+  const recovered = await scheduler.runOnce('git', { reason: 'manual' });
+  assert.equal(recovered.status, 'success');
+  assert.equal(cfg.consecutiveFailures, 0);
+  assert.equal(cfg.lastRunNextRetryAt, undefined);
+  scheduler.stop();
+});
+
+test('J 项：local-change 撞短暂 mutation-locked 时安排补偿重试并丢不掉脏标志；stale 残留锁不空转', async () => {
+  let lockState: 'LOCKED' | 'ACQUIRED' | 'STALE_LOCK_DETECTED' = 'LOCKED';
+  let localDirty = true;
+  let pushCalls = 0;
+  const retryTimers: Array<{ fn: () => void; ms: number; cleared: boolean }> = [];
+
+  let cfg: AutosyncConfig = {
+    enabled: true, interval: '30m', startupMinIntervalMs: 300_000, consecutiveFailures: 0, realtime: true,
+  };
+  const lockPort = {
+    async acquire() {
+      if (lockState === 'ACQUIRED') {
+        return { state: 'ACQUIRED' as const, token: { ownershipPath: '/tmp/lock', instanceId: 'i1', acquiredAt: 1 } };
+      }
+      if (lockState === 'STALE_LOCK_DETECTED') {
+        return { state: 'STALE_LOCK_DETECTED' as const, token: null };
+      }
+      return { state: 'LOCKED' as const, token: null };
+    },
+    async release() {},
+    validate() { return true; },
+  } as unknown as import('../utils/env-lock.ts').MutationLockPort;
+
+  const scheduler = new AutoSyncScheduler({
+    syncDir: '/tmp',
+    host: { log: nullLogger() },
+    mutationLock: lockPort,
+    makeSyncEngine: () => ({
+      listSnapshots: async () => [],
+      hasNewRemoteSnapshot: async () => false,
+      hasLocalChanges: async () => localDirty,
+      async push() {
+        pushCalls += 1;
+        localDirty = false;
+        return { ok: true, snapshotId: 'snap-after-lock', sections: ['settings'], warnings: [] };
+      },
+    } as unknown as SyncEngine),
+    msg: (k: string) => k,
+    runs: new RunRegistry(),
+    now: () => new Date('2026-11-18T12:00:00.000Z'),
+    readConfig: async () => cfg,
+    writeConfig: async (_ch, next) => { cfg = next; },
+    readSyncConfigFn: async () => ({ schemaVersion: 2, transport: 'git', git: { repoUrl: 'https://example.com/repo.git' } }) as SyncConfig,
+    readHistoryFn: async () => ({ schemaVersion: 1, autosyncEntries: [], updatedAt: '' }),
+    appendHistoryFn: async () => {},
+    setTimer: (fn, ms) => {
+      const rec = { fn, ms, cleared: false };
+      retryTimers.push(rec);
+      return rec as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimer: (h) => {
+      (h as unknown as { cleared: boolean }).cleared = true;
+    },
+    minTriggerGapMs: 0,
+    lockRetryDelayMs: 1200,
+  });
+
+  // 1) local-change 撞短暂活跃锁 → skipped(mutation-locked) 且排队 1200ms 补偿重试
+  const lockedRes = await scheduler.runOnce('git', { reason: 'local-change' });
+  assert.equal(lockedRes.skipReason, 'mutation-locked');
+  assert.equal(pushCalls, 0);
+  const firstRetry = retryTimers.find((t) => !t.cleared);
+  assert.ok(firstRetry !== undefined && firstRetry.ms === 1200, '撞活跃锁后必须排 1200ms 补偿定时器');
+
+  // 2) 若远端轮询先到期，也因待补推标志自动升级查本地；此时锁释放 → 一举推上远端并清空补偿标记
+  lockState = 'ACQUIRED';
+  await scheduler.runOnce('git', { reason: 'remote-poll' });
+  assert.equal(pushCalls, 1, 'pendingDirty 存在时即使 remote-poll 也要检查并补推本地改动');
+  assert.equal(retryTimers.every((t) => t.cleared), true, '成功推送后残留锁重试定时器必须清理');
+
+  // 3) stale 残留锁不会空转排补偿定时器
+  retryTimers.length = 0;
+  localDirty = true;
+  lockState = 'STALE_LOCK_DETECTED';
+  const staleRes = await scheduler.runOnce('git', { reason: 'local-change' });
+  assert.equal(staleRes.skipReason, 'mutation-lock-stale');
+  assert.equal(retryTimers.length, 0, 'stale 残留锁不能自愈，绝不空转重试');
+  scheduler.stop();
 });
 
 
