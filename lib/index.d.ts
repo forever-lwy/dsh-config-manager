@@ -76,7 +76,7 @@ export declare const name = "config-manager";
 /** Services required before the engine can mount (present in every profile). */
 export declare const inject: string[];
 /** Plugin version, kept in sync with package.json ("version"). */
-export declare const PLUGIN_VERSION = "0.10.2";
+export declare const PLUGIN_VERSION = "0.12.1";
 /**
  * Star 引导弹窗指向的 GitHub 仓库（用户引导点 Star 的目标）。
  * 与 package.json 的 repository 字段保持一致；界面不可改（硬编码，参照
@@ -194,117 +194,7 @@ export declare class DshPluginsFacade implements PluginsFacade {
         needsRestart: boolean;
     }>;
 }
-/**
- * 宿主 `sessionPersistence` 的 API 形状（**按 API 形状探测，绝不按 DSH 版本号猜**）。
- *
- * 为什么必须探测：DSH 的会话存储换过基线 —— 新基线有 `open()`（handle 形态，`list()` 的元素是
- * 带 `header` 的 snapshot 对象），旧基线只有服务级的 `readFrom()` / `append()`（header 字段
- * **平铺在元素上**）。本插件只读 `list()` 的结果，而两种形状里 header 的位置不同。
- *
- * 真机事故级的后果（F-1）：按写死的形状读，在另一种宿主上「一个都匹配不上」——
- * `reindexSessionHeader` 恒 false、`parentRelations` 退化成**空 Map**（而空 Map 还会进 5 s 的
- * TTL 缓存），于是「导出子代理会话时连带父对话」这条已经修好的能力在旧宿主上**静默失效**。
- * 参照竞品 dsh-claude-move 的 isSessionHandle / storedSessionIdOf（index.mjs:88-154）。
- */
-export type SessionPersistenceShape = 'handle' | 'legacy' | 'unknown';
-/** 会话存储**列举**接口的最小形状（两种基线都有 `list()`；本插件只读它，不写会话）。 */
-export interface SessionListService {
-    list(): Promise<readonly unknown[]>;
-}
-/** 按 API 形状探测会话存储基线：有 `open` → handle；只有 `readFrom`/`append` → legacy；都没有 → unknown。 */
-export declare function sessionPersistenceShapeOf(service: unknown): SessionPersistenceShape;
-/** 归一后的列举元素 header 视图（只含本插件用到的字段）。 */
-export interface ListedSessionView {
-    id: string;
-    /** 父会话 id（磁盘 header 名 `parentSession`；DSH 的 RPC 投影名 `parentSessionId` 一并认） */
-    parent?: string;
-    /** header.origin（'subagent' = 子代理会话）——原样保留，不在这里做筛选 */
-    origin: unknown;
-    /**
-     * **原样的 header 对象**（handle 形态 = `element.header`；legacy 形态 = 元素自身）。
-     * 回传给 DSH `WorkspaceRegistry.indexHeader()` 时必须用它 —— 绝不自己造一个 header。
-     */
-    raw: unknown;
-}
-/**
- * 把一个列举元素归一成 header 视图（**两种基线形状都认**）。
- *
- * 认不出 id → undefined：这是「读侧兼容失败」的唯一信号，调用方必须**响亮处理**
- * （记日志 / 抛错），绝不当成「本机没有会话」。
- */
-export declare function normalizeListedSession(element: unknown): ListedSessionView | undefined;
-/** 归位成功的两种情形（都经 `list()` 复核过）。 */
-export type WorkspaceAttachSuccessReason = 
-/** 官方 fork 已经归位（能按成员/血缘解析到工作区）——本兜底只补复核，不重复写。 */
-'already-attached'
-/** 本兜底真的写成功且复核通过。 */
- | 'attached';
-/**
- * 归位失败的具体理由（机器码）。
- *
- * 为什么必须区分而不是一个笼统的 `false`：真机现场「回退后子会话进未分组」长期不可见，
- * 根因之一就是 attach 失败被吞成布尔（无日志、无理由）。每一档都能单独定位：
- *  · registry-unavailable / registry-list-unavailable / registry-list-failed —— 服务缺失或形状不符；
- *  · attach-session-missing —— 工作区记录上**没有** `attachSession`（形状不符，未发起任何写）；
- *  · attach-rejected —— `attachSession` 真的抛错（目录不存在 / cwd 对不上 / 域未就绪）；
- *  · directory-missing —— `resolveByPath` 在 realpath 阶段拒绝，或回落档 realpath 失败（目录不存在）；
- *  · no-workspace-for-cwd —— 目录存在但不属于任何已注册工作区；
- *  · cwd-unavailable —— 读不到子会话 cwd（绝不猜路径）；
- *  · verify-failed —— 写调用没抛错，但 `list()` 复核不含该子会话（最终判据不通过，**不许报成功**）；
- *  · unexpected-error —— 其它未预期异常。
- */
-export type WorkspaceAttachFailureReason = 'registry-unavailable' | 'registry-list-unavailable' | 'registry-list-failed' | 'attach-session-missing' | 'attach-rejected' | 'directory-missing' | 'no-workspace-for-cwd' | 'cwd-unavailable' | 'verify-failed' | 'unexpected-error';
-/** 归位失败（`detail` 是技术细节：errno / 路径 / 形状码，供日志与排查，不是用户文案）。 */
-export interface WorkspaceAttachFailure {
-    ok: false;
-    reason: WorkspaceAttachFailureReason;
-    detail?: string;
-}
-/** 一次工作区归位的结果（成功/失败都带**具体**理由）。 */
-export type WorkspaceAttachOutcome = {
-    ok: true;
-    reason: WorkspaceAttachSuccessReason;
-    workspaceId?: string;
-} | WorkspaceAttachFailure;
-/** 归位失败时给调用方的 warning 串（稳定前缀 + 具体理由码）。 */
-export declare const WORKSPACE_ATTACH_FAILED_PREFIX = "workspace-attach-failed";
-/**
- * DSH 官方 fork 在「子会话已创建、但 `workspace.attachSession` 失败」时抛的错误码。
- *
- * 依据 DSH 源码：`dsh-api-session-controller/lib/index.js` L829-836 抛
- * `new RemoteError('session/workspace-attach-failed', …, { sessionId: childId, workspaceId })`。
- */
-export declare const WORKSPACE_ATTACH_FAILED_ERROR_CODE = "session/workspace-attach-failed";
-/**
- * 从官方 fork 的 `session/workspace-attach-failed` 错误里取回**已经创建好的子会话 id**。
- *
- * 字段名**不是猜的** —— DSH 自己的客户端就是这么取的（同款姿势）：
- * `dsh-api-session-controller/lib/client.js` L3013-3015 的 `workspaceAttachSessionId(error)`：
- *   `error.code === 'session/workspace-attach-failed' ? error.details.sessionId : undefined`
- * 错误类是 `dsh-typert-protocol/lib/index.js` L11-28 的 `RemoteError`（`code` + `details`；
- * DSH 明文规定「判别只按 code，never by instanceof」，故这里也只按 `code`，不 import 那门包）。
- *
- * 形状不符（不是对象 / code 不是这个 / 没有 details.sessionId / 空串）一律 undefined ——
- * 调用方据此**保持现状**报 fork-failed，绝不假装成功、也绝不猜别的字段名。
- */
-export declare function workspaceAttachFailureChildId(error: unknown): string | undefined;
-/**
- * 归位失败 → warning 串；成功 → undefined。
- *
- * 为什么是「前缀:理由码」而不是新字段：`RollbackForkSeam`（core/types.ts，本任务 scope 外）的返回
- * 形状只有 `{ childSessionId, warning? }`，warning 是**唯一**能把具体理由带到调用方的通道；
- * core 只判「非空」并落成 `rollback.guidance.sessionNotAttached`（界面如实上屏），
- * 前缀保持稳定以便既有 grep / 诊断脚本继续命中。
- */
-export declare function workspaceAttachWarningOf(outcome: WorkspaceAttachOutcome): string | undefined;
-/**
- * 目录同一性比较用的折叠（**只在 `resolveByPath` 拿不到时的回落档**使用）。
- *
- * 分隔符统一为 `/`；win32 大小写不敏感（Windows 路径大小写等价）。
- * 注意：本函数只比较**两侧都经 realpath 规范化**过的路径 —— 绝不拿「原样 cwd」与「规范 path」直接比，
- * 那正是真机 2026-10-12 的根因（工作区 path 经 `realpathNormalize`、会话头 cwd 是原样字符串）。
- */
-export declare function foldWorkspacePath(value: string): string;
+export { normalizeListedSession, sessionPersistenceShapeOf, workspaceAttachFailureChildId, workspaceAttachWarningOf } from './core/host-session-shapes.ts';
 export declare class DshSessionStoreFacade implements SessionStoreFacade {
     private readonly ctx;
     /** DSH 缺省会话根（配置改过时只影响快路径命中率，慢路径仍正确） */

@@ -17,10 +17,10 @@ import { SyncWatcher } from './sync-watcher.ts';
 /** 间隔 → ms 换算（§4.3） */
 export declare function intervalToMs(interval: AutosyncInterval): number;
 /**
- * 启动触发下载合并且满足阈值（now - lastRunAt >= startupMinIntervalMs）？
- * lastRunAt 为 undefined（从未运行）→ true。
+ * 启动触发检查并满足阈值（now - lastSuccessAt >= startupMinIntervalMs）？
+ * lastSuccessAt 为 undefined / '' / 不可解析（从未成功同步或旧配置无该字段）→ true（立即跑启动轮）。
  */
-export declare function shouldTriggerStartupRun(lastRunAt: string | undefined, startupMinIntervalMs: number, nowMs?: number): boolean;
+export declare function shouldTriggerStartupRun(lastSuccessAt: string | undefined, startupMinIntervalMs: number, nowMs?: number): boolean;
 /** runOnce 执行结果 */
 export interface AutosyncRunResult {
     status: 'success' | 'skipped' | 'failed' | 'partial';
@@ -84,7 +84,7 @@ export declare function resolveConflictPushPolicy(args: {
  * reason 只进日志，用来说明这一轮是被谁叫醒的（排障时能区分「定时兜底」与「真有事发生」）。
  */
 export interface AutosyncRunOptions {
-    /** true = 启动触发变体：只做下行合并，不上传。 */
+    /** true = 启动触发轮次（支持先下行合并，再在无越权冲突策略保护下推送离线本地改动）。 */
     startup?: boolean;
     /** 触发来源：interval / remote-poll / local-change / manual / startup / enable-toggle。 */
     reason?: string;
@@ -171,6 +171,8 @@ export interface AutoSyncSchedulerOptions {
     makeWatcher?: (opts: WatcherFactoryOptions) => SyncWatcher;
     /** 触发合并窗口（ms）：连续保存/连续远端探测只跑一轮。缺省 3000。 */
     minTriggerGapMs?: number;
+    /** J 项：短暂环境锁阻塞后补偿重试基础延迟（ms；缺省 DEFAULT_LOCK_RETRY_BASE_MS=15s，测试可注入小值） */
+    lockRetryDelayMs?: number;
     /**
      * 读磁盘上仍在等裁决的分区（issue #146 F9）。缺省读 `<syncDir>/sync-state.json` 的 pendingMerge，
      * 与 SyncEngine 的 stateDir 同源（装配处两处都是 syncDir）；测试注入内存实现，免碰真实文件。
@@ -220,7 +222,14 @@ export declare class AutoSyncScheduler {
     private readonly profile;
     private readonly makeWatcher;
     private readonly minTriggerGapMs;
+    private readonly lockRetryBaseMs;
     private readonly readPendingMerge;
+    /** J 项：内存中缓存各通道的退避截止时间，供 trigger() 同步过滤后台轮询 */
+    private readonly nextRetryAtMs;
+    /** J 项：因短暂环境锁阻塞（mutation-locked）而未落定的脏通道，待定时重试或下轮轮询补扫 */
+    private readonly pendingDirtyChannels;
+    private readonly lockRetryTimers;
+    private readonly lockRetryAttempts;
     /** SEC-03：已 warn 过的「地址被拒」成因（键 = 通道 + 成因文本），进程内去重。 */
     private readonly reportedConfigIssues;
     private stopped;
@@ -254,6 +263,9 @@ export declare class AutoSyncScheduler {
     stop(): void;
     /** 重新加载配置（路由 POST /sync/autosync 后调用；重排所有通道定时器）。 */
     reload(): Promise<void>;
+    private syncRetryCache;
+    private clearDirtyRetry;
+    private scheduleDirtyLockRetry;
     private refreshTimers;
     /**
      * 外部触发一次运行（本地改动 / 远端探测 / 另一通道让位）。
@@ -270,24 +282,24 @@ export declare class AutoSyncScheduler {
      * 30m 永远等不到 → 纯定时器模式下慢通道永久饥饿（审计 P5-1，虚拟时钟 180min 实测 git 只跑 1 次）。
      */
     private scheduleIntervalTimers;
-    /** 单个通道的一次性 interval 排期（触发后只重排这一个通道）。 */
+    /** 单个通道的一次性 interval 排期（触发后只重排这一个通道；失败退避期间拉长到 lastRunNextRetryAt）。 */
     private scheduleChannelTimer;
     /**
-     * realtime 通道的远端轮询：按 remoteCheckMs（缺省 60s）排一次性定时器。
-     * 轮询只是「叫醒一轮 runOnce」—— 是否真的下载仍由 detectRemoteNew 判定，
-     * 所以哪怕每 60s 叫醒一次，无变化时也只会记一条 upToDate 而不会反复传输。
+     * realtime 通道的远端轮询：按 channel 独立排一次性定时器，不因另一通道触发重置别人，
+     * 并在连续失败时随 lastRunNextRetryAt 指数退避（J 项，避免固定节奏失败风暴）。
      */
     private scheduleRemoteTimers;
+    private scheduleRemoteChannelTimer;
     /** 按「enabled && realtime」重算监听集合：需要就挂、全关就拆（绝不留下空转句柄）。 */
     private setupWatchers;
     /** watcher 回调：任一批改动 → 让所有 realtime 通道各跑一轮（各自有变化检测，不会空转传输）。 */
     private onLocalChange;
-    /** 启动触发下载合并（每个 enabled 通道；受各自 startupMinIntervalMs 阈值约束）。 */
+    /** 启动触发同步（每个 enabled 通道；受各自 lastSuccessAt 与 startupMinIntervalMs 阈值约束）。 */
     private startupRuns;
     /**
      * 执行一次指定通道的自动同步（§6.1）。
      * @param channel - 同步通道（git / webdav；各自独立的配置与运行状态）
-     * @param opts.startup - true 表示启动触发变体（只做 Phase A+B，不做 Phase C push）
+     * @param opts.startup - true 表示启动触发（支持先合并下行，再按冲突策略保护上行离线本地改动）
      */
     runOnce(channel: SyncTransportType, opts?: AutosyncRunOptions): Promise<AutosyncRunResult>;
     private runOnceInternal;

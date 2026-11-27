@@ -61,6 +61,14 @@ export interface SelectionUnit {
    */
   parentSessionId?: string
   /**
+   * 本单元挂在哪些父单元下面（跨分区展示嵌套；**目前只有附件单元会带**）。
+   *
+   * 取值 = 完整单元 id（`sessions:<projectKey>/<sessionId>`）。同一附件被多条会话引用时有多个父 id，
+   * 于是它在每个父下面各出现一行（用户选择：一处取消勾选即不带 —— 勾选仍是同一个单元 id，不复制实体）。
+   * 缺省 = 不知道归属（分区里平铺渲染），**不是**空数组。
+   */
+  parentUnitIds?: string[]
+  /**
    * 空白会话（从未提问过；宿主下发的**事实**，只有 sessions 分区可能有值）。
    *
    * 用途：DSH 自己给这类会话的标题是本地化的「新会话」—— 界面据此显示同样的占位名，
@@ -206,6 +214,7 @@ export function sectionsFromPreview(
       ...(u.sessionIds !== undefined ? { sessionIds: u.sessionIds } : {}),
       ...(u.projectKey !== undefined ? { projectKey: u.projectKey } : {}),
       ...(u.parentSessionId !== undefined ? { parentSessionId: u.parentSessionId } : {}),
+      ...(u.parentUnitIds !== undefined && u.parentUnitIds.length > 0 ? { parentUnitIds: u.parentUnitIds } : {}),
       ...(u.blank === true ? { blank: true } : {}),
       // 「按插件看」的树骨架（宿主下发的静态区域清单；缺省 = 该插件没有已知关联）
       ...(u.relatedAreas !== undefined && u.relatedAreas.length > 0 ? { relatedAreas: u.relatedAreas } : {}),
@@ -485,6 +494,12 @@ export function buildExportRequest(sel: Selection, nodes: SelectionSection[]): E
   const includeItems: Partial<Record<SectionId, string[]>> = {}
   let partial = false
   for (const node of nodes) {
+    /**
+     * 附件分区不参与这一轮：它没有自己的勾选框，只能由「哪些对话被勾选」推导出来（见下面那段）。
+     * 让它照常走 `sel.sections` 的话，用户把会话整段取消之后附件仍留在 sections 里 —— 包里就会出现
+     * 一堆没有对话引用的图片对象，正是 A6 要消灭的那种「附件分区的独立开关」。
+     */
+    if (node.section === 'attachments') continue
     if (!sel.sections.includes(node.section)) continue
     if (node.units.length === 0) {
       only.push(node.section)
@@ -496,6 +511,37 @@ export function buildExportRequest(sel: Selection, nodes: SelectionSection[]): E
     if (ids.length !== node.units.length) {
       includeItems[node.section] = ids
       partial = true
+    }
+  }
+  /**
+   * 附件没有自己的勾选框（A6：分区行已从选择器删除），它**随被勾选的对话自动带上**。
+   *
+   * 判据是「附件挂在哪条对话下」（宿主算出的 parentUnitIds）与那条对话此刻是否被勾选：
+   * 导出请求因此不再依赖「用户看见过附件分区」这件事 —— 分区行藏起来之后，用户勾一个对话，
+   * 包里仍有它的图片与文件对象，与用户对「备份这个对话」的预期一致。
+   *
+   * 只列**有对话要它**的附件：孤儿对象（没有任何勾选对话引用）一律不进来，避免把整库 596 个
+   * 附件一次性塞进包里（A6 的另一半语义）。用户单独取消某张图（会话行下的子行）时，它就在
+   * `excluded` 里，这里自然被剔掉 —— 白名单只给真正要的 id。
+   */
+  const attachmentsNode = nodes.find((n) => n.section === 'attachments')
+  if (attachmentsNode !== undefined && only.includes('sessions')) {
+    const sessionsNode = nodes.find((n) => n.section === 'sessions')
+    const pickedSessions = new Set(
+      (sessionsNode?.units ?? []).filter((u) => !sel.excluded.includes(u.id)).map((u) => u.id),
+    )
+    if (pickedSessions.size > 0) {
+      const ids = attachmentsNode.units
+        .filter((u) => !sel.excluded.includes(u.id))
+        .filter((u) => (u.parentUnitIds ?? []).some((parent) => pickedSessions.has(parent)))
+        .map((u) => u.id)
+      if (ids.length > 0) {
+        only.push('attachments')
+        // 一律给白名单：即使本次要的正好是清单全集，也把「哪些对象」写死在请求里，
+        // 免得将来清单里多出一个没人引用的孤儿时被整分区口径顺带带走。
+        includeItems.attachments = ids
+        partial = true
+      }
     }
   }
   return partial ? { only, includeItems } : { only }
@@ -680,8 +726,17 @@ export type SessionWorkspaceCouplingFocus = 'sessions' | 'workspaces' | 'both'
  * 反向刻意不加（勾着工作区、会话清单没读）：那种状态下会话单元根本不在选择器里，没有需要联动的会话。
  */
 export function couplingInventorySections(sections: readonly SectionId[]): SectionId[] {
-  if (!sections.includes('sessions') || sections.includes('workspaces')) return [...sections]
-  return [...sections, 'workspaces']
+  if (!sections.includes('sessions')) return [...sections]
+  const out = [...sections]
+  // 工作区：会话单元上的 sessionIds / projectKey 是「会话属于哪个工作区」的唯一数据源（见上）
+  if (!out.includes('workspaces')) out.push('workspaces')
+  /**
+   * 附件：会话行下面的附件子树（G5）只能由**附件分区的单元清单**渲染出来 —— 那份清单里的
+   * `parentUnitIds` 是宿主读会话日志算出的归属。不一起拉，界面上就只有光秃秃的会话行，
+   * 用户会以为「这些会话没有附件」（比看不见更糟的失败形态：确信的错误）。
+   */
+  if (!out.includes('attachments')) out.push('attachments')
+  return out
 }
 
 /** 两份选择是否等价（按集合；用于「清单到货后补一次联动」避免无谓写库 / 自激渲染）。 */
@@ -745,6 +800,199 @@ export function applySessionWorkspaceCoupling(
     }
   }
   return next
+}
+
+/* ----------------------------------------------------------------------------------
+   会话 → 附件子树（G5）：附件挂在「用过它的那条会话」下面
+   ---------------------------------------------------------------------------------- */
+
+/**
+ * 父单元 id → 挂在它下面的子单元（渲染与勾选联动共用同一份索引）。
+ *
+ * 子单元可能属于**别的分区**（附件单元属于 attachments、父是 sessions 单元）：这是本仓库里
+ * 唯一的跨分区逐行嵌套，所以索引必须由调用方现算，而不是塞进分区的 `group`（那个只做同分区二级分组，
+ * 且不参与勾选契约）。
+ */
+export function childUnitsOf(nodes: SelectionSection[]): Map<string, SelectionUnit[]> {
+  const out = new Map<string, SelectionUnit[]>()
+  for (const node of nodes) {
+    for (const unit of node.units) {
+      for (const parent of unit.parentUnitIds ?? []) {
+        const list = out.get(parent)
+        if (list === undefined) out.set(parent, [unit])
+        else list.push(unit)
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * 会话「父对话 → 子代理会话」的挂载索引（A5）：会话区里子代理不再平铺，而是缩进在父对话行下面。
+ *
+ * 只认**能在同一份清单里找到父行**的子会话：父对话被搜索过滤掉、或不在当前分区时，子会话留在顶层。
+ * 宁可平铺也不让它凭空消失 —— 看不见的单元就是勾不上的单元（勾选与包内容必须一一对应）。
+ */
+export function sessionChildUnits(nodes: SelectionSection[]): Map<string, SelectionUnit[]> {
+  const out = new Map<string, SelectionUnit[]>()
+  const sessions = nodes.filter((n) => n.section === 'sessions').flatMap((n) => n.units)
+  if (sessions.length === 0) return out
+  const byBare = new Map<string, SelectionUnit>()
+  for (const unit of sessions) {
+    const bare = sessionIdOfUnit(unit.id)
+    if (bare !== undefined) byBare.set(sessionIdKey(bare), unit)
+  }
+  for (const unit of sessions) {
+    const parentBare = unit.parentSessionId
+    if (parentBare === undefined) continue
+    const parent = byBare.get(sessionIdKey(parentBare))
+    // 自指（父 == 自己）不挂：坏元数据不能把一行缩进到自己下面
+    if (parent === undefined || parent.id === unit.id) continue
+    const list = out.get(parent.id)
+    if (list === undefined) out.set(parent.id, [unit])
+    else list.push(unit)
+  }
+  return out
+}
+
+/**
+ * 已经挂在某父行下面的子单元 id（分区自己那一排不再重复列这些行，否则一个附件/一条子代理会话会出现两次）。
+ *
+ * 两类来源：跨分区的附件子行（parentUnitIds）与会话区内的子代理会话（parentSessionId）。
+ * 只收**真能找到父行**的那些 —— 与 sessionChildUnits 同一判据，否则单元会既不在顶层、也不在子行。
+ */
+export function nestedChildUnitIds(nodes: SelectionSection[]): Set<string> {
+  const out = new Set<string>()
+  for (const node of nodes) {
+    for (const unit of node.units) {
+      if ((unit.parentUnitIds?.length ?? 0) > 0) out.add(unit.id)
+    }
+  }
+  for (const children of sessionChildUnits(nodes).values()) {
+    for (const child of children) out.add(child.id)
+  }
+  return out
+}
+
+/**
+ * 会话 ↔ 附件联动（G5）：勾会话连带它用到的附件，取消会话连带取消，单个附件仍可单独取消。
+ *
+ * 三条设计要点：
+ *  ① **按「实际发生变化的会话」逐条应用**，不只看用户点的那一个：父↔子会话联动会连带翻动别的会话
+ *     （勾父自动勾上它的子代理会话）、勾子行又会连带勾上父对话（`applyChildUnitParentCoupling`），
+ *     那些会话的附件也必须跟着走，否则界面上「会话勾着、附件没勾」；
+ *  ② 附件侧的每次改动都走 `toggleUnit()`：分区成员、稀疏排除、取消后「本分区已无选中」的反向收口
+ *     都由那一套语义决定，这里不另写一份（写两份必然分叉）；
+ *  ③ **批量动作也跑**（2026-11-21 起）：组行有了自己的勾选框，勾「附件」组要连带父对话，
+ *     而父对话一被勾上就必须带上它**全部**附件 —— 否则界面（只勾了组里那几条）与包内容
+ *     （导出请求按被勾对话推导全量附件白名单）不一致。代价可控：只对**状态真的翻动**的会话
+ *     逐条 `toggleUnit`，勾整个分区时 before === after ⇒ 循环里全部 `continue`，零额外写入。
+ */
+export function applySessionAttachmentCoupling(
+  before: Selection,
+  after: Selection,
+  nodes: SelectionSection[],
+): Selection {
+  const children = childUnitsOf(nodes)
+  if (children.size === 0) return after
+  const sessionUnits = nodes.filter((n) => n.section === 'sessions').flatMap((n) => n.units)
+  if (sessionUnits.length === 0) return after
+  const sectionOf = new Map<string, SectionId>()
+  for (const node of nodes) for (const unit of node.units) sectionOf.set(unit.id, node.section)
+  /** 稀疏表示下「未排除」不等于「已选」（整个分区没勾时也是未排除），与其它联动函数同口径。
+      用 Set 预建两份快照：万级排除集时逐条 `includes` 会让每次点击都慢几十毫秒。 */
+  const snapshot = (state: Selection): { sections: Set<SectionId>; excluded: Set<string> } => ({
+    sections: new Set(state.sections),
+    excluded: new Set(state.excluded),
+  })
+  const wasOn = snapshot(before)
+  const nowOn = snapshot(after)
+  const isOn = (set: { sections: Set<SectionId>; excluded: Set<string> }, unitId: string): boolean => {
+    const section = sectionOf.get(unitId)
+    return section !== undefined && set.sections.has(section) && !set.excluded.has(unitId)
+  }
+  let out = after
+  for (const unit of sessionUnits) {
+    const was = isOn(wasOn, unit.id)
+    const now = isOn(nowOn, unit.id)
+    if (was === now) continue
+    for (const child of children.get(unit.id) ?? []) out = toggleUnit(out, nodes, child.id, now)
+  }
+  return out
+}
+
+/**
+ * 子行 → 父行联动（A3，2026-11-21 用户要求）：勾子代理会话或附件时，把它所属的父对话一起勾上。
+ *
+ * 为什么必须有这条：附件子行挂在会话行下面（`parentUnitIds`），而导出请求按「哪些对话被勾选」
+ * 推导附件白名单（`buildExportRequest`）—— 只勾附件、不勾父对话，等于点了没反应（包里不会带它）。
+ *
+ * 方向口径与 `applySessionParentCoupling` 一致，**只做正向**：
+ *  - 勾选子行 → 沿 `parentUnitIds` 向上勾齐父链，并把父链上每一条的**全部子单元**一起勾上
+ *    （父对话被勾上就等于带它的全部附件，与「勾会话带附件」同一口径，界面与包内容因此一致）；
+ *  - 取消子行 → 不动父（用户明确要求「取消子行不反向取消父对话」）；取消父的整棵子树由
+ *    `applySessionParentCoupling` 负责。
+ *
+ * `change` 缺省（分区/分组/全选等批量动作）只做正向闭包，绝不取消任何东西。
+ */
+export function applyChildUnitParentCoupling(
+  sel: Selection,
+  nodes: SelectionSection[],
+  change?: SessionParentChange,
+): Selection {
+  const children = childUnitsOf(nodes)
+  if (children.size === 0) return sel
+  const byId = new Map<string, SelectionUnit>()
+  const sectionOf = new Map<string, SectionId>()
+  for (const node of nodes) {
+    for (const unit of node.units) {
+      byId.set(unit.id, unit)
+      sectionOf.set(unit.id, node.section)
+    }
+  }
+  /** 子单元 id → 父单元 id。父不在清单里（跨分区清单没读全）就整条忽略 —— 不猜归属。 */
+  const parentsOf = new Map<string, string[]>()
+  for (const unit of byId.values()) {
+    const parents = (unit.parentUnitIds ?? []).filter((id) => byId.has(id))
+    if (parents.length > 0) parentsOf.set(unit.id, parents)
+  }
+  if (parentsOf.size === 0) return sel
+  const picked = (state: Selection, unitId: string): boolean => {
+    const section = sectionOf.get(unitId)
+    return section !== undefined && state.sections.includes(section) && !state.excluded.includes(unitId)
+  }
+  /**
+   * 从 startId 向上补父链，父被勾上时连带它的全部子单元。
+   * `seen` 由调用方跨多次 lift 共享：批量模式下同一棵子树只走一遍
+   * （本机 1411 个附件 × 84 个兄弟，不共享会退化成 O(n²)）。
+   */
+  const lift = (state: Selection, startId: string, seen: Set<string>): Selection => {
+    let out = state
+    const queue: string[] = [startId]
+    while (queue.length > 0) {
+      const id = queue.shift()
+      if (id === undefined || seen.has(id)) continue
+      seen.add(id)
+      for (const parentId of parentsOf.get(id) ?? []) {
+        if (!picked(out, parentId)) out = toggleUnit(out, nodes, parentId, true)
+        for (const sibling of children.get(parentId) ?? []) {
+          if (!picked(out, sibling.id)) out = toggleUnit(out, nodes, sibling.id, true)
+        }
+        queue.push(parentId)
+      }
+    }
+    return out
+  }
+  if (change === undefined) {
+    let out = sel
+    const seen = new Set<string>()
+    for (const id of parentsOf.keys()) {
+      if (!picked(out, id)) continue
+      out = lift(out, id, seen)
+    }
+    return out
+  }
+  return change.checked ? lift(sel, change.unitId, new Set<string>()) : sel
 }
 
 export function filterSections(nodes: SelectionSection[], query: string): SelectionSection[] {
@@ -843,7 +1091,13 @@ export function sectionsFromPlan(plan: ImportPlan): SelectionSection[] {
         id: unitId,
         // 宿主给的展示名优先（sessions 的会话标题）；缺省退回单元 id 剥前缀（会话目录名）
         label: item.label ?? unitLabel(unitId, item.adapter),
+        // 副标题（附件的短哈希）：宿主在计划项里给了就透传，缺省不进模型（不能写 undefined 键）
+        ...(item.detail !== undefined ? { detail: item.detail } : {}),
         ...(item.group !== undefined ? { group: item.group } : {}),
+        // 展示嵌套与勾选联动的两个归属字段：导入侧宿主（attachments.analyzeImport）与
+        // sessions 的父会话关系都靠它们 —— 不透传就等于导入树里既没有子行、也没有联动。
+        ...(item.parentUnitIds !== undefined ? { parentUnitIds: item.parentUnitIds } : {}),
+        ...(item.parentSessionId !== undefined ? { parentSessionId: item.parentSessionId } : {}),
         ...(item.sessionIds !== undefined ? { sessionIds: item.sessionIds } : {}),
         ...(item.projectKey !== undefined ? { projectKey: item.projectKey } : {}),
         ...(item.blank === true ? { blank: true } : {}),

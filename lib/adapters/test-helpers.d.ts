@@ -111,6 +111,13 @@ export declare class MemWorkspace implements WorkspaceFacade {
     records: Map<string, WorkspaceRecord>;
     /** 可选（issue #45）：测试按需注入的会话登记钩子；缺省维持「宿主不支持该能力」的旧行为。 */
     attachSession?: WorkspaceFacade['attachSession'];
+    /** 可选（P2）：归档集读取 / 归档动作 / 显示顺序；缺省 = 宿主不支持（老宿主行为）。 */
+    listArchivedSessionIds?: WorkspaceFacade['listArchivedSessionIds'];
+    archiveSession?: WorkspaceFacade['archiveSession'];
+    reorderWorkspaces?: WorkspaceFacade['reorderWorkspaces'];
+    /** 可选（P2-pin）：置顶集读取 / 置顶动作；缺省 = 宿主不支持（旧宿主行为）。 */
+    listPinnedSessionIds?: WorkspaceFacade['listPinnedSessionIds'];
+    pinSession?: WorkspaceFacade['pinSession'];
     listRecords(): Promise<WorkspaceRecord[]>;
     writeRecord(r: WorkspaceRecord): Promise<void>;
     removeRecord(id: string): Promise<void>;

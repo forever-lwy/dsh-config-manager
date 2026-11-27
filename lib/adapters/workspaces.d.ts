@@ -1,5 +1,4 @@
 import type { MsgFunc } from '../core/messages.ts';
-import './messages.ts';
 import type { WorkspacesSection } from '../schema/types.ts';
 import type { ApplyResult, ConfigAdapter, ExportOptions, ExportSection, ExportUnit, HostContext, ImportContext, PlanItem, ValidationResult } from '../core/types.ts';
 /**

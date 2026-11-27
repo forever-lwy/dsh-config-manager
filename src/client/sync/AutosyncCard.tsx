@@ -15,8 +15,8 @@ import type { UiT } from '../../ui/i18n.ts'
 import { Badge, Switch } from '../common/ui.tsx'
 import { Select } from '../common/Select.tsx'
 import {
-  autosyncFailureMessage, autosyncIntervalMs, autosyncSkipDetail, autosyncStatusText, computeAutosyncCountdown,
-  formatIntervalDuration,
+  autosyncEffectiveOptions, autosyncFailureMessage, autosyncLastCheckText, autosyncSkipDetail,
+  autosyncStatusText, computeAutosyncCountdown, effectiveAutosyncCycleMs, encryptAutosyncNoticeKey, formatIntervalDuration,
 } from './sync-view.ts'
 // 展示文本渲染前统一脱敏（与 ErrorBanner/ReportView 同规矩）
 import { redact } from '../../security/redaction.ts'
@@ -80,7 +80,7 @@ function formatPendingSince(since: string): string {
 export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, onToggleAutosync, onUpdateInterval, onUpdateOptions }: {
   t: TranslateNS<'config-manager-sync'>
   uiT: UiT
-  settings: Pick<ChannelSyncState, 'autosync' | 'autosyncEnabled' | 'autosyncInterval'>
+  settings: Pick<ChannelSyncState, 'autosync' | 'autosyncEnabled' | 'autosyncInterval'> & { encrypt?: boolean }
   busy: boolean
   /**
    * P2（2026-11-14 真机事故）：宿主 sync-state.pendingMerge —— 有分区在等用户裁决。
@@ -93,18 +93,17 @@ export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, onToggleAut
   /** 真·自动同步的三个策略项（realtime / 自动应用等级 / 冲突策略）；只传要改的字段 */
   onUpdateOptions: (patch: { realtime?: boolean; autoApplyTier?: AutosyncAutoApplyTier; conflictPolicy?: AutosyncConflictPolicy }) => void
 }) {
-  // 三件套读自宿主状态（缺省值集中在这里，与宿主 DEFAULT_AUTOSYNC_* 的口径一致）
-  const realtime = settings.autosync?.realtime ?? true
-  const autoApplyTier: AutosyncAutoApplyTier = settings.autosync?.autoApplyTier ?? 'medium'
-  const conflictPolicy: AutosyncConflictPolicy = settings.autosync?.conflictPolicy ?? 'local'
+  // 三件套读自宿主状态（缺省值经 autosyncEffectiveOptions 复用跨端唯一常量 DEFAULT_AUTOSYNC_*）
+  const { realtime, autoApplyTier, conflictPolicy } = autosyncEffectiveOptions(settings.autosync)
   const autosyncText = settings.autosync !== null ? autosyncStatusText(settings.autosync, uiT) : t('autosync.statusNever')
+  const lastCheckText = settings.autosync !== null ? autosyncLastCheckText(settings.autosync, uiT) : null
   /** 距下次自动同步剩余 ms（null = 从未运行；0 = 已到期）—— elapsedMs 先经本地推进，见 hook 注释 */
   const snapshotElapsedMs = settings.autosync !== null && settings.autosync.elapsedMs >= 0
     ? settings.autosync.elapsedMs
     : null
   const advancingElapsedMs = useAdvancingElapsedMs(snapshotElapsedMs)
   const autosyncCountdownMs = advancingElapsedMs !== null && settings.autosync !== null
-    ? computeAutosyncCountdown(advancingElapsedMs, autosyncIntervalMs(settings.autosync.interval))
+    ? computeAutosyncCountdown(advancingElapsedMs, effectiveAutosyncCycleMs(settings.autosync))
     : null
   // issue #79：本轮为什么没同步 / 失败了什么，必须看得见 —— 此前只写进 info 级日志
   // （默认日志级别 warn），界面恒无提示，用户只能去翻 sync-autosync.json。
@@ -113,6 +112,7 @@ export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, onToggleAut
   // 的旧错误会被当成当前结论继续展示；判据现在收在 autosyncFailureMessage 一处。
   const failureMessage = settings.autosync !== null ? autosyncFailureMessage(settings.autosync) : null
   const lastMessage = failureMessage === null ? null : redact(failureMessage)
+  const encryptNoticeKey = encryptAutosyncNoticeKey(settings.encrypt)
   /** 开关的 id：段头右侧的开关没有可点文字，靠 aria-label 命名；行内的开关由 htmlFor 绑标签 */
   const enableId = useId()
   const realtimeId = useId()
@@ -137,6 +137,12 @@ export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, onToggleAut
           onChange={onToggleAutosync}
         />
       </div>
+      {/* F 项：开启加密时在自动同步段也明确提示需改手动，不让开关行为与实际情况静默脱节。 */}
+      {encryptNoticeKey !== null && (
+        <span className={css.hint + ' ' + css.warnText + ' ' + css.settingsNote} style={{ marginBottom: 8 }}>
+          {t(encryptNoticeKey)}
+        </span>
+      )}
       {/* 待裁决（P2）：挂在段头之下、策略项之上 —— 它是「当前有事等你」，不是可配置项。 */}
       {pendingMerge !== undefined && pendingMerge.sections.length > 0 && (
         <div className={css.statRow} style={{ marginBottom: 8 }}>
@@ -227,6 +233,11 @@ export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, onToggleAut
             <Badge kind={settings.autosync?.lastRunStatus === 'failed' ? 'error' : settings.autosync?.lastRunStatus === 'skipped' ? 'warn' : 'info'}>
               {autosyncText}
             </Badge>
+            {lastCheckText !== null && (
+              <Badge kind="info">
+                {lastCheckText}
+              </Badge>
+            )}
             {autosyncCountdownMs !== null && settings.autosyncEnabled && (
               <Badge kind="info">
                 {autosyncCountdownMs <= 0

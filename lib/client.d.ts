@@ -18,7 +18,7 @@ type Platform = 'win32' | 'darwin' | 'linux' | 'freebsd' | 'openbsd' | 'aix' | '
  * 明确不实现的分区（keybindings/workflows/commands）不在此列；
  * rules 已由 agentInstructions（~/.dsh/AGENTS.md，dsh-agent-instructions 全局指令）承接。
  */
-type SectionId = 'settings' | 'ui' | 'providers' | 'plugins' | 'mcp' | 'prompts' | 'skills' | 'agentPresets' | 'agentInstructions' | 'workspaces' | 'pluginFiles' | 'credentialsStatus' | 'secrets' | 'sessions' | 'self' | 'pluginData' | 'pluginAssets';
+type SectionId = 'settings' | 'ui' | 'providers' | 'plugins' | 'mcp' | 'prompts' | 'skills' | 'agentPresets' | 'agentInstructions' | 'workspaces' | 'pluginFiles' | 'credentialsStatus' | 'secrets' | 'sessions' | 'self' | 'pluginData' | 'pluginAssets' | 'attachments';
 /** 加密备份的算法参数（非秘密：salt/iv/authTag 仅用于解密与完整性校验） */
 interface EncryptionInfo {
   algorithm: 'aes-256-gcm';
@@ -208,6 +208,18 @@ interface ExportUnit {
    */
   group?: string;
   /**
+   * 本单元**挂在哪些父单元下面**（跨分区的展示嵌套；附件单元专用）。
+   *
+   * 用途：导出选择器把附件渲染成「会话行下面的子行」（用户要求：历史会话 > 工作区 > 会话 > 附件）。
+   * 取值是**完整单元 id**（`sessions:<projectKey>/<sessionId>`），由 `enrichUnits()` 在预览期填；
+   * 同一附件被多条会话引用时给出多个父 id（每个父下面都出现一次）。
+   *
+   * 与勾选契约的关系：**纯展示**。子行仍属自己那个分区，勾选照旧落到 `includeItems[父分区]`
+   * ⇒ 导出请求不需要新字段（`buildExportRequest` 只按分区归集 id）。
+   * 缺省 ≠ 空数组：缺省 = 不知道归属（扁平渲染），空数组不该出现（无父的单元不设该字段）。
+   */
+  parentUnitIds?: string[];
+  /**
    * 父对话的会话裸键（`sessionIdKey(目录名)`；**只有 `origin='subagent'` 的子代理会话才有值**）。
    *
    * 用途：导出选择器里的「父 ↔ 子会话」勾选联动（勾父自动勾上它的子代理会话；勾子自动带上父）。
@@ -328,6 +340,22 @@ interface PlanItem {
   sessionIds?: string[];
   /** 本工作区计划项 **path 的 cwd 目录键**（`projectKeyOf(path)`；issue #45 勾选联动第二判据）。 */
   projectKey?: string;
+  /**
+   * 本单元挂在哪些父单元下面（跨分区展示嵌套；**目前只有附件计划项会带**）。
+   *
+   * 与 `ExportUnit.parentUnitIds` 同义，只是数据来源相反：导出侧由 `enrichUnits()` 读**本机**
+   * 会话日志算归属，导入侧由 `AttachmentsAdapter.analyzeImport()` 读**包内** sessions 日志算
+   * （`refsOfLogBytes()` 同一份解析口径）。缺省 = 归属不可知（解析失败 / 无 sessions 分区 / 日志
+   * 超上限），UI 退回扁平渲染；**不在清单里的父 id** 由 UI 过滤掉，不猜归属。
+   */
+  parentUnitIds?: string[];
+  /**
+   * 父对话的会话裸键（只有子代理会话的计划项可能有值）。
+   *
+   * 与 `ExportUnit.parentSessionId` 同义（勾选联动「勾子带父、勾父带子树」）。导入侧由包内
+   * sessions 的分区数据算出；算不出就不设字段（不猜）。
+   */
+  parentSessionId?: string;
   kind: PlanItemKind;
   adapter: SectionId;
   description: string;
@@ -343,10 +371,66 @@ interface PlanItem {
     version: number;
     target: number;
   };
+  /**
+   * P3：本项对应的会话单元**与本机同名会话的逐条比对结论**（只读展示，不改变 kind/conflict）。
+   *
+   * 为什么必须下沉到计划项：用户勾选/取消的是计划项，而「这一条会把本机多出来的 40 条消息
+   * 覆盖掉」这句话只有挂在这一项上才指认得清。缺失 = 未比对（本机没有同名会话 / 未跑比对）。
+   */
+  sessionVerdict?: SessionVerdictFlag;
   conflict?: ConflictDecision;
   pathMapping?: PathMapping;
   missingDependency?: string;
   target?: SnapshotTarget;
+}
+/**
+ * 同名会话的比对结论。
+ *
+ * - `new`：本机没有这条会话（导入 = 新增，不覆盖任何东西）；
+ * - `identical`：逐条一致（含「只差 bookkeeping 事件」）；
+ * - `packAhead`：包内是本机的延长 → 导入后本机多出 N 条；
+ * - `localAhead`：本机是包内的延长 → **导入会覆盖掉本机多出的 N 条**；
+ * - `diverged`：前缀之后两边都有内容（分叉；导入按包为准）；
+ * - `unreadable`：本机那一份读不出来（日志损坏/门面不可用）→ 不猜，不算一致。
+ */
+type SessionVerdict = 'new' | 'identical' | 'packAhead' | 'localAhead' | 'diverged' | 'unreadable';
+/** 单个会话单元的比对结果（unitId 与计划项同形：`<projectKey>/<会话目录>`）。 */
+interface SessionCompareRow {
+  unitId: string;
+  verdict: SessionVerdict;
+  /** 包内该单元的事件条数（多份日志累加） */
+  packEvents: number;
+  /** 本机同名单位的事件条数 */
+  localEvents: number;
+  /** 包比本机多出的条数（packAhead / diverged 时给出） */
+  packAheadBy?: number;
+  /** 本机比包多出的条数（localAhead / diverged 时给出；diverged = 会被覆盖掉的条数） */
+  localAheadBy?: number;
+  /** 首个不一致位置（0 起；diverged 时给出） */
+  divergedAt?: number;
+  /** 会话标题（读得到时给；读不到不猜） */
+  title?: string;
+}
+/** 体检摘要：逐条明细 + 附件缺口 + 抽样情况。 */
+interface SessionCompareSummary {
+  /** 真正比对过的会话单元**
+   *  （受条数/字节预算约束；未比对的不进 rows） */
+  rows: SessionCompareRow[];
+  /** 因预算未比对的单元数（>0 时报告必须写明「另有 N 条未比对」） */
+  skipped: number;
+  /** 包内会话日志引用到的附件 id 总数（含重复去重后） */
+  attachmentsReferenced: number;
+  /** 被引用但**包内没有**该对象的附件 id（导入后会显示为缺失） */
+  attachmentsMissing: string[];
+}
+/** 计划项上的比对标记（只读展示用；不含本机事件正文）。 */
+interface SessionVerdictFlag {
+  verdict: SessionVerdict;
+  packEvents: number;
+  localEvents: number;
+  /** 本机比包多出的条数（>0 时 UI 必须明说「会覆盖掉」） */
+  localAheadBy?: number;
+  packAheadBy?: number;
 }
 interface ImportAnalysis {
   valid: boolean;
@@ -425,6 +509,12 @@ interface ImportAnalysis {
     skipped: number;
   };
   /**
+   * P3：会话逐条比对摘要（可选；包里没有会话 / 本机读不到会话目录时为 undefined）。
+   *
+   * 与 `sessionFormats` 互补：格式体检回答「本机读不读得了」，本字段回答「导入会覆盖掉什么」。
+   */
+  sessionCompare?: SessionCompareSummary;
+  /**
    * 凭据可恢复性摘要（issue #39 Feature 2；**可选字段**，旧调用方零改动）。
    *
    * 目的：让宿主不必自己解开 `security/secrets.enc` 再解析 `.credentials.yaml` 才能
@@ -446,6 +536,14 @@ interface ImportDecisions {
   strategy: GlobalConflictStrategy;
   resolutions: Record<string, ItemResolution>;
   pathMappings: PathMapping[];
+  /**
+   * P4「导入到 <目录>」：把包内每个工作区放到该目录下的同名子目录里（重名顺延 -2 / -3）。
+   *
+   * 缺省/空 = 不推导（工作区路径仍由基础路径重定基与用户映射决定，行为与改造前一致）。
+   * 推导结果以 PathMapping（appliesTo: ['workspaces']）形式并入计划，排在基础路径重定基**之前**，
+   * 因此它覆盖「导出机 home → 本机 home」的自动重定基；用户手填的工作区映射仍然最优先（被跳过的源路径不推导）。
+   */
+  workspaceRoot?: string;
 }
 interface ImportPlan {
   items: PlanItem[];
@@ -1108,6 +1206,8 @@ interface ConsultReport {
  * --keep-yearly`；配置备份场景下「最近几份 + 每月留 1 份」这类分层比纯 FIFO 更合用）。
  *
  * 分层语义（selectRetentionKeepers，**级联 GFS**；分层规则见下，务必精确）：
+ *  0) keepDays（issue #142 年龄档）：`now - keepDays×86400000` 之后的候选**全部保留**
+ *     （N<=0 = 关闭该层）；它是最外层粗筛——先把「近期」整段保住，再对更早的做稀释；
  *  1) keepLast：按时间倒序取最近 N 个（N<=0 = 关闭该层）；
  *  2) keepMonthly：从新到旧扫描，**每个日历月首次遇见的项即该月代表**（= 该月最新项）；
  *     该月若已被 keepLast 代表，则**不额外追加文件**（避免同月两份），但仍**占用一个额度**；
@@ -1131,6 +1231,12 @@ interface RetentionPolicy {
   keepMonthly: number;
   /** 每年保留份数（按 UTC 日历年分组，每年至多保留最新 1 份，最多覆盖 N 年） */
   keepYearly: number;
+  /**
+   * 近 N 天内的候选**全部保留**（issue #142 年龄档；0/缺失 = 关闭该层）。
+   * 语义 = 「先保住最近 N 天内的一切，再对更早的按 keepLast/monthly/yearly 稀释」。
+   * **可选字段**：旧持久化配置没有它，缺失一律按 0 处理（不得因此判整条策略非法）。
+   */
+  keepDays?: number;
 }
 /** 定时备份间隔档位（全量备份无需太频繁；默认 24h）。
  *  - '6h' | '12h' | '24h' | '7d'：固定间隔；
@@ -1667,6 +1773,8 @@ declare const uiZh: {
   readonly 'sync.importFailed': '导入失败（已整体回滚）';
   readonly 'sync.autosyncNever': '从未运行';
   readonly 'sync.autosyncLastRun': '上次运行：{time}';
+  readonly 'sync.autosyncCheckedUpToDate': '已检查（无变化）· {time}';
+  readonly 'sync.autosyncCheckedAt': '最近检查：{time}';
   readonly 'sync.autosyncSuccess': '成功';
   readonly 'sync.autosyncSkipped': '已跳过';
   readonly 'sync.autosyncFailed': '失败';
@@ -1945,6 +2053,7 @@ declare const uiZh: {
   readonly 'export.category.self': '配置管理器自身的设置（同步/自动同步/分区选择/UI 偏好/市场；sync-*.json 等，不含凭据值）';
   readonly 'export.category.pluginData': '插件在系统主目录下的数据（如 ~/.dsh-wallpaper-engine、~/.mnemon 的配置与状态；可再生成缓存绝不收录）';
   readonly 'export.category.pluginAssets': '插件的大体积文件（上传的壁纸、本地数据库等；默认不勾选）';
+  readonly 'export.category.attachments': '被对话引用过的附件（图片 / 文件对象；只带用到的，孤儿对象不搬）';
   readonly 'export.category.mcp': 'MCP 服务器组合配置（需重启生效）';
   readonly 'export.category.prompts': 'System Prompt / Plan Mode 提示';
   readonly 'export.category.skills': '用户技能文件（~/.dsh/skills）';
@@ -3152,6 +3261,11 @@ interface SyncStatusResponse {
     type: string;
     ref: string;
   };
+  /** 当前 sync-state 记录的上次同步传输通道（与 host GET /sync/status 对齐） */
+  lastTransport?: {
+    type: string;
+    ref: string;
+  };
   /** 上次选择的同步通道（磁盘 ui-prefs.json；UI 回填优先于此，localStorage 仅兜底） */
   lastSyncChannel?: SyncTransportType;
   /** 可同步分区目录（「高级/自定义导出」勾选列表；host adapters 唯一事实源，只含 portable） */
@@ -3681,6 +3795,8 @@ interface AutosyncStatusResponse {
   /** 双侧都改时的策略（缺省 local：保留本机并推上去） */
   conflictPolicy?: AutosyncConflictPolicy;
   lastRunAt?: string;
+  lastCheckStatus?: 'upToDate' | AutosyncRunStatus;
+  lastSyncAt?: string;
   lastRunStatus?: AutosyncRunStatus;
   lastRunMessage?: string;
   /**
@@ -3695,6 +3811,8 @@ interface AutosyncStatusResponse {
   /** 距上次自动同步已过 ms（host 计算，供 UI 倒计时/立即触发判断） */
   elapsedMs: number;
   lastRunHistoryId?: string;
+  /** 连续失败后的下次允许后台重试时刻（ISO-8601 UTC） */
+  lastRunNextRetryAt?: string;
 }
 /** POST /sync/autosync 请求体（transport 指定目标通道；git/webdav 各自独立）。 */
 interface AutosyncUpdatePayload {
@@ -3729,6 +3847,14 @@ interface AutosyncHistoryEntry {
   /** 本次 pull 来源快照 id */
   pulledSnapshotId?: string;
   error?: string;
+  /** 本轮下行的用户可见告警（被保住的脱敏叶子 / 被扣下的叶级冲突） */
+  warnings?: string[];
+  /** 被保留待裁决的叶级冲突所在分区 */
+  heldSections?: string[];
+  /** SYN-05：冲突策略被强制降级为 ask */
+  forced?: boolean;
+  /** SEC-03：配置因安全白名单被拒绝时的原因 */
+  configIssue?: string;
   notifiedAt?: string;
   /** 本次触发时的连续失败计数 */
   failureCountAtRun: number;
@@ -6251,6 +6377,7 @@ declare const zh$4: {
   readonly 'section.self': '配置管理器设置';
   readonly 'section.pluginData': '插件数据目录';
   readonly 'section.pluginAssets': '插件大文件';
+  readonly 'section.attachments': '会话附件';
   readonly 'view.about': '关于';
   readonly 'about.snippet.environment': '### 环境 / Environment';
   readonly 'about.releaseNotes.rateLimited': 'GitHub API 速率限制（Rate limit exceeded），请稍后再试或直接在 GitHub 上查看。';
@@ -6280,9 +6407,13 @@ declare const zh$4: {
   readonly 'overview.health.ok': '配置状态良好';
   readonly 'overview.health.noBackup': '尚无任何备份';
   readonly 'overview.health.scheduleFailed': '上次定时备份失败，建议检查备份设置';
+  readonly 'overview.health.autosyncFailed': '上次自动同步失败，建议检查同步设置';
+  readonly 'overview.health.autosyncPending': '存在待裁决的同步冲突，需要确认';
   readonly 'overview.health.recovery': '存在未解决的恢复事项，需要处理';
   readonly 'overview.health.autoBackupOff': '自动备份已关闭，目前只有手动备份';
   readonly 'overview.health.recoveryAction': '前往「事故恢复」处理';
+  readonly 'overview.health.autosyncAction': '前往同步页排查';
+  readonly 'overview.health.autosyncPendingAction': '前往同步页裁决冲突';
   readonly 'overview.metric.backups': '备份文件';
   readonly 'overview.metric.snapshots': '安全快照';
   readonly 'overview.metric.schedule': '定时备份';
@@ -6296,6 +6427,9 @@ declare const zh$4: {
   readonly 'overview.meta.scheduleFail': '上次备份失败';
   readonly 'overview.meta.syncOn': '已配置 · 上次 {time}';
   readonly 'overview.meta.syncOff': '未配置';
+  readonly 'overview.meta.autosyncFail': '自动同步失败';
+  readonly 'overview.meta.autosyncFailCount': '自动同步连续失败 {count} 次';
+  readonly 'overview.meta.autosyncPending': '{n} 个分区待裁决';
   readonly 'overview.meta.syncUnavailable': '读取超时';
   readonly 'overview.meta.never': '从未运行';
   readonly 'overview.time.now': '刚刚';
@@ -6380,6 +6514,8 @@ declare const zh$4: {
   readonly 'picker.locked': '捆绑';
   readonly 'picker.lockedHint': '与同组条目必须一起导出（例如 pnpm patch 声明与其补丁文件），取消任一都会整组取消。';
   readonly 'picker.selectedOf': '已选 {selected}/{total}';
+  readonly 'picker.subagentsGroup': '子代理会话';
+  readonly 'picker.attachmentsGroup': '附件';
   readonly 'picker.fileCount': '{count} 个文件';
   readonly 'picker.summary': '将导出 {sections} 个分区 · {units} 个条目 · 约 {size}';
   readonly 'picker.loading': '正在读取可导出的条目…';
@@ -6490,6 +6626,9 @@ declare const zh$4: {
   readonly 'import.conflicts.useImportedAll': '全部使用备份配置';
   readonly 'import.paths.title': '路径映射';
   readonly 'import.paths.hint': '备份中的绝对路径在目标机器可能不存在，请为每条路径指定新位置（留空将跳过该路径）。';
+  readonly 'import.paths.root': '导入到（可选）';
+  readonly 'import.paths.rootHint': '包内每个工作区落到该目录下的同名子目录；重名自动加 -2、-3。留空 = 保持备份里的原路径。';
+  readonly 'import.paths.rootPlaceholder': '例如 D:\\work';
   readonly 'import.paths.old': '原路径';
   readonly 'import.paths.new': '新路径';
   readonly 'import.paths.kind.missing': '需指定新位置';
@@ -6603,6 +6742,8 @@ declare const zh$4: {
   readonly 'retention.title': '保留策略';
   readonly 'retention.titleScoped': '保留策略（快照 + 定时备份）';
   readonly 'retention.hint': '快照与定时备份共用；置顶快照与未收敛的恢复点恒豁免自动清理。';
+  readonly 'retention.keepDays': '近期全保留';
+  readonly 'retention.keepDaysHint': '近 N 天内的备份全部保留，再对更早的按下面几层稀释；0 = 关闭';
   readonly 'retention.keepLast': '最近保留';
   readonly 'retention.keepLastHint': '按时间保留最近 N 份；0 = 不按「最近」保留';
   readonly 'retention.keepMonthly': '每月保留';
@@ -6610,6 +6751,7 @@ declare const zh$4: {
   readonly 'retention.keepYearly': '每年保留';
   readonly 'retention.keepYearlyHint': '每年额外保留最新 1 份，最多覆盖 N 年；0 = 关闭';
   readonly 'retention.unit': '份';
+  readonly 'retention.days': '天';
   readonly 'retention.months': '个月';
   readonly 'retention.years': '年';
   readonly 'retention.tiersOff': '仅保留最近 N 份';
@@ -6975,6 +7117,19 @@ declare const zh$4: {
   readonly 'import.sessionFormat.guide.upgrade': '把本档案的 DSH 升级到支持 v{newer} 的版本（当前支持 v{target}）后重新导入；或在导出机用不高于 v{target} 的 DSH 重新导出。';
   readonly 'import.sessionFormat.guide.doctor': '离线体检本机存量会话（只读）：';
   readonly 'import.sessionFormat.guide.copy': '复制离线体检命令';
+  readonly 'import.sessionCompare.title': '与本机逐条比对';
+  readonly 'import.sessionCompare.summary': '已比对 {compared} 条同名会话：一致 {identical}、包内更新 {packAhead}、本机更新 {localAhead}、分叉 {diverged}、本机没有 {fresh}';
+  readonly 'import.sessionCompare.overwrite': '导入会覆盖掉本机 {units} 条会话里的 {events} 条新消息（这些内容只在本机、备份包里没有）—— 需要留下它们请先导出当前状态';
+  readonly 'import.sessionCompare.hint': '导入是以备份包为准的恢复：同名会话会被包内版本替换，不做追加合并（双机日常同步请用同步通道）。';
+  readonly 'import.sessionCompare.unreadable': '另有 {count} 条本机会话读不出来（格式或文件异常），未参与比对 —— 这不等于它们与包内一致。';
+  readonly 'import.sessionCompare.attachmentsMissing': '包内 {count} 个被对话引用的附件没有随包（{ids} …）：恢复后这些图片/文件会显示为缺失。';
+  readonly 'import.sessionCompare.sampled': '逐条比对是抽查：已比对 {compared} 条，另有 {skipped} 条未比对（未比对不代表一致）。';
+  readonly 'import.sessionCompare.verdict.identical': '一致';
+  readonly 'import.sessionCompare.verdict.packAhead': '包内更新';
+  readonly 'import.sessionCompare.verdict.localAhead': '本机更新';
+  readonly 'import.sessionCompare.verdict.diverged': '已分叉';
+  readonly 'import.sessionCompare.verdict.fresh': '本机没有';
+  readonly 'import.sessionCompare.verdict.unreadable': '读不出';
   readonly 'backupFiles.encryptedHint': '整包加密的备份：导入时需先输入备份密码解锁（文件本身没有损坏）';
   readonly 'library.expand': '展开 {name}';
   readonly 'library.moreActions': '更多操作';
@@ -7137,6 +7292,13 @@ declare const zh$3: {
   readonly 'channel.configured': '已配置';
   readonly 'channel.notConfigured': '未配置';
   readonly 'channel.currentUrl': '当前地址';
+  readonly 'channel.autosyncOn': '自动同步已启用';
+  readonly 'channel.autosyncFailed': '自动同步失败';
+  readonly 'channel.autosyncPartial': '自动同步部分成功';
+  readonly 'channel.autosyncSkipped': '自动同步已跳过';
+  readonly 'channel.pendingMerge': '待裁决 {n} 个分区';
+  readonly 'channel.resolveConflict': '裁决冲突';
+  readonly 'channel.openAutosync': '检查自动同步';
   readonly 'addChannel.title': '添加通道';
   readonly 'addChannel.git': '把配置推进你自己的 Git 仓库（GitHub 仓库可在弹窗里直接登录）';
   readonly 'addChannel.webdav': '同步到 WebDAV 空间：坚果云、Nextcloud、ownCloud、Seafile、群晖、Box';
@@ -7266,6 +7428,8 @@ declare const zh$3: {
   readonly 'mode.sectionRecommended': '推荐';
   readonly 'mode.sectionDeviceSpecific': '设备相关 · 默认不同步';
   readonly 'mode.sectionPlatformSpecific': '平台相关 · 默认不同步';
+  readonly 'mode.sectionManualOnly': '仅手动同步';
+  readonly 'mode.manualOnlyAutosyncWarn': '「{sections}」仅在手动推送/拉取时生效，后台自动同步不会自动携带。';
   readonly 'mode.mcpHint': 'MCP 服务器按 patch 行写回（导入时落回原层）。按包安装的 stdio 服务器（npx / uvx / pipx）配置本身可跨机；若 command / args / cwd 里是绝对路径，或目标机没装对应运行时，导入分析会给出提示 —— 配置会照常写入，但服务器在目标机可能起不来。';
   readonly 'mode.sessionsLimit': '同步最近多少个会话';
   readonly 'mode.sessionsLimitHint': '历史会话内容敏感，默认只带最近的 5 个（0 = 只勾选不带会话）；单位是一个会话目录，同一会话的全部日志一起走。';
@@ -7297,6 +7461,7 @@ declare const zh$3: {
   readonly 'mode.passwordRequired': '加密必须设置密码';
   readonly 'mode.passwordPlaceholder': '已保存（留空即沿用）';
   readonly 'mode.passwordClearNotice': '取消勾选会删除已保存的密码';
+  readonly 'mode.encryptAutosyncNotice': '开启加密后自动同步将停用（远端有加密快照时持续跳过），请改为手动推送/拉取。';
   readonly 'mode.includeSecrets': '导出密钥';
   readonly 'mode.includeSecretsHint': '把真实凭据值（~/.dsh/.credentials.yaml）写入加密快照，可在另一台机器上随同步一并写回本机凭据；勾选时自动选中加密，密钥绝不进入未加密快照。';
   readonly 'mode.decryptPassword': '解密密码（加密快照拉取/同步用，可选）';
@@ -7369,6 +7534,10 @@ declare const zh$3: {
   readonly 'history.autosyncConflicted': '跳过冲突分区：{sections}';
   readonly 'history.autosyncApplied': '应用分区：{sections}';
   readonly 'history.autosyncError': '错误：{error}';
+  readonly 'history.autosyncForced': '已强制降级为待确认';
+  readonly 'history.autosyncHeldSections': '保留待裁决分区：{sections}';
+  readonly 'history.autosyncWarnings': '本轮告警';
+  readonly 'history.autosyncConfigIssue': '配置问题：{issue}';
   readonly 'history.channelGit': 'GitHub';
   readonly 'history.channelWebdav': 'WebDAV';
   readonly 'history.channelS3': 'S3';

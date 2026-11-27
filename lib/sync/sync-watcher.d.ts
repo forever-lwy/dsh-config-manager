@@ -12,6 +12,18 @@ export type WatchFactory = (absPath: string, opts: {
 export declare const DEFAULT_WATCH_DEBOUNCE_MS = 1500;
 /** 缺省自写回声窗口：resume 后这段时间内的事件一律忽略。 */
 export declare const DEFAULT_WATCH_QUIET_MS = 2000;
+/**
+ * 监听挂载失败后的有界重挂初始退避（10s）：目标文件/目录可能在首次使用或删除重建后才落盘，
+ * 给文件系统一个短暂窗口收敛后再重挂，避免启动瞬时高频重连。
+ */
+export declare const WATCH_REATTACH_BASE_MS = 10000;
+/** 有界重挂退避上限（5min = 300_000ms）：封顶到默认远端轮询节奏量级，绝不长期高频扫盘。 */
+export declare const WATCH_REATTACH_MAX_DELAY_MS: number;
+/**
+ * 单次生命周期内的有界重挂最大尝试次数（6 次，10s→20s→40s→80s→160s→300s 共约 10 分钟）：
+ * 达到上限后停止定时器空转（禁止无限轮询），后续只在其他目标 flush 时顺带补挂。
+ */
+export declare const WATCH_REATTACH_MAX_ATTEMPTS = 6;
 export interface SyncWatcherOptions {
     /** `$DSH_HOME` 绝对路径 */
     homeDir: string;
@@ -22,6 +34,12 @@ export interface SyncWatcherOptions {
     onFlush: (changed: readonly string[]) => void;
     debounceMs?: number;
     quietAfterSuspendMs?: number;
+    /** 重挂初始退避（测试可注入；缺省 WATCH_REATTACH_BASE_MS） */
+    reattachBaseMs?: number;
+    /** 重挂退避上限（测试可注入；缺省 WATCH_REATTACH_MAX_DELAY_MS） */
+    reattachMaxDelayMs?: number;
+    /** 重挂最大尝试次数（测试可注入；缺省 WATCH_REATTACH_MAX_ATTEMPTS） */
+    reattachMaxAttempts?: number;
     watchFactory?: WatchFactory;
     /** 时间源 / 计时器（测试注入） */
     now?: () => number;
@@ -34,14 +52,20 @@ export declare class SyncWatcher {
     private readonly onFlush;
     private readonly debounceMs;
     private readonly quietAfterSuspendMs;
+    private readonly reattachBaseMs;
+    private readonly reattachMaxDelayMs;
+    private readonly reattachMaxAttempts;
     private readonly watchFactory;
     private readonly now;
     private readonly setTimer;
     private readonly clearTimer;
     private targets;
     private attachments;
+    private failedTargets;
     private pending;
     private timer;
+    private reattachTimer;
+    private reattachAttempts;
     private started;
     private suspended;
     private quietUntil;
@@ -69,8 +93,11 @@ export declare class SyncWatcher {
     flushNow(): void;
     private attachAll;
     private attach;
+    private scheduleReattach;
+    private retryUnattached;
     private onRawEvent;
     private scheduleFlush;
     private flush;
     private clearPendingTimer;
+    private clearReattachTimer;
 }

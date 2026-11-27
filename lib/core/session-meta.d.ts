@@ -104,6 +104,21 @@ export declare function applySessionParentLinks<T extends {
     parentSessionId?: string;
 }>(units: readonly T[], parentOf: ReadonlyMap<string, string> | undefined, sectionId?: string): T[];
 /**
+ * 导入计划项版的 `applySessionParentLinks`：给 sessions 计划项补「父对话」。
+ *
+ * 与导出侧只差一个 id 形状问题：计划项 id 是「分区:相对路径」、末段是**文件名**
+ * （`session.jsonl` / `session.jsonl.zstd`），直接解析拿不到会话目录 → 必须用 `unitId`
+ * （`sessions:<项目键>/<会话目录>`，与附件 `parentUnitIds` 同一口径）。
+ * `parentOf` 由宿主 `sessions.parentRelations()` 经 `subagentParentMap()` 归一化；
+ * 查不到 / 非 sessions 分区一律原样返回（不猜）。
+ */
+export declare function applySessionParentLinksToPlanItems<T extends {
+    id: string;
+    adapter: string;
+    unitId?: string;
+    parentSessionId?: string;
+}>(items: readonly T[], parentOf: ReadonlyMap<string, string> | undefined, sectionId?: string): T[];
+/**
  * 给**会话体检行**补上「界面标题」（行上的 `sessionId` = 会话目录名，索引键是裸键 → 查表前必须归一化）。
  *
  * 为什么需要：体检列表此前只显示目录名（`session-20d2722c-…`），用户在同一屏十几条里认不出哪条是自己的
@@ -135,3 +150,20 @@ export declare function applySessionTitles<T extends {
  *   用户看到的就是「历史对话没有按最新到最旧排序」。缓存里有精确的 lastPromptAt 时仍以它为第一口径。
  */
 export declare function applySessionMeta(units: readonly ExportUnit[], index: SessionMetaIndex, sectionId?: string, activityAt?: ReadonlyMap<string, number>): ExportUnit[];
+/**
+ * sessions 计划项的一次性标注：会话标题/工作区分组 + 子代理父子链接（导入选择器的展示与勾选联动）。
+ *
+ * 两条都是「读不到就原样」：宿主不提供 storages 或 parentRelations、解析失败、形状不符 —— 一律保持
+ * 目录名与扁平结构，绝不让计划生成失败，也不凭 id 编造归属（宁可不联动，不猜）。
+ * 语义边界（父子链接）：只认**本机**已知关系，包内新会话在本机还不存在就保持扁平。
+ */
+export declare function annotateSessionsPlanItems<T extends {
+    id: string;
+    adapter: string;
+    unitId?: string;
+    label?: string;
+    group?: string;
+    parentSessionId?: string;
+}>(items: readonly T[], host: HostContext, sectionId?: string): Promise<(T & {
+    blank?: boolean;
+})[]>;

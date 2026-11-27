@@ -80,3 +80,19 @@ export declare const CLOUD_SECRET_REFS: Readonly<Record<CloudSyncProvider, strin
  * 出现不在枚举内的 provider 时，界面仍要显示出它对应的槽位名）。
  */
 export declare function cloudSecretRefName(provider: string): string;
+/**
+ * 自动同步策略三件套的跨端共享默认值（**唯一声明处**，E3）：
+ * 宿主 `sync/autosync-config.ts` 与客户端 `sync-view.ts` / `AutosyncCard.tsx` 共用此处，
+ * 避免两处手写副本悄悄漂移（例如宿主 default='ask' 而前端回落 'local'）。
+ */
+export type AutosyncAutoApplyTier = 'low' | 'medium';
+export type AutosyncConflictPolicy = 'ask' | 'local';
+export declare const DEFAULT_AUTOSYNC_REALTIME = true;
+export declare const DEFAULT_AUTOSYNC_AUTO_APPLY_TIER: AutosyncAutoApplyTier;
+export declare const DEFAULT_AUTOSYNC_CONFLICT_POLICY: AutosyncConflictPolicy;
+/** 远端轮询默认 / 边界间隔（H 项：客户端倒计时与宿主调度器共用唯一源，realtime=true 时按它算倒计时） */
+export declare const DEFAULT_AUTOSYNC_REMOTE_CHECK_MS: number;
+export declare const MIN_AUTOSYNC_REMOTE_CHECK_MS: number;
+export declare const MAX_AUTOSYNC_REMOTE_CHECK_MS: number;
+/** 远端轮询间隔夹取（非数字 / 越界一律回落到边界值，绝不写入 NaN）。 */
+export declare function clampRemoteCheckMs(value: number): number;

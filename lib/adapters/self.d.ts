@@ -84,7 +84,7 @@ export declare const SELF_IMPORT_BLOCKED_CODE = "self-import-blocked";
  * 少一个都会让 self 分区的 hashSection 每轮翻新（issue #119）。
  */
 type RunStateKeyOf<T> = {
-    [K in keyof T]-?: K extends 'consecutiveFailures' | `lastRun${string}` ? K : never;
+    [K in keyof T]-?: K extends 'consecutiveFailures' | 'lastSuccessAt' | 'lastSyncAt' | 'lastCheckStatus' | `lastRun${string}` ? K : never;
 }[keyof T];
 type SchedulerRunStateKey = RunStateKeyOf<AutosyncConfig> | RunStateKeyOf<BackupScheduleConfig>;
 /**
@@ -94,7 +94,7 @@ type SchedulerRunStateKey = RunStateKeyOf<AutosyncConfig> | RunStateKeyOf<Backup
  * 逐项列全而不是靠前缀过滤：前缀过滤会把**将来**新增的运行态字段静默吞掉（看不见的假 Skip），
  * 漏列则让 hash 每轮翻新（issue #119）。所以列全 + 下面的穷尽断言，让编译器守住漂移。
  */
-declare const VOLATILE_RUN_STATE_KEY_LIST: readonly ["lastRunAt", "lastRunStatus", "lastRunMessage", "lastRunHistoryId", "consecutiveFailures", "lastRunSkipReason", "lastRunSkipCount"];
+declare const VOLATILE_RUN_STATE_KEY_LIST: readonly ["lastRunAt", "lastCheckStatus", "lastSyncAt", "lastSuccessAt", "lastRunStatus", "lastRunMessage", "lastRunHistoryId", "consecutiveFailures", "lastRunSkipReason", "lastRunSkipCount", "lastRunNextRetryAt"];
 /**
  * 编译期穷尽断言（零运行时开销）：`AutosyncConfig` / `BackupScheduleConfig` 将来新增任何
  * `lastRun*` 字段而没进上表时，`Exclude` 不再是 `never`，**这一行 typecheck 报错**。

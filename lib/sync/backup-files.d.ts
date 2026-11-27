@@ -100,4 +100,6 @@ export declare function pruneAutoBackups(exportsDir: string, keep: number): Prom
  *   （保留旧实现的排序/切片语义，避免两条路径在 mtime 相同场景下出现差分）；
  * - 返回删除的文件名列表；目录缺失 → 空（不抛错）；单个删除失败保守跳过、不影响其余。
  */
-export declare function pruneAutoBackupsByPolicy(exportsDir: string, policy: RetentionPolicy): Promise<string[]>;
+export declare function pruneAutoBackupsByPolicy(exportsDir: string, policy: RetentionPolicy, 
+/** 参考时间（keepDays 年龄档的「现在」；缺省取当前时刻，注入确定值可用于用例） */
+now?: Date): Promise<string[]>;

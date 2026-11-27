@@ -67,8 +67,12 @@ export declare const RETENTION_FIELD_LIMITS: {
         readonly min: 0;
         readonly max: 120;
     };
+    readonly keepDays: {
+        readonly min: 0;
+        readonly max: 3650;
+    };
 };
-/** m-retention：策略的三层字段顺序（UI 渲染顺序 = 由近及远）。 */
+/** m-retention：策略字段顺序（UI 渲染顺序 = 由近及远：年龄档在最近一份之前）。 */
 export declare const RETENTION_FIELDS: readonly (keyof RetentionPolicy)[];
 /** m-retention：确保拿到完整策略（宿主未返回/字段缺失 → 缺省补齐；绝不产出 undefined 字段）。 */
 export declare function normalizeRetentionPolicy(raw: Partial<RetentionPolicy> | undefined): RetentionPolicy;

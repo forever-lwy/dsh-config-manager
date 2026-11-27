@@ -9,7 +9,7 @@
  */
 import { FileCollectionAdapter } from './file-collection.ts';
 import './messages.ts';
-import type { ApplyResult, ExportOptions, ExportSection, HostContext, ImportContext, PlanItem } from '../core/types.ts';
+import type { ApplyResult, ExportOptions, ExportSection, HostContext, ImportContext, PlanItem, SessionCompareSummary } from '../core/types.ts';
 import type { FilesSection } from '../schema/types.ts';
 export declare class SessionsAdapter extends FileCollectionAdapter {
     readonly id: 'sessions';
@@ -135,6 +135,23 @@ export declare class SessionsAdapter extends FileCollectionAdapter {
      * 挂在本地父对话之下 —— 无脑告警会把正常情况说成「看不到」，比不告警更糟。
      */
     private orphanSubagentWarnings;
+    /** 本机同名会话目录（两种命名形态都试）；都没有 → null（= 包内是新增会话）。 */
+    private localSessionDir;
+    /**
+     * P3「逐条会话比对」：包内会话 vs **本机同名会话**（只读，零写入）。
+     *
+     * 判据（详见 core/session-compare.ts 文件头）：同名 = 同一 projectKey + 同一会话目录
+     * （两种目录命名形态都试）；按**日志文件名**配对比较事件流，同一单元多份日志取最严重结论。
+     *
+     * 三条不猜的边界：
+     *  - 包内日志解不出（容器损坏 / 缺 zstd 能力）→ 该单元不比对，绝不当作「新增」；
+     *  - 本机目录在、但没有任何可配对的日志 → verdict=`unreadable`（不是 new）；
+     *  - 本机读失败 → `unreadable`；只有「目录形态都探不到」才是 `new`。
+     *
+     * 预算：条数与字节双上限（超限的单元计入 skipped，报告必须写明「另有 N 条未比对」）。
+     * 附件引用统计覆盖**全部**可解码单元（缺口数不能因预算被截断而少报）。
+     */
+    compareSessions(ctx: HostContext, data: FilesSection): Promise<SessionCompareSummary | null>;
     applyItem(item: PlanItem, ctx: ImportContext): Promise<ApplyResult>;
     /**
      * 目标机上是否存在该会话单元的**任何文件**（ui-F1 的判据）。

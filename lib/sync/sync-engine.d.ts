@@ -1,10 +1,11 @@
 import { Importer } from '../core/importer.ts';
 import type { ConfigAdapter, GlobalConflictStrategy, HostContext, ImportAnalysis, ImportPlan, ImportResult, PathMapping, PlanItem, PlanItemKind, SecretScanner } from '../core/types.ts';
 import type { SectionData, SectionId } from '../schema/types.ts';
+import { RoundExportCache } from './round-export-cache.ts';
 import type { SnapshotFs } from './fs.ts';
 import type { PluginRemovalReportItem } from './plugin-removal-apply.ts';
 import type { RetentionPolicy } from './retention-policy.ts';
-import type { PendingMerge } from './sync-state.ts';
+import type { PendingMerge, SectionHashes } from './sync-state.ts';
 import type { RecordBaselineOptions } from './baseline-record.ts';
 import type { SyncProbeResult, SyncSnapshotMeta, SyncTransport } from './transport.ts';
 import type { MsgFunc } from '../core/messages.ts';
@@ -380,6 +381,14 @@ export declare class SyncEngine {
      * 每次 merge() 重设；merge 失败/远端为空时置 null（= 远端 id 未知）。
      */
     private lastMergedRemoteSnapshotId;
+    private lastMergedRemoteSnapshot;
+    /**
+     * 最近一次 merge() 命中的**远端快照各分区哈希**（G-44，C 组修复）：
+     * 紧随其后的 applyMergePlan() 推进 lastSnapshotId 时必须同时传给 recordBaseline.remoteSections，
+     * 否则 baseline-record 会在指针变化时 `delete state.lastRemoteSections`，使下轮远端同内容检测退化回比 id。
+     * 加密快照或远端为空时恒为 undefined。
+     */
+    private lastMergedRemoteSections;
     /**
      * 最近一次 merge() 命中的**远端**快照的 sourceHome（issue #45 跨机重定基）。
      * applyMergePlan 构造临时 ZIP 时把它写进 manifest.sourceHome，Importer 才会生成
@@ -409,6 +418,11 @@ export declare class SyncEngine {
     private readonly deletePlugins;
     /** 本插件自己的包名（永不跟随删除；'' = 不设防） */
     private readonly selfPluginName;
+    /** I 项：单轮自动同步作用域内的本地导出缓存（null = 停用，外部手动 API 不走缓存）。 */
+    private roundExportCache;
+    /** I 项：在给定单轮缓存作用域内执行 `fn`（自动清理）。 */
+    withRoundExportCache<T>(fn: () => Promise<T>, cache?: RoundExportCache): Promise<T>;
+    private exportSectionCached;
     constructor(opts: SyncEngineOptions);
     /** 删除计划（预览与执行共用同一份判据；本机清单读不到 → undefined = 本轮不判也不删）。 */
     private pluginRemovalPlan;
@@ -460,35 +474,8 @@ export declare class SyncEngine {
      * 值仅在内存流转：绝不落盘、绝不进日志/报告/响应体。
      */
     private decryptSnapshotCredentials;
-    /**
-     * 把「随加密快照迁移的凭据」补进导入计划：**需要写回**的 ref 生成 MissingSecret 项，
-     * 本机值已与快照逐字节相同的 ref 生成 Skip（info）——写回是 no-op，不该再让用户确认。
-     * 执行阶段由 credentials adapter 经 ImportContext.decryptedCredentials（仅内存）
-     * 调用 credentials.set(ref, value) 写回本机 —— 与手动补录走同一条已验证路径。
-     *
-     * 判定与导入路径同规则（**值的有无优先于本机状态**），并多做一步「值是否已经相同」：
-     *  - 有值 + 本机不同 / 本机没有 → MissingSecret（确认后写回）。**不因本机已配置而跳过**：
-     *    快照显式带了值（用户勾了「导出密钥」），跳过就等于「密钥没同步过来」；
-     *    要逐项放过用确认列表的批量按钮（sync-view 的 isBulkDecidable）。
-     *  - 有值 + 本机逐字节相同 → Skip（info）。这是对上一轮「有值一律 MissingSecret」的**收窄**
-     *    （真机反馈：本机 refs 一条不缺，列表却全标「缺密钥」+ 黄色警告）：只有真的会改动本机的
-     *    ref 才需要人工确认。
-     *  - 本机凭据文件读不到 → 无法比较 → 保守按 MissingSecret 处理，绝不静默跳过。
-     *  - 「只有 ref 名、没有值」的情形由 createImportPlan → buildCredentialPlanItems 处理
-     *    （那里才做本机已配置 → Skip 的判定）。
-     *  - 同 id 已是 **Skip**（上面那条规则在「无值」时先判成了 Skip）→ 值不同时**升级**为
-     *    MissingSecret：否则有值也会被 Skip 挡住，值永远不会写回；值相同时保持 Skip。
-     */
+    /** 凭据计划项补录（实现下沉至 credential-plan.ts，口径与安全不变量见该模块注释）。 */
     private appendCredentialPlanItems;
-    /**
-     * 读本机 `$DSH_HOME/.credentials.yaml` → `Map<ref, value>`，**只用于**「值是否已经相同」比对。
-     * 与 push 侧 buildCredentialsPayload 读同一个文件、同一解析口径（credentialsMapFromYaml）；
-     * 不新增任何能力，也不回读凭据值到 UI。
-     * 读不到 / 解析失败 → undefined = **无法比较**：调用方必须按「未知」保守处理（照旧要求确认），
-     * 绝不因为读失败就静默跳过写回。
-     * 安全：值只在进程内存里比较 —— 不落盘、不进日志/报告/响应体。
-     */
-    private readLocalCredentials;
     /**
      * sessions 分区的导出选项（opt-in 分区）：显式勾选清单优先于「最新 N 个」。
      *
@@ -693,6 +680,11 @@ export declare class SyncEngine {
     }): Promise<ApplyMergeResolutionsReport>;
     /** P2（2026-11-14 真机事故）：自动同步撞冲突时把分区落成待裁决；实现与为什么见 pending-merge.ts。 */
     recordPendingMerge(sections: readonly SectionId[]): Promise<PendingMerge | null>;
+    /** 只读读取已落盘的 pendingMerge 远端快照 id 与待裁决分区（供调度器识别重复轮询）。 */
+    pendingMergeRemoteId(): Promise<{
+        remoteSnapshotId: string;
+        sections: SectionId[];
+    } | null>;
     /** 组装 pendingMerge 记录（同一远端快照上连续冲突保留首次时间）；见 pending-merge.ts。 */
     private pendingMergeFor;
     /** 基线纪律的纯状态写入（不碰祖先副本、不推远端）；为什么不用 recordBaseline 见 pending-merge.ts。 */
@@ -731,6 +723,8 @@ export declare class SyncEngine {
      */
     applyMergePlan(apply: SyncApplyPlan, opts?: {
         remoteSnapshotId?: string;
+        /** 本次应用对应的远端快照分区哈希观测（G-44）；缺省自动取最近一次 merge() 的观测。 */
+        remoteSections?: SectionHashes;
         snapshotBinding?: TransactionSnapshotContext;
         /**
          * issue #45：路径映射。缺省 = 复用最近一次 merge() 记下的用户映射；
@@ -793,6 +787,6 @@ export declare class SyncEngine {
         /** 加密通道拿不到密码时：不落祖先副本，`ancestorId` 置 ''（下轮退回两方合并，绝不落明文） */
         suppressAncestor?: boolean;
     }): Promise<ApplyItemsReport>;
-    /** 散文件快照 → 标准导出 ZIP（临时目录，用完即删）：buildManifest + checksums + 平铺分区 */
+    /** 散文件快照 → 标准导出 ZIP（临时目录，用完即删）：实现下沉至 snapshot-zip.ts */
     private snapshotToZip;
 }

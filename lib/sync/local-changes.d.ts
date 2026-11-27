@@ -1,4 +1,4 @@
-import type { ConfigAdapter, HostContext, SecretScanner } from '../core/types.ts';
+import type { ConfigAdapter, ExportSection, HostContext, SecretScanner } from '../core/types.ts';
 import type { SyncState } from './sync-state.ts';
 /**
  * 任一候选分区（= 会进载荷的那一批）的导出 hash ≠ 基线 ⇒ true。
@@ -12,4 +12,5 @@ export declare function hasLocalSectionChanges(args: {
     adapters: readonly ConfigAdapter[];
     ctx: HostContext;
     scanner: SecretScanner;
+    exportSection?: (adapter: ConfigAdapter) => Promise<ExportSection>;
 }): Promise<boolean>;

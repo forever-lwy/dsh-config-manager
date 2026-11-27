@@ -11,7 +11,7 @@ export type Platform = 'win32' | 'darwin' | 'linux' | 'freebsd' | 'openbsd' | 'a
  * 明确不实现的分区（keybindings/workflows/commands）不在此列；
  * rules 已由 agentInstructions（~/.dsh/AGENTS.md，dsh-agent-instructions 全局指令）承接。
  */
-export type SectionId = 'settings' | 'ui' | 'providers' | 'plugins' | 'mcp' | 'prompts' | 'skills' | 'agentPresets' | 'agentInstructions' | 'workspaces' | 'pluginFiles' | 'credentialsStatus' | 'secrets' | 'sessions' | 'self' | 'pluginData' | 'pluginAssets';
+export type SectionId = 'settings' | 'ui' | 'providers' | 'plugins' | 'mcp' | 'prompts' | 'skills' | 'agentPresets' | 'agentInstructions' | 'workspaces' | 'pluginFiles' | 'credentialsStatus' | 'secrets' | 'sessions' | 'self' | 'pluginData' | 'pluginAssets' | 'attachments';
 /** 加密备份的算法参数（非秘密：salt/iv/authTag 仅用于解密与完整性校验） */
 export interface EncryptionInfo {
     algorithm: 'aes-256-gcm';
@@ -289,6 +289,22 @@ export interface WorkspaceRecord {
 export interface WorkspacesSection {
     version: 1;
     workspaces: WorkspaceRecord[];
+    /**
+     * 归档集（P2）：DSH 的归档集合是**注册表级**的（registry-global），不属于任何一条工作区记录，
+     * 因此挂在这一层。缺省/空 = 备份里没有归档信息（老包），导入侧据此**不做任何归档动作**
+     * —— 绝不「对齐成空集」去反归档别人的会话。
+     *
+     * 只存 id，不存内容：归档是显示状态，会话数据仍在 sessions 分区里。
+     */
+    archivedSessionIds?: string[];
+    /**
+     * 置顶集（P2-pin）：与归档集同样是**注册表级**的，值按「最近置顶在前」排列
+     * （DSH 的 `pinnedSessionIds` 就是这个顺序，`pinSession()` 是前插）。
+     *
+     * 缺省 = 备份里没有置顶信息（老包），导入侧一条都不动；置顶与归档在宿主侧互斥
+     * （归档会掉置顶），所以两边同时出现时以 `archivedSessionIds` 为准。
+     */
+    pinnedSessionIds?: string[];
 }
 export interface CredentialStatus {
     ref: string;

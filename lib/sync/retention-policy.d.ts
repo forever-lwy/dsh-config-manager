@@ -8,6 +8,8 @@
  * --keep-yearly`；配置备份场景下「最近几份 + 每月留 1 份」这类分层比纯 FIFO 更合用）。
  *
  * 分层语义（selectRetentionKeepers，**级联 GFS**；分层规则见下，务必精确）：
+ *  0) keepDays（issue #142 年龄档）：`now - keepDays×86400000` 之后的候选**全部保留**
+ *     （N<=0 = 关闭该层）；它是最外层粗筛——先把「近期」整段保住，再对更早的做稀释；
  *  1) keepLast：按时间倒序取最近 N 个（N<=0 = 关闭该层）；
  *  2) keepMonthly：从新到旧扫描，**每个日历月首次遇见的项即该月代表**（= 该月最新项）；
  *     该月若已被 keepLast 代表，则**不额外追加文件**（避免同月两份），但仍**占用一个额度**；
@@ -31,6 +33,12 @@ export interface RetentionPolicy {
     keepMonthly: number;
     /** 每年保留份数（按 UTC 日历年分组，每年至多保留最新 1 份，最多覆盖 N 年） */
     keepYearly: number;
+    /**
+     * 近 N 天内的候选**全部保留**（issue #142 年龄档；0/缺失 = 关闭该层）。
+     * 语义 = 「先保住最近 N 天内的一切，再对更早的按 keepLast/monthly/yearly 稀释」。
+     * **可选字段**：旧持久化配置没有它，缺失一律按 0 处理（不得因此判整条策略非法）。
+     */
+    keepDays?: number;
 }
 /** 缺省策略 = 「保留最近 10 个」——与既有硬编码 FIFO（快照 10 / 定时备份 10）**完全等价**：
  *  `keepMonthly=0 / keepYearly=0` 时行为与改造前一致（向后兼容，不改变现有用户行为）。 */
@@ -48,6 +56,11 @@ export declare const RETENTION_LIMITS: {
     readonly keepYearly: {
         readonly min: 0;
         readonly max: 120;
+    };
+    /** 年龄档上限 10 年（够覆盖任何真实的备份历史，又不至于让输入框失去边界） */
+    readonly keepDays: {
+        readonly min: 0;
+        readonly max: 3650;
     };
 };
 /** 判定「是否为缺省策略」（决定接线处是否走既有 FIFO 路径保持逐字节等价） */
@@ -97,14 +110,16 @@ export declare function retentionCandidateTimeMs(item: RetentionCandidate): numb
  *
  * @param items 候选（备份产物 or 快照元信息）
  * @param policy 保留策略
- * @param now 参考时间（保留参数：供调用方注入确定时间，便于将来扩展「按时间窗口」类规则；
- *            当前分层规则不依赖 now，故默认值不影响结果）
+ * @param now 参考时间（**keepDays 年龄档依赖它**：`now - keepDays×86400000` 之后的候选全部保留；
+ *            keepLast/monthly/yearly 三层不依赖 now。注入确定值即可写出无时钟依赖的用例）
  */
 export declare function selectRetentionKeepers(items: readonly RetentionCandidate[], policy: RetentionPolicy, now?: Date): Set<string>;
 /**
  * 校验保留策略输入（host 侧草稿校验与 UI 共用）。
- * 三个字段必须齐备且为整数、落在值域内；**非法一律拒绝并给可读原因**（绝不静默回退，
- * 调用方需自行决定是回退缺省还是把错误回给用户）。
+ * keepLast/keepMonthly/keepYearly 必须齐备且为整数、落在值域内；
+ * **keepDays 可选**：旧持久化配置没有该字段——缺失按 0（关闭）补齐，不得因此判整条非法，
+ * 否则老用户升级后策略会被静默重置成缺省；给了就必须是合法整数。
+ * **非法一律拒绝并给可读原因**（绝不静默回退，调用方需自行决定是回退缺省还是把错误回给用户）。
  */
 export declare function validateRetentionPolicy(raw: unknown): {
     ok: true;
@@ -113,7 +128,8 @@ export declare function validateRetentionPolicy(raw: unknown): {
     ok: false;
     error: string;
 };
-/** 策略是否含分层（monthly/yearly 任一启用）：调用方据此决定是否走分层路径与提示文案。 */
+/** 策略是否含分层（keepDays / monthly / yearly 任一启用）：调用方据此决定提示文案
+ *  （UI 的「仅保留最近 N 份」一句只在全部关闭时出现，否则会与年龄档自相矛盾）。 */
 export declare function hasRetentionTiers(policy: RetentionPolicy): boolean;
 /**
  * 分层保留选择器：与 core 的 `PruneSelector` **结构一致**（同一签名）。
@@ -132,12 +148,13 @@ export declare function selectPruneCandidatesByPolicy(metas: ReadonlyArray<{
 }>, policy?: RetentionPolicy, selectLegacy?: (metas: ReadonlyArray<{
     id: string;
     createdAt: string;
-}>, limit: number) => string[]): string[];
+}>, limit: number) => string[], now?: Date): string[];
 /** 保留策略 → 一行可读摘要参数（供日志/i18n 文案组装；本层不产出用户可见句子）。
  *  `tiered=false` 表示三层均未启用（策略等价于「不自动清理」）。 */
 export declare function retentionPolicySummary(policy: RetentionPolicy): {
     keepLast: number;
     keepMonthly: number;
     keepYearly: number;
+    keepDays: number;
     tiered: boolean;
 };

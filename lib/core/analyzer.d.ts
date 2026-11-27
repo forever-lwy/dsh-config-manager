@@ -1,7 +1,7 @@
 import { type ZipArchive, type ZipSafetyLimits } from '../utils/zip.ts';
 import type { BootSafetyReport } from './boot-safety.ts';
 import type { SectionId } from '../schema/types.ts';
-import type { MsgFunc } from './messages.ts';
+import { type MsgFunc } from './messages.ts';
 import { type ConfigAdapter, type ExecutedItem, type HostContext, type ImportAnalysis, type ImportDecisions, type ImportPlan, type ImportResult, type SessionFormatProbeResult, type TransactionSnapshotContext, type SnapshotStore } from './types.ts';
 /**
  * 执行阶段顺序（设计 §5.4：副作用大的 patch/安装最后）。导出供宿主生命周期等复用同一顺序。
@@ -78,19 +78,6 @@ export declare class Analyzer {
      */
     private loadBundle;
     private extractSections;
-    /**
-     * 会话格式体检（宿主探针 + 本机支持的版本）—— **每份归档只跑一次**，结果供三方共用：
-     * 分析告警、计划项标记（`formatUnsupported`）、ImportAnalysis 摘要。
-     *
-     * 为什么必须在导入前说：DSH 读会话时对**非本 build 的格式版本直接拒绝**，而会话列表
-     * （`listArtifacts()`）对这种会话是**静默 continue** 的 —— 不报错、不显示，用户只会看到
-     * 「对话没了」。高版本能读低版本（DSH 自带 V0→V4 迁移链），反向不可读，所以只对
-     * 「包里的版本 > 本机支持的版本」告警；本机版本解析不到时**不猜**（宁可不报，也不谎报兼容）。
-     *
-     * 不可判定（无探针 / 无 sessions / 本机版本解析不到 / 探针抛错）一律返回 null。
-     */
-    private resolveSessionFormats;
-    private sessionFormatWarnings;
     private analyzeBundle;
     /**
      * e2e-F1 的第二道门（**不得放宽**）：归档声明携带凭据值（`containsSecrets=true` —— 导出侧只在

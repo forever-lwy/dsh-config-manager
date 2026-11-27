@@ -181,6 +181,8 @@ export declare const uiZh: {
     readonly 'sync.importFailed': '导入失败（已整体回滚）';
     readonly 'sync.autosyncNever': '从未运行';
     readonly 'sync.autosyncLastRun': '上次运行：{time}';
+    readonly 'sync.autosyncCheckedUpToDate': '已检查（无变化）· {time}';
+    readonly 'sync.autosyncCheckedAt': '最近检查：{time}';
     readonly 'sync.autosyncSuccess': '成功';
     readonly 'sync.autosyncSkipped': '已跳过';
     readonly 'sync.autosyncFailed': '失败';
@@ -459,6 +461,7 @@ export declare const uiZh: {
     readonly 'export.category.self': '配置管理器自身的设置（同步/自动同步/分区选择/UI 偏好/市场；sync-*.json 等，不含凭据值）';
     readonly 'export.category.pluginData': '插件在系统主目录下的数据（如 ~/.dsh-wallpaper-engine、~/.mnemon 的配置与状态；可再生成缓存绝不收录）';
     readonly 'export.category.pluginAssets': '插件的大体积文件（上传的壁纸、本地数据库等；默认不勾选）';
+    readonly 'export.category.attachments': '被对话引用过的附件（图片 / 文件对象；只带用到的，孤儿对象不搬）';
     readonly 'export.category.mcp': 'MCP 服务器组合配置（需重启生效）';
     readonly 'export.category.prompts': 'System Prompt / Plan Mode 提示';
     readonly 'export.category.skills': '用户技能文件（~/.dsh/skills）';

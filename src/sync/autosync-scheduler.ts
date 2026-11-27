@@ -74,6 +74,16 @@ import type { MergePlan } from './merge.ts';
 import type { SyncApplyPlan } from './risk.ts';
 import { SyncWatcher } from './sync-watcher.ts';
 import { buildWatchTargets } from './watch-scope.ts';
+import { RoundExportCache } from './round-export-cache.ts';
+import {
+  DEFAULT_LOCK_RETRY_BASE_MS,
+  MAX_LOCK_RETRY_ATTEMPTS,
+  computeLockRetryDelayMs,
+  computeNextRetryIso,
+  effectiveTimerDelayMs,
+  isScheduledTriggerDuringBackoff,
+  isTransientLockSkipReason,
+} from './autosync-backoff.ts';
 
 /** 间隔 → ms 换算（§4.3） */
 export function intervalToMs(interval: AutosyncInterval): number {
@@ -90,16 +100,16 @@ export function intervalToMs(interval: AutosyncInterval): number {
 }
 
 /**
- * 启动触发下载合并且满足阈值（now - lastRunAt >= startupMinIntervalMs）？
- * lastRunAt 为 undefined（从未运行）→ true。
+ * 启动触发检查并满足阈值（now - lastSuccessAt >= startupMinIntervalMs）？
+ * lastSuccessAt 为 undefined / '' / 不可解析（从未成功同步或旧配置无该字段）→ true（立即跑启动轮）。
  */
 export function shouldTriggerStartupRun(
-  lastRunAt: string | undefined,
+  lastSuccessAt: string | undefined,
   startupMinIntervalMs: number,
   nowMs: number = Date.now(),
 ): boolean {
-  if (lastRunAt === undefined || lastRunAt === '') return true;
-  const lastMs = Date.parse(lastRunAt);
+  if (lastSuccessAt === undefined || lastSuccessAt === '') return true;
+  const lastMs = Date.parse(lastSuccessAt);
   if (Number.isNaN(lastMs)) return true;
   return nowMs - lastMs >= startupMinIntervalMs;
 }
@@ -172,7 +182,7 @@ export function resolveConflictPushPolicy(args: {
  * reason 只进日志，用来说明这一轮是被谁叫醒的（排障时能区分「定时兜底」与「真有事发生」）。
  */
 export interface AutosyncRunOptions {
-  /** true = 启动触发变体：只做下行合并，不上传。 */
+  /** true = 启动触发轮次（支持先下行合并，再在无越权冲突策略保护下推送离线本地改动）。 */
   startup?: boolean;
   /** 触发来源：interval / remote-poll / local-change / manual / startup / enable-toggle。 */
   reason?: string;
@@ -257,6 +267,8 @@ export interface AutoSyncSchedulerOptions {
   makeWatcher?: (opts: WatcherFactoryOptions) => SyncWatcher;
   /** 触发合并窗口（ms）：连续保存/连续远端探测只跑一轮。缺省 3000。 */
   minTriggerGapMs?: number;
+  /** J 项：短暂环境锁阻塞后补偿重试基础延迟（ms；缺省 DEFAULT_LOCK_RETRY_BASE_MS=15s，测试可注入小值） */
+  lockRetryDelayMs?: number;
   /**
    * 读磁盘上仍在等裁决的分区（issue #146 F9）。缺省读 `<syncDir>/sync-state.json` 的 pendingMerge，
    * 与 SyncEngine 的 stateDir 同源（装配处两处都是 syncDir）；测试注入内存实现，免碰真实文件。
@@ -308,7 +320,14 @@ export class AutoSyncScheduler {
   private readonly profile: string | undefined;
   private readonly makeWatcher: ((opts: WatcherFactoryOptions) => SyncWatcher) | undefined;
   private readonly minTriggerGapMs: number;
+  private readonly lockRetryBaseMs: number;
   private readonly readPendingMerge: () => Promise<readonly SectionId[]>;
+  /** J 项：内存中缓存各通道的退避截止时间，供 trigger() 同步过滤后台轮询 */
+  private readonly nextRetryAtMs = new Map<SyncTransportType, number>();
+  /** J 项：因短暂环境锁阻塞（mutation-locked）而未落定的脏通道，待定时重试或下轮轮询补扫 */
+  private readonly pendingDirtyChannels = new Set<SyncTransportType>();
+  private readonly lockRetryTimers = new Map<SyncTransportType, ReturnType<typeof setTimeout>>();
+  private readonly lockRetryAttempts = new Map<SyncTransportType, number>();
   /** SEC-03：已 warn 过的「地址被拒」成因（键 = 通道 + 成因文本），进程内去重。 */
   private readonly reportedConfigIssues = new Set<string>();
   private stopped = false;
@@ -344,6 +363,7 @@ export class AutoSyncScheduler {
     this.profile = opts.profile;
     this.makeWatcher = opts.makeWatcher ?? defaultMakeWatcher;
     this.minTriggerGapMs = opts.minTriggerGapMs ?? 3000;
+    this.lockRetryBaseMs = opts.lockRetryDelayMs ?? DEFAULT_LOCK_RETRY_BASE_MS;
     this.readPendingMerge = opts.readPendingMerge ?? (async () => {
       try {
         return (await loadSyncState(this.syncDir)).pendingMerge?.sections ?? [];
@@ -405,7 +425,12 @@ export class AutoSyncScheduler {
     this.remoteTimers.clear();
     for (const timer of this.gapTimers.values()) this.clearTimer(timer);
     this.gapTimers.clear();
+    for (const timer of this.lockRetryTimers.values()) this.clearTimer(timer);
+    this.lockRetryTimers.clear();
     this.pendingTriggers.clear();
+    this.pendingDirtyChannels.clear();
+    this.lockRetryAttempts.clear();
+    this.nextRetryAtMs.clear();
     this.watcher?.stop();
     this.watcher = null;
     this.realtimeChannels = [];
@@ -414,7 +439,49 @@ export class AutoSyncScheduler {
   /** 重新加载配置（路由 POST /sync/autosync 后调用；重排所有通道定时器）。 */
   async reload(): Promise<void> {
     if (this.stopped) return;
+    this.nextRetryAtMs.clear();
     this.refreshTimers();
+  }
+
+  private syncRetryCache(channel: SyncTransportType, lastRunNextRetryAt: string | undefined): void {
+    if (lastRunNextRetryAt === undefined || lastRunNextRetryAt === '') {
+      this.nextRetryAtMs.delete(channel);
+      return;
+    }
+    const ms = Date.parse(lastRunNextRetryAt);
+    if (Number.isNaN(ms)) this.nextRetryAtMs.delete(channel);
+    else this.nextRetryAtMs.set(channel, ms);
+  }
+
+  private clearDirtyRetry(channel: SyncTransportType): void {
+    this.pendingDirtyChannels.delete(channel);
+    this.lockRetryAttempts.delete(channel);
+    const existing = this.lockRetryTimers.get(channel);
+    if (existing !== undefined) {
+      this.clearTimer(existing);
+      this.lockRetryTimers.delete(channel);
+    }
+  }
+
+  private scheduleDirtyLockRetry(channel: SyncTransportType): void {
+    this.pendingDirtyChannels.add(channel);
+    if (this.stopped) return;
+    const prevTimer = this.lockRetryTimers.get(channel);
+    if (prevTimer !== undefined) {
+      this.clearTimer(prevTimer);
+      this.lockRetryTimers.delete(channel);
+    }
+    const attempt = (this.lockRetryAttempts.get(channel) ?? 0) + 1;
+    this.lockRetryAttempts.set(channel, attempt);
+    if (attempt > MAX_LOCK_RETRY_ATTEMPTS) return;
+    const delayMs = computeLockRetryDelayMs(this.lockRetryBaseMs, attempt);
+    const timer = this.setTimer(() => {
+      this.lockRetryTimers.delete(channel);
+      if (this.stopped) return;
+      this.trigger(channel, 'local-change');
+    }, delayMs);
+    (timer as unknown as { unref?: () => void })?.unref?.();
+    this.lockRetryTimers.set(channel, timer);
   }
 
   private refreshTimers(): void {
@@ -432,11 +499,19 @@ export class AutoSyncScheduler {
    */
   trigger(channel: SyncTransportType, reason: string = 'manual'): void {
     if (this.stopped) return;
-    if (this.running) {
-      this.pendingTriggers.set(channel, reason);
+    const nowMs = this.now().getTime();
+    if (isScheduledTriggerDuringBackoff(this.nextRetryAtMs.get(channel), nowMs, reason)) {
       return;
     }
-    const waitMs = this.minTriggerGapMs - (this.now().getTime() - (this.lastRunAtMs.get(channel) ?? 0));
+    if (this.running) {
+      if (reason === 'local-change') this.pendingDirtyChannels.add(channel);
+      const prev = this.pendingTriggers.get(channel);
+      if (!(prev === 'local-change' && reason === 'remote-poll')) {
+        this.pendingTriggers.set(channel, reason);
+      }
+      return;
+    }
+    const waitMs = this.minTriggerGapMs - (nowMs - (this.lastRunAtMs.get(channel) ?? 0));
     if (waitMs > 0) {
       if (this.gapTimers.has(channel)) return;
       const timer = this.setTimer(() => {
@@ -464,19 +539,27 @@ export class AutoSyncScheduler {
     for (const channel of SYNC_CHANNELS) this.scheduleChannelTimer(channel);
   }
 
-  /** 单个通道的一次性 interval 排期（触发后只重排这一个通道）。 */
+  /** 单个通道的一次性 interval 排期（触发后只重排这一个通道；失败退避期间拉长到 lastRunNextRetryAt）。 */
   private scheduleChannelTimer(channel: SyncTransportType): void {
     const existing = this.timers.get(channel);
     if (existing !== undefined) this.clearTimer(existing);
     this.timers.delete(channel);
     void this.readConfig(channel).then((cfg) => {
       if (this.stopped || !cfg.enabled) return;
-      const ms = intervalToMs(cfg.interval);
+      this.syncRetryCache(channel, cfg.lastRunNextRetryAt);
+      const ms = effectiveTimerDelayMs(intervalToMs(cfg.interval), cfg.lastRunNextRetryAt, this.now().getTime());
       const timer = this.setTimer(() => {
         // 一次性定时器：触发后立即从表移除，避免 reload() 清理到已失效的句柄
         this.timers.delete(channel);
         if (this.stopped) return;
-        void this.runOnce(channel, { reason: 'interval' })
+        const nowMs = this.now().getTime();
+        const hadDirty = this.pendingDirtyChannels.has(channel);
+        const nextReason = hadDirty ? 'local-change' : 'interval';
+        if (!hadDirty && isScheduledTriggerDuringBackoff(this.nextRetryAtMs.get(channel), nowMs, 'interval')) {
+          this.scheduleChannelTimer(channel);
+          return;
+        }
+        void this.runOnce(channel, { reason: nextReason })
           .catch((err) => {
             this.host.log.error(`自动同步定时触发失败（${channel}）`, { error: err instanceof Error ? err.message : String(err) });
           })
@@ -490,28 +573,34 @@ export class AutoSyncScheduler {
   }
 
   /**
-   * realtime 通道的远端轮询：按 remoteCheckMs（缺省 60s）排一次性定时器。
-   * 轮询只是「叫醒一轮 runOnce」—— 是否真的下载仍由 detectRemoteNew 判定，
-   * 所以哪怕每 60s 叫醒一次，无变化时也只会记一条 upToDate 而不会反复传输。
+   * realtime 通道的远端轮询：按 channel 独立排一次性定时器，不因另一通道触发重置别人，
+   * 并在连续失败时随 lastRunNextRetryAt 指数退避（J 项，避免固定节奏失败风暴）。
    */
   private scheduleRemoteTimers(): void {
     for (const timer of this.remoteTimers.values()) this.clearTimer(timer);
     this.remoteTimers.clear();
-    const channels = SYNC_CHANNELS;
-    for (const channel of channels) {
-      void this.readConfig(channel).then((cfg) => {
-        if (this.stopped || !cfg.enabled || !(cfg.realtime ?? DEFAULT_AUTOSYNC_REALTIME)) return;
-        const ms = clampRemoteCheckMs(cfg.remoteCheckMs ?? DEFAULT_AUTOSYNC_REMOTE_CHECK_MS);
-        const timer = this.setTimer(() => {
-          this.remoteTimers.delete(channel);
-          if (this.stopped) return;
-          this.trigger(channel, 'remote-poll');
-          // 固定节奏：轮询不等本轮跑完就排下一次（trigger 自己负责合并/排队）
-          if (!this.stopped) this.scheduleRemoteTimers();
-        }, ms);
-        this.remoteTimers.set(channel, timer);
-      }).catch(() => { /* 读配置失败静默 */ });
-    }
+    for (const channel of SYNC_CHANNELS) this.scheduleRemoteChannelTimer(channel);
+  }
+
+  private scheduleRemoteChannelTimer(channel: SyncTransportType): void {
+    const existing = this.remoteTimers.get(channel);
+    if (existing !== undefined) this.clearTimer(existing);
+    this.remoteTimers.delete(channel);
+    void this.readConfig(channel).then((cfg) => {
+      if (this.stopped || !cfg.enabled || !(cfg.realtime ?? DEFAULT_AUTOSYNC_REALTIME)) return;
+      this.syncRetryCache(channel, cfg.lastRunNextRetryAt);
+      const baseMs = clampRemoteCheckMs(cfg.remoteCheckMs ?? DEFAULT_AUTOSYNC_REMOTE_CHECK_MS);
+      const ms = effectiveTimerDelayMs(baseMs, cfg.lastRunNextRetryAt, this.now().getTime());
+      const timer = this.setTimer(() => {
+        this.remoteTimers.delete(channel);
+        if (this.stopped) return;
+        const nextReason = this.pendingDirtyChannels.has(channel) ? 'local-change' : 'remote-poll';
+        this.trigger(channel, nextReason);
+        // 固定节奏：只重排当前这一条通道（避免某通道重置别的通道，P5-1 同理）
+        if (!this.stopped) this.scheduleRemoteChannelTimer(channel);
+      }, ms);
+      this.remoteTimers.set(channel, timer);
+    }).catch(() => { /* 读配置失败静默 */ });
   }
 
   /** 按「enabled && realtime」重算监听集合：需要就挂、全关就拆（绝不留下空转句柄）。 */
@@ -549,7 +638,7 @@ export class AutoSyncScheduler {
     for (const channel of this.realtimeChannels) this.trigger(channel, 'local-change');
   }
 
-  /** 启动触发下载合并（每个 enabled 通道；受各自 startupMinIntervalMs 阈值约束）。 */
+  /** 启动触发同步（每个 enabled 通道；受各自 lastSuccessAt 与 startupMinIntervalMs 阈值约束）。 */
   private async startupRuns(): Promise<void> {
     // 通道清单唯一来源 = SYNC_CHANNELS（此前同一数组在本文件写了两遍：漏改一处即某通道永不排期）
     const channels = SYNC_CHANNELS;
@@ -557,8 +646,8 @@ export class AutoSyncScheduler {
       try {
         const cfg = await this.readConfig(channel);
         if (!cfg.enabled) continue; // 该通道总开关关闭 → 启动触发不执行
-        if (!shouldTriggerStartupRun(cfg.lastRunAt, cfg.startupMinIntervalMs, this.now().getTime())) {
-          this.host.log.info(`自动同步启动触发跳过（${channel}）：距上次运行未达阈值`);
+        if (!shouldTriggerStartupRun(cfg.lastSuccessAt, cfg.startupMinIntervalMs, this.now().getTime())) {
+          this.host.log.info(`自动同步启动触发跳过（${channel}）：距上次成功同步未达阈值`);
           continue;
         }
         await this.runOnce(channel, { startup: true, reason: 'startup' });
@@ -571,7 +660,7 @@ export class AutoSyncScheduler {
   /**
    * 执行一次指定通道的自动同步（§6.1）。
    * @param channel - 同步通道（git / webdav；各自独立的配置与运行状态）
-   * @param opts.startup - true 表示启动触发变体（只做 Phase A+B，不做 Phase C push）
+   * @param opts.startup - true 表示启动触发（支持先合并下行，再按冲突策略保护上行离线本地改动）
    */
   async runOnce(channel: SyncTransportType, opts: AutosyncRunOptions = {}): Promise<AutosyncRunResult> {
     const result = await this.runOnceInternal(channel, opts);
@@ -643,16 +732,24 @@ export class AutoSyncScheduler {
     // 远端轮询轮跳过本地导出（reason='remote-poll'）：本地改动由 realtime 监听（local-change 触发）
     // 与 30 分钟兜底 interval 负责；这里每 60s 再跑一次全量导出 = 白跑 plugins 的 npm pack
     // （真机单插件 44.7s/轮）。判定口径不变 —— 真要比对时比的仍是载荷字节，不做任何近似。
+    const preflightLocalCheck = opts.reason !== 'remote-poll' || this.pendingDirtyChannels.has(channel);
+    const preflightCache = new RoundExportCache();
     const preflight = await this.detectPhase(channel, cfg, nowIso, historyId, {
-      localCheck: opts.reason !== 'remote-poll',
+      localCheck: preflightLocalCheck,
+      exportCache: preflightCache,
     });
     if (preflight.kind === 'skip') {
+      if (preflightLocalCheck) this.clearDirtyRetry(channel);
       this.running = false;
       this.watcher?.resume();
       // 空转轮（什么都没传）打上 idle：运行中心据此不为它留卡片（见 core/run-registry 的 isIdleAutosyncRun）。
       finishRun(preflight.result.skipReason === 'upToDate' ? { idle: true } : {});
       return preflight.result;
     }
+
+    const hasPendingLocalDirty = this.pendingDirtyChannels.has(channel)
+      || opts.reason === 'local-change'
+      || (preflight.kind === 'work' && preflight.localDirty);
 
     let releaseLock: (() => Promise<void>) | null = null;
     if (this.mutationLock !== undefined) {
@@ -663,6 +760,11 @@ export class AutoSyncScheduler {
         const lk = await withMutationLock(this.mutationLock, { op: 'autosync', target: channel, isBlocked: this.isBlocked });
         if (lk.context === null) {
           this.running = false;
+          this.watcher?.resume();
+          const skipReason = lockSkipToken(lk.reason);
+          if (hasPendingLocalDirty && isTransientLockSkipReason(skipReason)) {
+            this.scheduleDirtyLockRetry(channel);
+          }
           // issue #27：被挡时按分类告知用户。stale 残留锁「重试不会自愈」，必须显式回收——
           // 这里把与 423 响应同文案的指引写进日志，否则自动同步只会静默跳过，用户无从下手。
           // issue #31：与 backup-scheduler 对齐——非 stale 分类也留一行（不再只对 stale 说话）；
@@ -679,14 +781,14 @@ export class AutoSyncScheduler {
           await this.appendHistory(channel, {
             direction: 'both',
             status: 'skipped',
-            skipReason: lockSkipToken(lk.reason),
+            skipReason,
             createdAt: nowIso,
-            failureCountAtRun: 0,
+            failureCountAtRun: cfg.consecutiveFailures,
           });
           finishRun();
           return {
-            status: 'skipped', direction: 'none', skipReason: lockSkipToken(lk.reason), historyId,
-            consecutiveFailures: 0,
+            status: 'skipped', direction: 'none', skipReason, historyId,
+            consecutiveFailures: cfg.consecutiveFailures,
           };
         }
         releaseLock = lk.release;
@@ -695,16 +797,21 @@ export class AutoSyncScheduler {
         // issue #31 D：acquire 本身抛错（锁目录 IO/权限）也是「被挡」，同样必须留历史 ——
         // 否则用户在历史面板只会看到「自动同步不再更新」，而没有任何一条解释。
         this.running = false;
+        this.watcher?.resume();
+        const skipReason = lockSkipToken('unavailable');
+        if (hasPendingLocalDirty && isTransientLockSkipReason(skipReason)) {
+          this.scheduleDirtyLockRetry(channel);
+        }
         await this.appendHistory(channel, {
           direction: 'both',
           status: 'skipped',
           // acquire 本身抛错（锁目录 IO/权限）：既不是「被占」也不是「残留」，如实报不可用。
-          skipReason: lockSkipToken('unavailable'),
+          skipReason,
           createdAt: nowIso,
-          failureCountAtRun: 0,
+          failureCountAtRun: cfg.consecutiveFailures,
         });
         finishRun();
-        return { status: 'skipped', direction: 'none', skipReason: lockSkipToken('unavailable'), historyId, consecutiveFailures: 0 };
+        return { status: 'skipped', direction: 'none', skipReason, historyId, consecutiveFailures: cfg.consecutiveFailures };
       }
     }
     try {
@@ -713,11 +820,17 @@ export class AutoSyncScheduler {
       // P0（2026-11-14 真机事故）：锁内重跑必须与预检同口径传 localCheck。
       // 此前这里漏传 → 60s 远端轮询在锁内又跑了一遍全量本地导出（plugins 的 npm pack，
       // 实测单插件 44.7s/轮），预检省下的开销全被这一步还回去。
+      const activeCache = releaseLock === null ? preflightCache : new RoundExportCache();
       const phase = releaseLock === null
         ? preflight
-        : await this.detectPhase(channel, cfg, nowIso, historyId, { localCheck: opts.reason !== 'remote-poll' });
+        : await this.detectPhase(channel, cfg, nowIso, historyId, {
+            localCheck: preflightLocalCheck,
+            exportCache: activeCache,
+          });
+      if (preflightLocalCheck || phase.kind === 'work') this.clearDirtyRetry(channel);
       if (phase.kind === 'skip') return phase.result;
       const { engine, remoteNew, localDirty, firstRun } = phase;
+      const executeSyncedPhases = async (): Promise<AutosyncRunResult> => {
 
       let appliedSections: SectionId[] = [];
       // audit-sync sync-F5：被风险分级扣下、需人工确认的分区（medium/high）。在 Phase A 赋值、
@@ -817,8 +930,10 @@ export class AutoSyncScheduler {
         }
       }
 
-      // Phase C: push 上传（完整双向）—— 仅当本地真有改动才上传（§3.1）；startup 变体不上传。
-      if (!opts.startup && localDirty && !downlinkIncomplete) {
+      // Phase C: push 上传（完整双向 + 启动轮离线本地改动上行）—— 仅当本地真有改动才上传（§3.1）；
+      // 冲突策略与 SYN-05 高危闸（firstRun / remoteNew 强制降级 ask）同口径约束，绝不隐式 force。
+      // 下行有未生效项时保留远端快照，留给下轮重试。
+      if (localDirty && !downlinkIncomplete) {
         try {
           /**
            * 冲突策略（conflictPolicy，缺省 'ask'）：
@@ -843,10 +958,10 @@ export class AutoSyncScheduler {
           });
           const forcePush = pushDecision.force;
           const forcedMark = pushDecision.forcedAsk ? { forced: true as const } : {};
-          // issue #146：本轮**仍未裁决**的分区（分区级冲突 + 下行被扣下的叶级冲突）绝不上行。
+          // issue #146 / C组：本轮**仍未裁决**的分区（分区级冲突 + 风险分级扣下 + 下行叶级冲突）绝不上行。
           // 冲突分区在 Phase B 被有意跳过（绝不写本地），但推送侧原本照样导出本机版本 ——
           // 真机事故里 plugins 就这样被 30 → 28 → 26 一路压小。force = 用户明确「用本机覆盖远端」，不扣。
-          const heldUp = forcePush ? [] : [...new Set([...conflictedSections, ...heldLeafSections])];
+          const heldUp = forcePush ? [] : [...new Set([...conflictedSections, ...deferredSections, ...heldLeafSections])];
           // 先落盘待裁决：引擎推送成功时只在**已有记录**上保留 since，本轮首次判出的冲突要靠这里写下来。
           const pendingRecorded = heldUp.length > 0;
           if (pendingRecorded) await this.recordPendingMerge(engine, heldUp);
@@ -869,8 +984,8 @@ export class AutoSyncScheduler {
             const message = pushReport.message ?? engineMsg('sync.autosyncPushFailed');
             // issue #136：下行自身的告警/待裁决与「推送被冲突挡下」合并进同一条记录，
             // 不因上行受阻就把下行的事实抹掉。
-            const blockedConflicted = [...new Set([...conflictedSections, ...heldLeafSections])];
-            const blockedDegraded = downlinkWarnings.length > 0 || heldLeafSections.length > 0;
+            const blockedConflicted = [...new Set([...conflictedSections, ...deferredSections, ...heldLeafSections])];
+            const blockedDegraded = downlinkWarnings.length > 0 || heldLeafSections.length > 0 || deferredSections.length > 0;
             const conflictResult: AutosyncRunResult = {
               status: blockedConflicted.length > 0 || blockedDegraded ? 'partial' : 'skipped',
               direction: appliedSections.length ? 'both' : 'push',
@@ -894,7 +1009,7 @@ export class AutoSyncScheduler {
             });
             // 冲突分区落成待裁决（P2）：首页与同步页据此给出裁决入口。推送前已写过就不再写一次
             // （重复写会按 lastMergedRemoteSnapshotId 重算 since，抹掉首次判出冲突的时间）。
-            if (!pendingRecorded) await this.recordPendingMerge(engine, conflictedSections);
+            if (!pendingRecorded) await this.recordPendingMerge(engine, blockedConflicted);
             await this.writeFinalConfig(cfg, conflictResult, nowIso, historyId, channel);
             return conflictResult;
           }
@@ -952,11 +1067,11 @@ export class AutoSyncScheduler {
           // 两类降级必须分开说：只有「叶级冲突被扣下」才是冲突待裁决；
           // 纯告警（插件没装上、undo 有残留等）与冲突无关，套上 'conflict' 会让
           // 界面上出现「跳过原因：冲突」「另有 N 个分区待确认」，而 conflictedSections 是空的。
-          const heldDegraded = heldLeafSections.length > 0;
+          const heldDegraded = heldLeafSections.length > 0 || deferredSections.length > 0;
           // 引擎告警（分区导出失败 / 非 portable 跳过 / 扣下说明）同样要上屏：静默少推比失败更糟。
           const allWarnings = [...downlinkWarnings, ...pushWarnings];
           // 引擎 push 回传的告警（provider namespace 未配置、目录为空…）是常规事实噪声，只上屏不降级；
-          // 状态降级只认「有分区被扣下」与下行冲突 —— 否则每轮都变成 partial，用户就学不会 partial 的含义。
+          // 状态降级只认「有分区被扣下（叶级冲突 / 风险分级扣下）」与下行冲突 —— 否则每轮都变成 partial，用户就学不会 partial 的含义。
           const degraded = downlinkWarnings.length > 0 || heldDegraded;
           const finalPartial = partial || degraded || allConflicted;
           // 一个分区都没上行 = 「成功但跳过」，不是「成功」也不是「失败」（#146 验收口径②）。
@@ -965,8 +1080,8 @@ export class AutoSyncScheduler {
             : finalPartial ? ('partial' as const) : ('success' as const);
           const finalSkipReason = skipReason
             ?? (heldDegraded ? ('conflict' as const) : degraded ? ('warning' as const) : undefined);
-          // 扣下的叶级冲突所在分区也要出现在「待处理分区」里（与分区级冲突合并去重）
-          const finalConflicted = [...new Set([...reportedConflicted, ...heldLeafSections])];
+          // 扣下的叶级冲突 / 风险扣下所在分区也要出现在「待处理分区」里（与分区级冲突合并去重）
+          const finalConflicted = [...new Set([...reportedConflicted, ...deferredSections, ...heldLeafSections])];
           const result: AutosyncRunResult = {
             status: finalStatus,
             direction: appliedSections.length ? 'both' : 'push',
@@ -1012,10 +1127,10 @@ export class AutoSyncScheduler {
         }
       }
 
-      // 本轮下行被冲突挡下、且没有可上行内容（startup 变体 / 本地无改动）→ 如实 skipped/conflict。
+      // 本轮下行被冲突挡下、且没有可上行内容（本地无改动）→ 如实 skipped/conflict。
       if (conflictedSections.length > 0) {
-        // issue #136：被扣下的叶级冲突也算「待处理分区」（与分区级冲突同列）。
-        const skipConflicted = [...new Set([...conflictedSections, ...heldLeafSections])];
+        // issue #136 / C组：被扣下的叶级冲突与风险分级扣下分区也一并落 pendingMerge，与分区级冲突同列。
+        const skipConflicted = [...new Set([...conflictedSections, ...deferredSections, ...heldLeafSections])];
         const conflictResult: AutosyncRunResult = {
           status: 'skipped', direction: 'pull', skipReason: 'conflict',
           conflictedSections: skipConflicted, historyId, consecutiveFailures: 0,
@@ -1028,18 +1143,20 @@ export class AutoSyncScheduler {
           ...(downlinkWarnings.length > 0 ? { warnings: downlinkWarnings } : {}),
           ...(heldLeafSections.length > 0 ? { heldSections: heldLeafSections } : {}),
         });
-        await this.recordPendingMerge(engine, conflictedSections);
+        await this.recordPendingMerge(engine, skipConflicted);
         await this.writeFinalConfig(cfg, conflictResult, nowIso, historyId, channel);
         return conflictResult;
       }
 
-      // startup 变体 / 仅远端合并：只做 pull 合并（不上传），或远端无新生且本地无改动（已在上方 upToDate 短路上）。
-      // issue #136：纯下行的告警/待裁决同样算「没全做完」—— 终态不得写成 success。
-      const degraded = downlinkWarnings.length > 0 || heldLeafSections.length > 0;
+      // 仅远端合并（无本地改动可推）：只做 pull 合并（不上传），或远端无新生且本地无改动（已在上方 upToDate 短路上）。
+      // issue #136 / C组：纯下行的告警 / 风险扣下（deferredSections）/ 叶级冲突（heldLeafSections）同样算「没全做完」——
+      // 终态不得写成 success，且被扣下分区必须落 pendingMerge（否则基线推进 + lastRemoteSections 保留会让被扣分区永不重提）。
+      const heldOrDeferred = deferredSections.length > 0 || heldLeafSections.length > 0;
+      const degraded = downlinkWarnings.length > 0 || heldOrDeferred;
       const pulledConflicted = [...new Set([...deferredSections, ...heldLeafSections])];
       const pullSkipReason = !degraded && appliedSections.length === 0
         ? ('unchanged' as const)
-        : degraded ? (heldLeafSections.length > 0 ? 'conflict' as const : 'warning' as const) : undefined;
+        : heldOrDeferred ? ('conflict' as const) : degraded ? ('warning' as const) : undefined;
       const result: AutosyncRunResult = {
         status: degraded ? 'partial' : 'success', direction: 'pull', appliedSections,
         ...(pullSkipReason !== undefined ? { skipReason: pullSkipReason } : {}),
@@ -1056,8 +1173,13 @@ export class AutoSyncScheduler {
         ...(heldLeafSections.length > 0 ? { heldSections: heldLeafSections } : {}),
         createdAt: nowIso, failureCountAtRun: 0,
       });
+      if (pulledConflicted.length > 0) await this.recordPendingMerge(engine, pulledConflicted);
       await this.writeFinalConfig(cfg, result, nowIso, historyId, channel);
       return result;
+      };
+      return typeof (engine as Partial<SyncEngine>).withRoundExportCache === 'function'
+        ? await engine.withRoundExportCache(executeSyncedPhases, activeCache)
+        : await executeSyncedPhases();
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       const result: AutosyncRunResult = {
@@ -1113,7 +1235,7 @@ export class AutoSyncScheduler {
      * localCheck=false = 本轮只回答「远端有没有新快照」，不跑本地导出（60s 远端轮询专用）。
      * 本地是否改动由 realtime 监听与兜底 interval 负责；这不是近似判定 —— 需要比对时比的仍是载荷字节。
      */
-    opts: { localCheck?: boolean } = {},
+    opts: { localCheck?: boolean; exportCache?: RoundExportCache } = {},
   ): Promise<AutosyncDetectOutcome> {
     // 读该通道 sync-config：按通道判定「已配置」——git 看 git.repoUrl、webdav 看 webdav.url。
     // SEC-03：「未配置」有两种成因 —— 真的没配，或存过的地址被白名单拒掉（读侧丢弃）。
@@ -1172,6 +1294,25 @@ export class AutoSyncScheduler {
       return { kind: 'skip', result };
     }
 
+    // G 项（P1）：同一版远端快照已经评估过并写进 pendingMerge 时，远端轮询（不查本地）不再每 5 分钟
+    // 重下载整包再 merge 一遍；只有远端出现了更新快照（latestId !== pending.remoteSnapshotId）才重新拉取。
+    const latestMeta = remoteMetas !== null && remoteMetas.length > 0 ? remoteMetas[remoteMetas.length - 1]! : null;
+    if (opts.localCheck === false && latestMeta !== null && typeof (engine as Partial<SyncEngine>).pendingMergeRemoteId === 'function') {
+      const pending = await engine.pendingMergeRemoteId().catch(() => null);
+      if (pending !== null && pending.remoteSnapshotId === latestMeta.id && pending.sections.length > 0) {
+        const result: AutosyncRunResult = {
+          status: 'skipped', direction: 'pull', skipReason: 'conflict',
+          conflictedSections: pending.sections, historyId, consecutiveFailures: 0,
+        };
+        await this.appendHistory(channel, {
+          direction: 'pull', status: 'skipped', skipReason: 'conflict',
+          conflictedSections: pending.sections, createdAt: nowIso, failureCountAtRun: 0,
+        });
+        await this.writeFinalConfig(cfg, result, nowIso, historyId, channel);
+        return { kind: 'skip', result };
+      }
+    }
+
     // 事件驱动触发（§3.1/§3.2/§3.3 看变化不看时间）：
     // - remoteNew：远端是否出现比本地祖先更新的快照 → 决定是否做下载合并（Phase A）；
     // - localDirty：本地 portable 配置相对基线是否真的变了 → 决定是否上传（Phase C）。
@@ -1179,20 +1320,27 @@ export class AutoSyncScheduler {
     // 列表拿不到（网络失败）时 remoteMetas 为 null → 检测自己再 list 一次，行为与改造前一致
     const remoteNew = await this.detectRemoteNew(engine, remoteMetas ?? undefined);
     // 关掉本地检测时 localDirty 恒 false：远端也没变 → 立刻 upToDate，一次导出都不跑。
-    const localDirty = opts.localCheck === false ? false : await this.detectLocalChange(engine);
+    const localDirty = opts.localCheck === false
+      ? false
+      : (opts.exportCache !== undefined && typeof (engine as Partial<SyncEngine>).withRoundExportCache === 'function'
+          ? await engine.withRoundExportCache(() => this.detectLocalChange(engine), opts.exportCache)
+          : await this.detectLocalChange(engine));
     // SYN-05：首轮（从未跑过）与「远端有新快照」是覆盖风险最高的两个时刻 —— 由
     // resolveConflictPushPolicy 统一把这两处的 ask 标成 forced。
-    const firstRun = cfg.lastRunAt === undefined || cfg.lastRunAt === '';
+    const firstRun = (cfg.lastSuccessAt === undefined || cfg.lastSuccessAt === '')
+      && (cfg.lastRunAt === undefined || cfg.lastRunAt === '');
 
     // 两端都无变化 → 什么都不做，记为 upToDate（不重复拉取/不空转）。
+    // P0-2：upToDate 空轮不得洗白上一轮真实同步结论（failed 状态、错误信息、连续失败计数）；
+    // 只刷新检查时间 lastRunAt 与检查态 lastCheckStatus（见 writeFinalConfig）。
     if (!remoteNew && !localDirty) {
       const result: AutosyncRunResult = {
         status: 'success', direction: 'none', skipReason: 'upToDate', historyId,
-        consecutiveFailures: 0,
+        consecutiveFailures: cfg.consecutiveFailures,
       };
       await this.appendHistory(channel, {
         direction: 'both', status: 'success', skipReason: 'upToDate',
-        createdAt: nowIso, failureCountAtRun: 0,
+        createdAt: nowIso, failureCountAtRun: cfg.consecutiveFailures,
       });
       await this.writeFinalConfig(cfg, result, nowIso, historyId, channel);
       return { kind: 'skip', result };
@@ -1212,6 +1360,7 @@ export class AutoSyncScheduler {
    */
   private async recordPendingMerge(engine: SyncEngine, sections: SectionId[]): Promise<void> {
     if (sections.length === 0) return;
+    if (typeof (engine as Partial<SyncEngine>).recordPendingMerge !== 'function') return;
     try {
       await engine.recordPendingMerge(sections);
     } catch (err) {
@@ -1226,14 +1375,44 @@ export class AutoSyncScheduler {
     historyId: string,
     channel: SyncTransportType,
   ): Promise<void> {
+    // P0-2：upToDate 空轮只更新「最近一次检查」字段组（lastRunAt + lastCheckStatus），
+    // 原样保留「最近一次真实同步结论」字段组（lastSyncAt / lastSuccessAt / lastRunStatus /
+    // lastRunMessage / lastRunSkipReason / lastRunSkipCount / lastRunHistoryId / consecutiveFailures / lastRunNextRetryAt）。
+    if (result.status === 'success' && result.skipReason === 'upToDate') {
+      this.syncRetryCache(channel, base.lastRunNextRetryAt);
+      await this.writeConfig(channel, {
+        ...base,
+        lastRunAt: nowIso,
+        lastCheckStatus: 'upToDate',
+      });
+      return;
+    }
     const skipReason = result.status === 'failed' ? undefined : result.skipReason;
     const countsConflicts = skipReason === 'conflict' || skipReason === 'conflict-kept-local';
     const skipCount = !countsConflicts || result.conflictedSections === undefined
       ? undefined
       : result.conflictedSections.length;
-    await this.writeConfig(channel, {
+    const isRealSuccess = result.status === 'success' && result.skipReason !== 'upToDate';
+    const lastSuccessAt = isRealSuccess ? nowIso : base.lastSuccessAt;
+    let nextRetryIso: string | undefined;
+    if (result.status === 'failed' && result.consecutiveFailures > 0) {
+      const nowMs = Date.parse(nowIso);
+      const isRealtime = base.realtime ?? DEFAULT_AUTOSYNC_REALTIME;
+      const pollMs = clampRemoteCheckMs(base.remoteCheckMs ?? DEFAULT_AUTOSYNC_REMOTE_CHECK_MS);
+      const scheduleBaseMs = isRealtime ? Math.min(intervalToMs(base.interval), pollMs) : intervalToMs(base.interval);
+      nextRetryIso = computeNextRetryIso(
+        Number.isNaN(nowMs) ? this.now().getTime() : nowMs,
+        scheduleBaseMs,
+        result.consecutiveFailures,
+      );
+    }
+    this.syncRetryCache(channel, nextRetryIso);
+    const updated: AutosyncConfig = {
       ...base,
       lastRunAt: nowIso,
+      lastCheckStatus: result.status,
+      lastSyncAt: nowIso,
+      ...(lastSuccessAt !== undefined && lastSuccessAt !== '' ? { lastSuccessAt } : {}),
       lastRunStatus: result.status,
       consecutiveFailures: result.consecutiveFailures,
       // 历史被压掉的轮次没有新记录 id —— 保留上一条真记录的 id，绝不指向不存在的条目。
@@ -1241,7 +1420,13 @@ export class AutoSyncScheduler {
       lastRunMessage: result.error ?? '',
       lastRunSkipReason: skipReason,
       lastRunSkipCount: skipCount,
-    });
+      ...(nextRetryIso === undefined ? {} : { lastRunNextRetryAt: nextRetryIso }),
+    };
+    if (nextRetryIso === undefined) delete updated.lastRunNextRetryAt;
+    await this.writeConfig(channel, updated);
+    if (result.status === 'failed' && !this.stopped && this.remoteTimers.has(channel)) {
+      this.scheduleRemoteChannelTimer(channel);
+    }
   }
 
   /**

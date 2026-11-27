@@ -201,6 +201,8 @@ export interface AutosyncStatusResponse {
     /** 双侧都改时的策略（缺省 local：保留本机并推上去） */
     conflictPolicy: AutosyncConflictPolicy;
     lastRunAt?: string;
+    lastCheckStatus?: 'upToDate' | AutosyncRunStatus;
+    lastSyncAt?: string;
     lastRunStatus?: AutosyncRunStatus;
     lastRunMessage?: string;
     /** issue #79：本轮跳过的**结构化原因码**（界面按码取字典；语言在渲染那一刻解析） */
@@ -210,6 +212,7 @@ export interface AutosyncStatusResponse {
     consecutiveFailures: number;
     elapsedMs: number;
     lastRunHistoryId?: string;
+    lastRunNextRetryAt?: string;
 }
 /**
  * 宿主侧恢复动作执行器（真实执行 restore 计划）：

@@ -49,6 +49,11 @@ export declare function rebaseMapping(sourceHome: string | undefined, localHome:
  * 哪个适配器在消费它（core 也不得 import 会话字节工具）。键空间对齐因此落在计划生成期。
  */
 export declare function sessionUnitVersion(byUnit: ReadonlyMap<string, number>, unitId: string): number | undefined;
+/**
+ * 同一键空间对齐的泛化版（P3 的逐条比对行、格式探针都用它）。
+ * 返回 undefined 表示「两个形态都没命中」——调用方必须把这种情况与「命中但值为空」分开。
+ */
+export declare function sessionUnitLookup<T>(byUnit: ReadonlyMap<string, T>, unitId: string): T | undefined;
 /** 路径映射合并：只保留「已解析」（newPrefix 非空）的映射用于执行期数据改写；
  * 未解决项（newPrefix 空）保留在 plan.items 里供 UI 提示，但不参与数据映射。 */
 export declare function mergePathMappings(items: PlanItem[], userMappings: PathMapping[]): PathMapping[];
@@ -61,6 +66,16 @@ export declare function mergePathMappings(items: PlanItem[], userMappings: PathM
  * 映射在这些分区上**没有任何合法作用**：文件内容存的是字节（`Uint8Array` 叶子），不会被改。
  */
 export declare function applyMappingsToSections(sections: Map<SectionId, unknown>, mappings: PathMapping[], fileCollectionIds?: ReadonlySet<string>): void;
+/**
+ * P4：由「导入到 <目录>」推导出工作区路径映射（`workspaceRoot` → `PathMapping[]`）。
+ *
+ * 只产出**已解析**（newPrefix 非空）的映射，且只作用于 workspaces；没有绝对源路径、没有根目录、
+ * 或该源路径已被用户手填映射命中时，一律不产出（显式映射优先，不重复给规则）。
+ *
+ * 为什么放在计划期纯函数里：它只读分析产物（sections 里的 workspaces 载荷）+ 目标平台，
+ * 不碰文件系统，因此 Dry Run 与真导入看到的是同一份推导结果。
+ */
+export declare function workspaceRootMappings(sections: ReadonlyMap<SectionId, unknown>, rootDir: string | undefined, targetPlatform: string, userMappings: readonly PathMapping[]): PathMapping[];
 /** 路径形态判定：跨平台盘符/UNIX 冲突 → platformMismatch；其余绝对路径 → missing（需映射） */
 export declare function detectPathIssues(sourcePlatform: string, targetPlatform: string, sections: Map<SectionId, unknown>): PathIssue[];
 export declare function judgePath(p: string, sourcePlatform: string, targetPlatform: string): PathIssue;

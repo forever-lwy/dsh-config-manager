@@ -58,6 +58,14 @@ export interface SelectionUnit {
      */
     parentSessionId?: string;
     /**
+     * 本单元挂在哪些父单元下面（跨分区展示嵌套；**目前只有附件单元会带**）。
+     *
+     * 取值 = 完整单元 id（`sessions:<projectKey>/<sessionId>`）。同一附件被多条会话引用时有多个父 id，
+     * 于是它在每个父下面各出现一行（用户选择：一处取消勾选即不带 —— 勾选仍是同一个单元 id，不复制实体）。
+     * 缺省 = 不知道归属（分区里平铺渲染），**不是**空数组。
+     */
+    parentUnitIds?: string[];
+    /**
      * 空白会话（从未提问过；宿主下发的**事实**，只有 sessions 分区可能有值）。
      *
      * 用途：DSH 自己给这类会话的标题是本地化的「新会话」—— 界面据此显示同样的占位名，
@@ -318,6 +326,58 @@ export declare function couplingInventorySections(sections: readonly SectionId[]
 /** 两份选择是否等价（按集合；用于「清单到货后补一次联动」避免无谓写库 / 自激渲染）。 */
 export declare function sameSelection(a: Selection, b: Selection): boolean;
 export declare function applySessionWorkspaceCoupling(sel: Selection, nodes: SelectionSection[], focus?: SessionWorkspaceCouplingFocus): Selection;
+/**
+ * 父单元 id → 挂在它下面的子单元（渲染与勾选联动共用同一份索引）。
+ *
+ * 子单元可能属于**别的分区**（附件单元属于 attachments、父是 sessions 单元）：这是本仓库里
+ * 唯一的跨分区逐行嵌套，所以索引必须由调用方现算，而不是塞进分区的 `group`（那个只做同分区二级分组，
+ * 且不参与勾选契约）。
+ */
+export declare function childUnitsOf(nodes: SelectionSection[]): Map<string, SelectionUnit[]>;
+/**
+ * 会话「父对话 → 子代理会话」的挂载索引（A5）：会话区里子代理不再平铺，而是缩进在父对话行下面。
+ *
+ * 只认**能在同一份清单里找到父行**的子会话：父对话被搜索过滤掉、或不在当前分区时，子会话留在顶层。
+ * 宁可平铺也不让它凭空消失 —— 看不见的单元就是勾不上的单元（勾选与包内容必须一一对应）。
+ */
+export declare function sessionChildUnits(nodes: SelectionSection[]): Map<string, SelectionUnit[]>;
+/**
+ * 已经挂在某父行下面的子单元 id（分区自己那一排不再重复列这些行，否则一个附件/一条子代理会话会出现两次）。
+ *
+ * 两类来源：跨分区的附件子行（parentUnitIds）与会话区内的子代理会话（parentSessionId）。
+ * 只收**真能找到父行**的那些 —— 与 sessionChildUnits 同一判据，否则单元会既不在顶层、也不在子行。
+ */
+export declare function nestedChildUnitIds(nodes: SelectionSection[]): Set<string>;
+/**
+ * 会话 ↔ 附件联动（G5）：勾会话连带它用到的附件，取消会话连带取消，单个附件仍可单独取消。
+ *
+ * 三条设计要点：
+ *  ① **按「实际发生变化的会话」逐条应用**，不只看用户点的那一个：父↔子会话联动会连带翻动别的会话
+ *     （勾父自动勾上它的子代理会话）、勾子行又会连带勾上父对话（`applyChildUnitParentCoupling`），
+ *     那些会话的附件也必须跟着走，否则界面上「会话勾着、附件没勾」；
+ *  ② 附件侧的每次改动都走 `toggleUnit()`：分区成员、稀疏排除、取消后「本分区已无选中」的反向收口
+ *     都由那一套语义决定，这里不另写一份（写两份必然分叉）；
+ *  ③ **批量动作也跑**（2026-11-21 起）：组行有了自己的勾选框，勾「附件」组要连带父对话，
+ *     而父对话一被勾上就必须带上它**全部**附件 —— 否则界面（只勾了组里那几条）与包内容
+ *     （导出请求按被勾对话推导全量附件白名单）不一致。代价可控：只对**状态真的翻动**的会话
+ *     逐条 `toggleUnit`，勾整个分区时 before === after ⇒ 循环里全部 `continue`，零额外写入。
+ */
+export declare function applySessionAttachmentCoupling(before: Selection, after: Selection, nodes: SelectionSection[]): Selection;
+/**
+ * 子行 → 父行联动（A3，2026-11-21 用户要求）：勾子代理会话或附件时，把它所属的父对话一起勾上。
+ *
+ * 为什么必须有这条：附件子行挂在会话行下面（`parentUnitIds`），而导出请求按「哪些对话被勾选」
+ * 推导附件白名单（`buildExportRequest`）—— 只勾附件、不勾父对话，等于点了没反应（包里不会带它）。
+ *
+ * 方向口径与 `applySessionParentCoupling` 一致，**只做正向**：
+ *  - 勾选子行 → 沿 `parentUnitIds` 向上勾齐父链，并把父链上每一条的**全部子单元**一起勾上
+ *    （父对话被勾上就等于带它的全部附件，与「勾会话带附件」同一口径，界面与包内容因此一致）；
+ *  - 取消子行 → 不动父（用户明确要求「取消子行不反向取消父对话」）；取消父的整棵子树由
+ *    `applySessionParentCoupling` 负责。
+ *
+ * `change` 缺省（分区/分组/全选等批量动作）只做正向闭包，绝不取消任何东西。
+ */
+export declare function applyChildUnitParentCoupling(sel: Selection, nodes: SelectionSection[], change?: SessionParentChange): Selection;
 export declare function filterSections(nodes: SelectionSection[], query: string): SelectionSection[];
 /**
  * 高风险分区（严格分层信任的默认：须用户显式勾选）。

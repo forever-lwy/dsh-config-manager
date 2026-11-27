@@ -10,6 +10,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  applySessionAttachmentCoupling, childUnitsOf, nestedChildUnitIds, sessionChildUnits,
   applyPluginPendingChecks, buildExportRequest, buildSelectedPlan, defaultSelection, samePendingChecks,
   defaultSelectionFromPlan, effectiveImportPlan, effectiveImportSelection, filterSections,
   filterPluginTree, groupPickState, groupSelectedCount, groupUnits, HIGH_RISK_ADAPTERS, isHighRiskAdapter,
@@ -310,6 +311,64 @@ test('sectionsFromPlan：宿主给的展示名/分组优先（sessions 显示会
   assert.equal(units[1]!.label, '--D-P--/u2', '缺 label → 退回 unitLabel，不编造');
   assert.equal(units[1]!.group, 'dsh-config-manager');
 })
+test('sectionsFromPlan：附件的归属/真名/父会话字段原样透传（导入树靠它还原折叠与联动）', () => {
+  const plan: ImportPlan = {
+    items: [
+      item({
+        id: 'attachments:v1/objects/aa/' + 'a'.repeat(64),
+        unitId: 'attachments:sha256:' + 'a'.repeat(64),
+        adapter: 'attachments',
+        label: 'P-01-after.png',
+        detail: 'sha256:aaaaaaaa…',
+        parentUnitIds: ['sessions:proj-1/sess-1'],
+        parentSessionId: 'proj-1/sess-1',
+      }),
+      item({
+        id: 'attachments:v1/objects/bb/' + 'b'.repeat(64),
+        unitId: 'attachments:sha256:' + 'b'.repeat(64),
+        adapter: 'attachments',
+      }),
+    ],
+    globalStrategy: 'merge',
+    pathMappings: [],
+    missingSecrets: [],
+    needsRestart: false,
+    estimatedActions: {} as ImportPlan['estimatedActions'],
+  };
+  const units = sectionsFromPlan(plan)[0]!.units;
+  assert.equal(units[0]!.label, 'P-01-after.png');
+  assert.equal(units[0]!.detail, 'sha256:aaaaaaaa…');
+  assert.deepEqual(units[0]!.parentUnitIds, ['sessions:proj-1/sess-1'], '有归属就带上，UI 才能挂到对话下');
+  assert.equal(units[0]!.parentSessionId, 'proj-1/sess-1', '勾选联动认父会话');
+  assert.equal(units[1]!.parentUnitIds, undefined, '孤儿附件不写空数组，UI 据此按扁平渲染');
+  assert.equal(units[1]!.detail, undefined);
+});
+
+test('导入树：只勾对话（attachments 分区还没进 sections）⇒ 全选也要把被引用附件带上，绝不静默丢图', () => {
+  const plan: ImportPlan = {
+    items: [
+      item({ id: 'sessions:P/u1/session.jsonl', unitId: 'sessions:P/u1', adapter: 'sessions' }),
+      item({
+        id: 'attachments:v1/objects/aa/' + 'a'.repeat(64),
+        unitId: 'attachments:sha256:' + 'a'.repeat(64),
+        adapter: 'attachments',
+        parentUnitIds: ['sessions:P/u1'],
+      }),
+    ],
+    globalStrategy: 'merge',
+    pathMappings: [],
+    missingSecrets: [],
+    needsRestart: false,
+    estimatedActions: {} as ImportPlan['estimatedActions'],
+  }
+  const nodes = sectionsFromPlan(plan)
+  // 修复前的破口：全选只作用于看得见的分区，attachments 行被藏起来 ⇒ 附件项被整片滤掉
+  const sessionsOnly = nodes.filter((n) => n.section === 'sessions')
+  const after = applySessionAttachmentCoupling(selOf([], []), selectAll(sessionsOnly, true), nodes)
+  const kept = buildSelectedPlan(plan, after).items
+  assert.ok(kept.some((i) => i.adapter === 'attachments'), '勾了对话，它用过的附件必须一起进计划')
+})
+
 test('defaultSelectionFromPlan：本地导入默认全勾；市场口径（highRiskDefaultOff）高风险不勾', () => {
   assert.deepEqual(defaultSelectionFromPlan(PLAN).sections, ['skills', 'plugins', 'credentialsStatus'])
   const market = defaultSelectionFromPlan(PLAN, { highRiskDefaultOff: true })
@@ -638,8 +697,13 @@ test('取消整个工作区分区 → 它的会话也全部取消；没有 sessi
 test('couplingInventorySections：勾了会话就必须把工作区清单一起读（否则联动没有数据可依）', () => {
   assert.deepEqual(couplingInventorySections([]), []);
   assert.deepEqual(couplingInventorySections(['settings']), ['settings']);
-  assert.deepEqual(couplingInventorySections(['sessions']), ['sessions', 'workspaces']);
-  assert.deepEqual(couplingInventorySections(['sessions', 'workspaces']), ['sessions', 'workspaces'], '已有就不重复加');
+  // G5：附件清单同理 —— 会话行下面的附件子树只能由附件分区的 parentUnitIds 渲染
+  assert.deepEqual(couplingInventorySections(['sessions']), ['sessions', 'workspaces', 'attachments']);
+  assert.deepEqual(
+    couplingInventorySections(['sessions', 'workspaces', 'attachments']),
+    ['sessions', 'workspaces', 'attachments'],
+    '已有就不重复加',
+  );
   assert.deepEqual(couplingInventorySections(['workspaces']), ['workspaces'], '反向不加：没勾会话时不需要会话清单');
 });
 
@@ -730,7 +794,7 @@ test('链式选择：旧宿主不回传 projectKey 时用 detail（工作区绝�
 
 /* ---------------- 父对话 ↔ 子代理会话联动（用户需求：勾父自动勾上它的 subagent 会话） ---------------- */
 
-import { applySessionParentCoupling, type SelectionUnit, type SessionParentChange } from './selection-model.ts';
+import { applyChildUnitParentCoupling, applySessionParentCoupling, type SelectionUnit, type SessionParentChange } from './selection-model.ts';
 
 /**
  * 会话族夹具（全部在同一个工作区目录下）：
@@ -1101,4 +1165,202 @@ test('选择模型：sectionsFromPreview 透传 group 与 relatedAreas（按插�
   ])
   assert.deepEqual(nodes[0]?.units[0]?.relatedAreas, [{ section: 'pluginData', relPath: '.alpha/runtime', role: 'config' }])
   assert.equal(nodes[1]?.units[0]?.relatedAreas, undefined, '没有声明的单元不得凭空带 relatedAreas')
+});
+
+/* ==================================================================================================
+ * G5：附件挂到用过它的会话下面（跨分区子行 + 勾选联动）
+ *
+ * 断言的三条用户可见语义：
+ *  1. 索引只由 parentUnitIds 决定，渲染与联动共用同一份；
+ *  2. 勾/取消会话连带它的附件，**共用附件任一处取消即不带**；
+ *  3. 批量动作**也**联动（2026-11-21 起）：组行有了自己的勾选框，勾「附件」组会连带父对话，
+ *     而父对话一旦勾上就必须带它全部附件 —— 否则界面勾选与包内容各说各话。零翻动时零额外写入。
+ * ================================================================================================ */
+
+const ATT_A = 'attachments:sha256:' + 'a'.repeat(64)
+const ATT_B = 'attachments:sha256:' + 'b'.repeat(64)
+const SESS_1 = 'sessions:proj/sess-1'
+const SESS_2 = 'sessions:proj/sess-2'
+
+/** 两条会话 + 两个附件：A 被两条会话共用，B 只属于 sess-1。 */
+function attachmentTree(): SelectionSection[] {
+  return [
+    {
+      section: 'sessions', count: 2, sizeBytes: 0,
+      units: [
+        { id: SESS_1, label: 'S1', group: 'proj', sizeBytes: 0 },
+        { id: SESS_2, label: 'S2', group: 'proj', sizeBytes: 0 },
+      ],
+    },
+    {
+      section: 'attachments', count: 2, sizeBytes: 0,
+      units: [
+        { id: ATT_A, label: 'image/png', parentUnitIds: [SESS_1, SESS_2], sizeBytes: 0 },
+        { id: ATT_B, label: 'image/png', parentUnitIds: [SESS_1], sizeBytes: 0 },
+      ],
+    },
+  ]
+}
+
+const EMPTY: Selection = { sections: [], excluded: [] }
+
+test('G5-UI-1 childUnitsOf / nestedChildUnitIds：只按 parentUnitIds 建索引', () => {
+  const nodes = attachmentTree()
+  const index = childUnitsOf(nodes)
+  assert.deepEqual((index.get(SESS_1) ?? []).map((u) => u.id), [ATT_A, ATT_B], '共用附件在两个父行下都出现')
+  assert.deepEqual((index.get(SESS_2) ?? []).map((u) => u.id), [ATT_A])
+  assert.deepEqual([...nestedChildUnitIds(nodes)].sort(), [ATT_A, ATT_B], '分区自己那一排不再重复列这两个附件')
+});
+
+test('G5-UI-2 勾会话 ⇒ 连带勾上它的附件（分区成员 + 未被排除）', () => {
+  const nodes = attachmentTree()
+  const after = toggleUnit(EMPTY, nodes, SESS_1, true)
+  const out = applySessionAttachmentCoupling(EMPTY, after, nodes)
+  assert.ok(out.sections.includes('attachments'))
+  assert.ok(!out.excluded.includes(ATT_A))
+  assert.ok(!out.excluded.includes(ATT_B))
+});
+
+test('G5-UI-3 共用附件：任一处取消会话即不带（shared=each）', () => {
+  const nodes = attachmentTree()
+  const both = toggleUnit(toggleUnit(EMPTY, nodes, SESS_1, true), nodes, SESS_2, true)
+  const withAtt = applySessionAttachmentCoupling(EMPTY, both, nodes)
+  assert.ok(!withAtt.excluded.includes(ATT_A))
+
+  const unchecked = toggleUnit(withAtt, nodes, SESS_1, false)
+  const out = applySessionAttachmentCoupling(withAtt, unchecked, nodes)
+  assert.ok(out.excluded.includes(ATT_A), 'sess-1 取消 ⇒ 共用附件不再带走（第二条会话仍勾着也不救回）')
+  assert.ok(out.excluded.includes(ATT_B))
+});
+
+test('G5-UI-4 批量动作也联动附件：勾整个会话区 ⇒ 被引用附件一并带上', () => {
+  const nodes = attachmentTree()
+  const sessionsNode = nodes[0]
+  assert.ok(sessionsNode !== undefined)
+  const after = toggleSection(EMPTY, sessionsNode, true)
+  assert.ok(!after.sections.includes('attachments'), '前置：勾会话区本身不带附件分区')
+  const out = applySessionAttachmentCoupling(EMPTY, after, nodes)
+  assert.ok(out.sections.includes('attachments'), '附件分区随之勾上，界面与包内容一致')
+  assert.ok(!out.excluded.includes(ATT_A))
+  assert.ok(!out.excluded.includes(ATT_B))
+  assert.equal(applySessionAttachmentCoupling(out, out, nodes), out, '零翻动时原样返回，不做无谓拷贝')
+});
+
+test('G5-UI-5 couplingInventorySections：有会话就必须同时拉附件清单', () => {
+  assert.deepEqual(couplingInventorySections(['sessions']), ['sessions', 'workspaces', 'attachments'])
+  assert.deepEqual(couplingInventorySections(['skills']), ['skills'], '没有会话时不多拉任何清单')
+});
+
+/* ---------------- A3：勾子行连带父对话（组行可勾选后必须成立） ---------------- */
+
+test('A3-1 勾附件子行 ⇒ 连带勾上父对话，并带上父对话的全部附件', () => {
+  const nodes = attachmentTree()
+  const after = applyChildUnitParentCoupling(toggleUnit(EMPTY, nodes, ATT_B, true), nodes, {
+    unitId: ATT_B,
+    checked: true,
+  })
+  assert.ok(after.sections.includes('sessions'), '父对话所在的会话分区被勾上')
+  assert.ok(!after.excluded.includes(SESS_1), '父对话本身勾上 —— 否则导出请求推导不出这条附件的白名单')
+  assert.ok(after.excluded.includes(SESS_2), '兄弟会话不被牵连：分区已选但逐条排除')
+  assert.ok(!after.excluded.includes(ATT_A), '父对话被勾上就等于带它的全部附件，与「勾会话带附件」同口径')
+})
+
+test('A3-2 取消子行不反向取消父对话', () => {
+  const nodes = attachmentTree()
+  const both = applyChildUnitParentCoupling(toggleUnit(toggleUnit(EMPTY, nodes, ATT_A, true), nodes, ATT_B, true), nodes)
+  assert.ok(!both.excluded.includes(SESS_1) && !both.excluded.includes(SESS_2), '前置：共用附件把两条父会话都带上')
+
+  const unchecked = toggleUnit(both, nodes, ATT_B, false)
+  const out = applyChildUnitParentCoupling(unchecked, nodes, { unitId: ATT_B, checked: false })
+  assert.equal(out, unchecked, '取消方向零写入')
+  assert.ok(!out.excluded.includes(SESS_1), '父对话仍勾着（用户明确要求取消子行不反向取消父）')
+  assert.ok(out.excluded.includes(ATT_B), '被取消的子行确实不带')
+})
+
+test('A3-3 组行勾选（逐条 toggle + 逐条 change）等价于把整组连父对话一起带上', () => {
+  const nodes = attachmentTree()
+  const groupIds = [ATT_A, ATT_B]
+  const press = (state: Selection, checked: boolean): Selection => {
+    let next = state
+    for (const id of groupIds) {
+      next = toggleUnit(next, nodes, id, checked)
+      next = applyChildUnitParentCoupling(next, nodes, { unitId: id, checked })
+    }
+    return next
+  }
+  const picked = press(EMPTY, true)
+  assert.ok(!picked.excluded.includes(ATT_A) && !picked.excluded.includes(ATT_B), '整组勾上')
+  assert.ok(!picked.excluded.includes(SESS_1) && !picked.excluded.includes(SESS_2), '两条父会话都被带上')
+
+  const cleared = press(picked, false)
+  assert.ok(cleared.excluded.includes(ATT_A) && cleared.excluded.includes(ATT_B), '整组取消 ⇒ 两条附件都不带')
+  assert.ok(!cleared.excluded.includes(SESS_1), '取消整组不反向取消父对话')
+})
+
+/* ---------------- A5：会话区里子代理缩进在父对话下面 ---------------- */
+
+const SUB_1 = 'sessions:proj/sess-sub-1'
+const SUB_ORPHAN = 'sessions:proj/sess-orphan'
+
+function subagentTree(): SelectionSection[] {
+  return [
+    {
+      section: 'sessions', count: 4, sizeBytes: 0,
+      units: [
+        { id: SESS_1, label: '父对话', group: 'proj', sizeBytes: 0 },
+        { id: SESS_2, label: '另一个父对话', group: 'proj', sizeBytes: 0 },
+        { id: SUB_1, label: '子代理会话', group: 'proj', sizeBytes: 0, parentSessionId: 'sess-1' },
+        // 父对话不在清单里（被搜索过滤掉 / 不属于本分区）：不许凭空消失，留在顶层
+        { id: SUB_ORPHAN, label: '孤儿子代理', group: 'proj', sizeBytes: 0, parentSessionId: 'sess-missing' },
+      ],
+    },
+    {
+      section: 'attachments', count: 1, sizeBytes: 0,
+      units: [{ id: ATT_A, label: 'image/png', parentUnitIds: [SUB_1], sizeBytes: 0 }],
+    },
+  ]
+}
+
+test('A5-1 sessionChildUnits：子代理会话挂到父对话行下，父行缺失时留在顶层', () => {
+  const nodes = subagentTree()
+  const index = sessionChildUnits(nodes)
+  assert.deepEqual((index.get(SESS_1) ?? []).map((u) => u.id), [SUB_1])
+  assert.equal(index.get(SESS_2), undefined)
+  assert.equal(index.get(SUB_ORPHAN), undefined, '找不到父行的子会话不进索引')
+});
+
+test('A5-2 nestedChildUnitIds：子代理会话与会话附件都不再出现在分区顶层', () => {
+  assert.deepEqual([...nestedChildUnitIds(subagentTree())].sort(), [ATT_A, SUB_1].sort())
+});
+
+/* ---------------- A6：附件随对话自动带上（分区行已从选择器删除） ---------------- */
+
+test('A6-1 勾了对话 ⇒ 导出请求自动带上它的附件（只看归属，不看附件分区是否被勾选）', () => {
+  const nodes = attachmentTree()
+  const sessionsNode = nodes[0]
+  assert.ok(sessionsNode !== undefined)
+  const sel = toggleSection(EMPTY, sessionsNode, true)
+  assert.ok(!sel.sections.includes('attachments'), '基线里附件分区没被勾选')
+  assert.deepEqual(buildExportRequest(sel, nodes), {
+    only: ['sessions', 'attachments'],
+    includeItems: { attachments: [ATT_A, ATT_B] },
+  })
+});
+
+test('A6-2 没有对话被勾选 ⇒ 一条附件都不进导出请求（哪怕 sections 里残留 attachments）', () => {
+  const nodes = attachmentTree()
+  assert.deepEqual(buildExportRequest({ sections: ['attachments'], excluded: [] }, nodes), { only: [] })
+});
+
+test('A6-3 单个附件被取消勾选 ⇒ 白名单里没有它，其余照旧', () => {
+  const nodes = attachmentTree()
+  const sel: Selection = { sections: ['sessions', 'attachments'], excluded: [ATT_B] }
+  assert.deepEqual(buildExportRequest(sel, nodes).includeItems?.attachments, [ATT_A])
+});
+
+test('A6-4 取消一条对话 ⇒ 只被它引用的附件随之退出请求', () => {
+  const nodes = attachmentTree()
+  const sel: Selection = { sections: ['sessions'], excluded: [SESS_1] }
+  // ATT_A 仍被 sess-2 引用（共用），ATT_B 只属于 sess-1 ⇒ 只剩 ATT_A
+  assert.deepEqual(buildExportRequest(sel, nodes).includeItems?.attachments, [ATT_A])
 });

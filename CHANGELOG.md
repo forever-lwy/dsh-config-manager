@@ -9,7 +9,90 @@ This file records release highlights of dsh-config-manager (bilingual: 中文 + 
 > **Release workflow**: on tag push, CI extracts the current version's section as the release notes highlights;
 > the build fails fast if the section is missing, so you cannot forget to update it.
 >
-> **条目落位（按改动性质分组）**：新条目一律先写进 `## [Unreleased]`。
+> **条目落位（按改动性质分组）**：新条目一律先写进 `## [Unreleased]`，并放进对应分组 ——
+> `### 🆕 新增 · Added` / `### 🔧 变更 · Changed` / `### 🐛 修复 · Fixed`（`🗑️ 移除 · Removed` / `🔐 安全 · Security` 同理）；
+> 没有内容的分组**不写标题**。已发布的历史版本段保留当时写法，不回改。
+>
+> **一句话一条**：一条 = **一个用户能看懂的更新或修复**（中文一行 + 英文缩进续行），只写「现在能做什么 / 不再怎样」；
+> **不写**文件名、测试名、字段与接口细节、根因过程、内部代号、未验证声明（这些留在 commit message 与 `docs/lessons/`）；
+> 同一功能的多次迭代**合并成一条**，不为每次提交各写一条。
+>
+> **Where new entries go (grouped by change type)**: new entries land under `## [Unreleased]` in the matching group —
+> `Added` / `Changed` / `Fixed` (and `Removed` / `Security` when applicable); omit empty groups.
+> **One line per change**: one bullet = one user-visible update or fix (Chinese line + English continuation) — say what the user
+> can now do, or what no longer happens. No file names, test names, field/interface details, root-cause narrative, internal ids
+> or "not verified" notes (those belong in the commit message), and merge repeated iterations of one feature into one entry.
+> Released sections keep the style they were written in.
+>
+> 体例细节、分组表、发版两道门禁与写后自检命令见项目 skill `.dsh/skills/changelog-writing/SKILL.md`（DSH 会自动发现并加载）。
+
+## [Unreleased]
+
+## [0.12.1] - 2026-11-27
+
+> **备份和恢复时可以按对话选附件。启动时会补传离线改动，遇到未完整应用的下载则保留远端副本，供下次重试。**
+>
+> **Theme**: Backups and restores now group attachments by conversation. Startup sync can upload offline changes and preserves the remote copy for a retry when a download only partly applies.
+
+### 🆕 新增 · Added
+
+- **按对话备份和恢复**时可勾选附件与子代理会话，恢复前会提示将覆盖的本机新消息数量。
+  **Conversation backups** let you select attachments and subagent sessions, and the restore preview shows how many newer local messages it would replace.
+- **快照保留策略**支持完整保留最近若干天的快照，再按原有规则筛选更早的备份。
+  **Snapshot retention** can keep every snapshot from the last few days before applying your existing rules to older backups.
+
+### 🐛 修复 · Fixed
+
+- **启动同步**会补传离线改动，遇到未能在本机生效的远端配置时会保留远端快照，下轮仍可重试。
+  **Startup sync** uploads offline changes and keeps the remote snapshot available for a retry if part of its configuration could not be applied locally.
+
+## [0.12.0] - 2026-11-21
+
+> **导出和导入都按「一条对话」来看它用到的附件，选择树能整组勾选**：备份只带走对话真正用过的图片与文件（本机 233 MB 里约 30% 是从未被引用的孤儿），附件挂在用到它的那条对话下并显示真实文件名，子代理会话与附件各归一组、能整组勾也能单条取消，勾子行会连带勾上父对话；导入侧同样按对话还原归属，并且在动手前就说清会覆盖掉本机多少条新消息。
+>
+> **Theme**: export and import now organize attachments by the conversation that used them, with checkable groups — backups carry only the images and files your conversations actually referenced (about 30% of this machine's 233 MB was never used), each listed under its conversation by real file name, with subagent sessions and attachments in separate collapsible groups that can be checked or cleared as a whole and a checked child row checking its parent conversation; the import side reconstructs the same grouping and states up front how many newer local messages will be replaced.
+
+### 🆕 新增 · Added
+
+- **备份只带对话真正用过的附件，选择树里按对话分组并显示文件名**：导出时只收被选中对话引用过的图片与文件对象（不再整库照搬，本机 233 MB 里约 30% 是从未被引用的孤儿）；选择树里附件挂在用到它的那条对话下面，并显示附件的真实文件名（例如 P-01-after.png），不再是一排 image/png 与哈希；勾对话就随包带上它的附件，单张仍能单独取消，同一附件被多条对话用过时只要有一处取消就不再带走，没有任何对话引用的孤儿一律不进包；导入体检会列出「包内被引用但没随包」的附件数，避免恢复完才发现对话里的图全没了。首次展开要扫一遍会话日志（本机约 7 秒），扫过之后缓存在本机，后续打开瞬时。
+  **Backups carry only the attachments your conversations actually used, grouped under the conversation that used them and shown by real file name**: the export collects just the images and files referenced by the selected conversations instead of copying the whole store (roughly 30% of this machine's 233 MB is never-referenced leftovers), lists each attachment under its conversation with the original file name (P-01-after.png rather than image/png and a hash), takes the attachments along when you check a conversation, still lets you drop a single file, drops a shared attachment as soon as any one of its conversations is unchecked, and never includes orphans; the import check reports how many referenced attachments did not travel with the bundle. The first expansion scans the session logs (about 7 seconds here) and caches the result locally.
+- **对话行改成可展开：子代理会话与附件各归一组**：以前父对话下面把子代理和附件平铺混在一起，看不出层次；现在每条对话行前有展开/收起控件（默认收起），展开后先看到「子代理会话」组、再看到「附件」组，两组标题都缩进在对话行之下、看得出是从属于这条对话，两组各自还能展开与收起；搜索时自动展开到命中的那一行，不会出现「搜到了却看不见」。两组标题前各有一个勾选框：勾一下等于勾上该组全部条目，只勾了一部分时显示横线；在组里勾任何一条子行都会连带把父对话勾上（从附件组挑一张图，它所属的对话也一起带走），取消子行则不会反向取消父对话。
+  **Each conversation row now expands into two labelled groups — subagent sessions and attachments**: previously subagents and attachments were flattened together under the parent conversation with no visible hierarchy; every conversation row now has an expand/collapse control (collapsed by default) that reveals a "subagent sessions" group and an "attachments" group, both indented one level under the conversation so the hierarchy is visible at a glance, each collapsible on its own, and searching auto-expands down to the matching row. Each group header carries its own checkbox that picks or clears everything in that group, showing a dash when only some are picked; checking any child row also checks the parent conversation — picking one image from the attachments group brings its conversation along — while unchecking a child never unchecks the parent.
+- **导入页的选择器和导出页一样按对话看附件**：恢复备份时附件也挂在用到它的那条对话下面，显示真实文件名，可整组勾选、也能单独取消；勾对话就会把它的附件一起带进来，「全选」同样不会再漏；没有任何对话认领的附件会单独列在「附件」分区里（以前它们默认会被导入却看不见，也就取消不掉）。同步功能不带附件（附件与这台机器上聊过什么绑定），跨机恢复后导入体检会如实报出缺了多少张。
+  **The import picker now groups attachments by conversation, just like the export picker**: when restoring a backup, each attachment is listed under the conversation that used it with its real file name, can be picked or cleared as a whole group, and arrives together with its conversation (select-all no longer drops them); attachments no conversation claims are listed on their own so they are neither invisible nor impossible to cancel. Sync deliberately leaves attachments out (they are tied to what you talked about on this machine), so a cross-machine restore reports how many are missing.
+- **导入前逐条比对同名对话，先说清「会覆盖掉本机多少条新消息」**：体检把包内每条对话与本机同名对话逐事件比一遍，给出「一致 / 包内更新 / 本机更新 / 已分叉 / 本机没有 / 读不出」六态与各自的条数；会覆盖或分叉的会明确报出「几条对话、几条消息会被替换」，确认页也照此显示，并说明导入是以备份包为准的恢复而非追加合并。
+  **Same-named conversations are now compared item by item before import, so you know how many newer local messages will be replaced**: the check compares every bundled conversation against its local counterpart event by event and reports identical / newer-in-bundle / newer-here / diverged / not-on-this-machine / unreadable with counts; anything that would be overwritten is called out with the number of conversations and messages, and the confirmation step repeats it while stating that import restores from the bundle rather than appending.
+- **归档、置顶与工作区显示顺序随备份一起恢复**：导出带上哪些对话在归档、哪些被置顶（保持「最近置顶在前」的顺序）、工作区按什么顺序排列，导入后按原样还原（同一对话既归档又置顶时以归档为准；宿主版本不支持对应能力时只告警，不影响其余导入）。
+  **Archived and pinned conversations plus workspace ordering now survive a backup**: the archive set, the pin set (keeping most-recently-pinned-first order) and the workspace display order are exported and restored on import; a conversation that is both archived and pinned stays archived, and a host build without the primitive only produces a warning rather than a failed import.
+- **导入时可以填「导入到 <目录>」，工作区自动落到该目录下的重名子目录**：填一个根目录即可把那台机器上的工程整体搬到你选的位置（同名自动加 -2 / -3，非法字符按目标系统清洗）；手填的逐条映射优先于自动推导，无需改动既有映射流程。
+  **The import wizard accepts a target directory and derives each workspace path automatically**: point it at a root folder and every bundled workspace lands in a subfolder named after it (duplicates get -2 / -3, illegal characters are cleaned for the target OS); explicit per-workspace mappings still win over the derived ones.
+
+## [0.11.0] - 2026-11-21
+
+> **保留策略多了「近期全保留」这一档，Windows 上也不再因为运行状态文件写不进去而整个退出**：每天备份的人现在可以「近 N 天全留，更早的再按最近 / 每月 / 每年稀释」，不用再在「丢掉近期历史」和「囤一堆旧副本」之间二选一；记录「这个档案正在运行」的心跳文件被杀软或索引器短暂占用时只重试并记日志，不再把整个应用一起带走。
+>
+> **Theme**: retention gained a "keep everything from the last N days" tier, so daily backups no longer force a choice between losing recent history and hoarding old copies — and on Windows a briefly locked running-state file is retried and logged instead of taking the whole app down.
+
+### 🆕 新增 · Added
+
+- **保留策略新增「近期全保留」年龄档**：可以设「近 N 天内的快照与备份全留，再对更早的按最近 / 每月 / 每年几层稀释」，适合每天备份但只想长期留少量旧点的场景；设 0 即关闭，行为与之前完全一致。（issue #142）
+  **Added a "keep recent days" age tier to the retention policy**: you can now keep every snapshot and backup from the last N days and thin only the older ones with the last / monthly / yearly tiers, so daily backups no longer force a choice between losing recent history and hoarding old copies; 0 disables it and behaves exactly as before. (issue #142)
+
+### 🔧 变更 · Changed
+
+- **增强自动同步的可观测性、边界明示与局部改动监听**：首页健康状态条、同步页通道卡片与同步历史现已直接透出自动同步失败与待裁决冲突入口并展示告警与降级明细，开启实时同步时的倒计时改为与实际轮询周期一致；加密选项与分区设置页明确提示加密快照和仅手动同步的分区不会参与后台自动同步，界面默认策略与后台「保留冲突待确认」保持一致，且本地改动监听现已覆盖到工具连接器存储且在监听器异常退化后能有限重试重挂。
+  **Improved auto-sync visibility, explicit boundary notices, and file-watch coverage**: the Home health strip, channel cards, and sync history now surface direct actions for failed runs and pending conflicts along with run warnings and forced-review badges, while aligning the live countdown with the active poll interval; encryption and section settings clearly explain that encrypted snapshots and manual-only sections are excluded from background auto sync; UI defaults now match the ask-on-conflict policy; and local file watching covers MCP connector storage and reattaches with bounded backoff after errors.
+
+### 🐛 修复 · Fixed
+
+- **修复远程同步页加载时通道区域闪跳的问题**：通道卡片与「添加通道」入口在数据返回前先以同等高度、同等结构的占位块顶上，加载完成后原地换装，页面不再上下跳动。
+  **Fixed the layout jump when the remote sync page loads**: channel cards and the "add channel" entry are now held by same-size placeholders until data arrives, so content swaps in place instead of shoving the page around.
+- **修复 Windows 上运行状态文件被占用时整个应用意外退出的问题**：记录「这个档案正在运行」的心跳文件在杀毒软件或索引器短暂占用时改为有限次重试，仍失败就只记日志、下一次心跳再试，不再把整个应用一起带走；上次异常退出留下的半成品临时文件也会自动清掉。（issue #149）
+  **Fixed an unexpected app shutdown when the running-state file could not be rewritten on Windows**: the heartbeat file behind "this profile is running" is now retried a few times when antivirus or an indexer briefly holds it, and a write that still fails is logged and retried on the next heartbeat instead of taking the whole app down; half-written temp files left by a previous crash are cleaned up automatically. (issue #149)
+- **修复后台自动同步断网误锁插件与重启后漏同步的问题**：可重试的网络断开、超时、服务端异常与认证失败不再把插件全局锁死成只读保护状态（半回滚与无法定性的错误仍严格阻断写入）；启动同步判定改为追踪上一次真实成功同步而非最近一次无变化空检查，同时放开启动轮在冲突策略保护下推送离线期间的本地改动，并防止后续无变化检查掩盖失败状态、计数或历史诊断文案。
+  **Fixed false read-only lockouts and missed startup syncs in background auto sync**: retryable network, timeout, server, and authentication failures no longer lock the whole plugin in durable read-only safe mode (while incomplete rollbacks and unproved errors still block writes); startup sync throttling now uses the last genuine sync timestamp instead of empty check runs and pushes offline local edits under conflict protection; and subsequent no-op polls no longer mask prior failure status, counts, or overview warnings.
+- **修复自动同步扣下冲突无入口、阻塞无冲突推送与重复开销的问题**：纯下行或启动轮因风险分级或细粒度冲突扣下的分区不再静默记为成功且统一进入待裁决并保留远端内容指纹；个别分区仍在等待冲突裁决时，未冲突本地改动仍可继续上行推送，且后台轮询不会反复整包重下同一份已知冲突快照；同一轮后台同步复用未修改分区的本地导出结果，连续失败按指数退避节流后台重试（上限 1 小时），短暂环境锁冲突挂起的本地改动也会自动排队补推。
+  **Fixed lost conflict review state, blocked clean pushes, and redundant round work in auto sync**: sections held back during pull or startup runs due to risk tier or leaf conflicts now enter pending conflict review with non-success status and preserved remote hashes; non-conflicting local edits can push while other sections remain held for review and identical pending remote snapshots are no longer re-downloaded every poll; unchanged local exports are reused within a single sync round; consecutive failures apply capped exponential backoff up to one hour; and local edits deferred by a busy environment lock retry automatically.
 
 ## [0.10.2] - 2026-11-17
 
@@ -145,13 +228,6 @@ This file records release highlights of dsh-config-manager (bilingual: 中文 + 
   **Credential-bearing error and result text is no longer shown verbatim**: a few error banners and sync result lists rendered the host's raw message, which can carry paths, tokens or local config values; every one of them is now redacted first, and redaction no longer swallows the following line when the value spans lines (redacted JSON stays valid JSON).
 
 ### 🐛 修复 · Fixed
-
-- **Web 配置迁到桌面端后可正确保留宿主条目**：已有插件的配置不会再变成重复新增，安装失败的插件暂缓启用；写入前检查完整启动配置，不通过时保留原文件。
-  **Web-to-desktop imports preserve existing host entries**: configuration overrides no longer create duplicate plugins, failed installations defer activation, and invalid startup configurations leave the original file intact.
-- **同步保留本机仍可用的密钥**：脱敏空值不再清掉已有密钥，同一网关缺少新密钥时保留本机引用；历史快照选择不再跨刷新残留，常规同步回到最新快照。
-  **Sync preserves working local credentials**: redacted blanks keep existing secrets, a gateway keeps its local binding when no replacement key is available, and historical snapshot choices reset to latest after refresh.
-- **Windows 插件安装沿用已启用的系统代理**：没有代理环境变量时读取本机静态 HTTP 代理，并传给安装子进程。
-  **Windows plugin installation uses the enabled system proxy**: when proxy environment variables are absent, the local static HTTP proxy is passed to installation subprocesses.
 
 - **自动同步的「待裁决」终于能点进去处理，也不再每分钟记一条同样的记录**：远端有别的设备推过的新内容时，首页那条记录整行可点、直接进同步页的合并确认，同步设置里的自动同步一栏同时写明是哪几个分区在等你裁决、从什么时候开始等；同一种冲突连着出现只保留一条记录（以前是每 60 秒写一条，200 条历史被同一句话占满），真正推进成功或失败的轮次照旧逐条留痕。
   **"Needs decision" entries from auto sync are now actionable, and the same conflict is logged once**: when another device has pushed newer content, the home row is clickable and opens the merge confirmation on the sync page, while the auto-sync section says which sections are waiting and since when; a repeated identical conflict keeps a single entry (it used to add one every 60 seconds, filling the 200-entry history with the same sentence), and rounds that really push or fail are still logged one by one.
