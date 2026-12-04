@@ -5,5 +5,6 @@ export declare function buildSnapshotZip(input: {
     portableIds: ReadonlySet<SectionId>;
     exporterVersion: string;
     zipDir?: string;
+    keepCredentials?: boolean;
     stillEncryptedMessage: string;
 }): Promise<string>;

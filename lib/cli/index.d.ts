@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { type SnapshotMeta } from '../core/restore.ts';
 import { type ReinstallItemId } from '../core/reinstall.ts';
-export type CliCommand = 'snapshots' | 'restore' | 'reinstall' | 'recover-stale-lock' | 'verify' | 'backup' | 'import' | 'sessions' | 'web' | 'help';
+export type CliCommand = 'snapshots' | 'restore' | 'reinstall' | 'recover-stale-lock' | 'verify' | 'backup' | 'import' | 'sessions' | 'web' | 'audit' | 'help';
 export interface CliOptions {
     command: CliCommand;
     /**
@@ -32,8 +32,12 @@ export interface CliOptions {
     list: boolean;
     /** --wipe-config：reinstall 等价勾选全部数据类（settings/plugins/data） */
     wipeConfig: boolean;
-    /** --json：verify 输出机器可读结果（便于 CI / 定时任务断言） */
+    /** --json：verify / audit 输出机器可读结果（便于 CI / 定时任务断言） */
     json: boolean;
+    /** audit：--deep 读内容算摘要（慢，摘要落 <out>.hashes.json 侧车）；--absolute 输出绝对 home；--compare 对比两份报告 */
+    deep?: boolean;
+    absolute?: boolean;
+    compare?: readonly [string, string];
     /** --sections <a,b,c>：backup 要打包的离线分区白名单（缺省取默认分区） */
     sections?: string;
     /** --out <path>：backup / import 输出 ZIP 路径（缺省写入导出目录，自动去重不覆盖） */
@@ -105,6 +109,9 @@ export declare function resolveRecoverLocksDir(opts?: {
  * Phase 3 SAFE MODE 门：任一候选控制面根下存在 durable 标记 → 返回错误文案（调用方必须拒绝执行）。
  * 返回 null = 明确未阻断。
  * fail-closed：标记无法读取 / 无法判定（'unknown'）一律拒绝 —— 「读不到就放行」正是审计 P0-11 的静默旁路。
+ *
+ * 判据只来自 `write-gates.ts` 的 `classifySafeMode`（门的判据必须唯一），本函数只负责双语文案；
+ * marker 路径仍由这里 `safeModeMarkerPath(root)` 现算（分类器只回 root，不回拼好的字符串）。
  */
 export declare function checkSafeModeBlocked(roots: readonly string[]): string | null;
 /** 快照 id 校验：拒绝路径分隔符/保留名（防 join 越界） */

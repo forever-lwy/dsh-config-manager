@@ -6,8 +6,29 @@ export declare function toNativePath(p: string, platform?: string): string;
 /** 跨平台绝对路径识别（POSIX `/x` 与 Windows `C:\x`、UNC `\\server\share`） */
 export declare function isAbsolutePath(p: string): boolean;
 /** ZIP 条目名安全检查（Zip Slip / 绝对路径 / 盘符 / NUL，规范 §19.1-2）。
- * 规则与 node:path 解耦：纯分段校验，跨平台无歧义。 */
-export declare function isPathSafe(entryName: string): boolean;
+ * 规则与 node:path 解耦：纯分段校验，跨平台无歧义。
+ *
+ * `strict` 缺省关闭 ⇒ 语义与历史版本**逐字节相同**（既有分区/导入路径不受影响）。
+ * 只有新分区 `extras` 传 `{ strict: true }` —— 它的载荷是「任意 home 文件」，要按**目标机
+ * 文件系统**（当前实现口径 = Windows）判定可写性：`con.txt`、`x.`、`x `、`a:b`、`PROGRA~1`
+ * 在 Linux 上合法，落到 Windows 会被静默重命名或直接写失败。规则表与判据见
+ * `tests/conformance/paths-tightening.test.ts`。
+ */
+export declare function isPathSafe(entryName: string, options?: ArchivePathSafeOptions): boolean;
+/** `isPathSafe` 的选项。`strict` 缺省 false（历史语义）。 */
+export interface ArchivePathSafeOptions {
+    /** 目标机可写性口径（Windows 保留名/尾点尾空格/ADS/8.3/超长）。仅 `extras` 使用。 */
+    strict?: boolean;
+}
+/** 严格规则命中项（稳定枚举；顺序 = 检查顺序，同一规则只报一次）。 */
+export type PathRuleViolation = 'empty' | 'nul' | 'control-char' | 'absolute' | 'drive' | 'unc' | 'too-long' | 'empty-segment' | 'dot-segment' | 'parent-segment' | 'ads' | 'trailing-dot' | 'trailing-space' | 'reserved-name' | 'short-name';
+/**
+ * 逐条吐出「落到 Windows 不可写」的规则命中项（空数组 = 合法）。
+ *
+ * 纯字符串、纯函数、无 IO：调用方拿到的是**可复现的判据**，不是「猜这台机器能不能写」。
+ * 与 `isPathSafe(..., { strict: true })` 同一份规则（后者只是它的布尔投影）。
+ */
+export declare function pathRuleViolations(entryName: string): PathRuleViolation[];
 /** 越界判定选项。 */
 export interface PathInsideOptions {
     /**
@@ -54,6 +75,30 @@ export declare function isReservedInternalRel(relPath: string): boolean;
  * 只认名字、不做内容嗅探：收集期读全部字节既慢又读不完大资产。
  */
 export declare function isSensitiveHomeRel(relPath: string): boolean;
+/**
+ * extras 高风险目标的原因码（计划 §3p.1 第二类「可写但危险」）。
+ *
+ * 为什么放在 paths.ts 而不是适配器里：这条判据有两个消费者 —— 写侧（`ExtrasAdapter.applyItem`
+ * 兜底拒绝）与计划侧（`analyzeImport` 产出 `severity:'error'` 的 Conflict 项），而 `src/core/**`
+ * 不得反向 import `src/adapters/**`。放这里 = 两侧共用一份表，不会漂移。
+ *
+ * 边界：本函数**只判路径形态**，不判内容。`plugins/<name>/package.json` 是否含 `scripts` 由调用方读
+ * 字节后再定性（内容判定需要 IO，不属于纯路径判据）；启动关键文件（`BOOT_CRITICAL_RELS`）也由
+ * 调用方补判（那份清单在 core/boot-paths.ts，utils 层不得依赖 core）。
+ */
+export type ExtrasRiskReason = 
+/** `.env` / `.env.*`：可注入 NODE_OPTIONS / NODE_PATH / PATH */
+'env'
+/** `.npmrc`：可注入 registry / 认证 / 生命周期脚本行为 */
+ | 'npmrc'
+/** `*.pem` / `*.key` / `*.keystore`：私钥与签名材料 */
+ | 'secret-key'
+/** `plugins/<name>/package.json`：`scripts` 会在安装期执行（调用方读字节后定性） */
+ | 'plugin-manifest'
+/** `*.bat` / `*.cmd` / `*.ps1` / `*.exe`：可执行文件 */
+ | 'executable-script';
+/** 见 {@link ExtrasRiskReason}：命中返回原因码，否则 null（纯函数、只判路径形态） */
+export declare function extrasRiskReason(relPath: string): ExtrasRiskReason | null;
 /**
  * 前缀批量映射（规范 §12）：把对象内所有字符串值中匹配 oldPrefix 的路径
  * 替换为 newPrefix（路径感知：必须落在段边界）。返回新对象（不改原对象）。

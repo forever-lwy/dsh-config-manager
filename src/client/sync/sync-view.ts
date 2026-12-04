@@ -7,13 +7,16 @@
  */
 import type { PlanItem, PlanItemKind } from '../../core/types.ts';
 import type { SectionId } from '../../schema/types.ts';
-import { sectionMetaOf } from '../../schema/section-registry.ts';
+import { sectionMetaOf, type SectionRiskTier } from '../../schema/section-registry.ts';
+// 渲染前脱敏（仓库铁律：UI 展示错误 / 报告原文前一律过 redact()，本文件也不例外）
+import { redact } from '../../security/redaction.ts';
 import type { PullChange, SyncPullReport, SyncPushPreview, SyncPushReport } from '../../sync/sync-engine.ts';
 import { DEFAULT_CATEGORIES } from '../../ui/export-flow.ts';
+import { formatBytes } from '../../ui/report.ts';
 import { EXPORT_GROUPS, type ExportGroup } from '../../ui/types.ts';
 import type {
   ApplyItemsResponse, AutosyncInterval, AutosyncStatusResponse, GithubPollResponse, SyncConfirmItem, SyncSelectionPayload,
-  SyncItemAdoption, SyncSectionInfo, SyncSnapshotLite, SyncStatusResponse,
+  SyncItemAdoption, SyncPushPreviewView, SyncSectionInfo, SyncSnapshotLite, SyncStatusResponse,
 } from './sync-api.ts';
 // 通道枚举与自动同步默认值的唯一声明处（**零依赖**，可被浏览器半运行时 import）：前后端同源不漂移。
 import {
@@ -72,6 +75,16 @@ export interface SyncSectionOption {
   portability: 'portable' | 'deviceSpecific' | 'platformSpecific';
   /** 是否为推荐分区（defaultIncluded=true；默认模式全选、高级模式初始勾选） */
   defaultIncluded: boolean;
+  /**
+   * host 注册表派生的风险等级（原样透传；**客户端不复刻风险规则**，只用它渲染徽章）。
+   * 可选：旧宿主不返回 ⇒ undefined —— 读取侧绝不按 low 处理（徽章就不出现）。
+   */
+  riskTier?: SectionRiskTier;
+  /**
+   * 能否出现在「自动应用分区」候选面（host 判定：非 manual-only 且非 high）。
+   * 可选：旧宿主不返回 ⇒ undefined —— 读取侧一律 `=== true` 收窄，缺字段 = 不候选。
+   */
+  autoSyncEligible?: boolean;
 }
 
 /** host 目录（SyncSectionInfo[]）→ UI 勾选项（保留 id 顺序）。
@@ -89,6 +102,9 @@ export function syncSectionOptions(info: readonly SyncSectionInfo[], t: UiT): Sy
       group: cat?.group ?? 'general',
       portability: s.portability,
       defaultIncluded: s.defaultIncluded,
+      // 风险等级与候选面**原样透传**（规则只在宿主，客户端不复刻；见 auto-apply-sections.ts 的文件头）
+      ...(s.riskTier === undefined ? {} : { riskTier: s.riskTier }),
+      ...(s.autoSyncEligible === undefined ? {} : { autoSyncEligible: s.autoSyncEligible }),
     };
   });
 }
@@ -364,6 +380,11 @@ export interface ChannelSyncState {
    * 勾上即授权手动合并与自动同步都执行 `dsh plugin remove`。
    */
   deletePlugins: boolean
+  /**
+   * 恢复时安装/升级插件（issue 152；持久化开关，缺省**开**）。
+   * 关掉 = 应用远端时只写配置、不执行 `dsh plugin install / update`；方向与 deletePlugins 刻意相反。
+   */
+  installPlugins: boolean
   /** 加密密码输入框（仅内存；已保存的密码在 DSH 凭据库里，不回显） */
   encryptPassword: string
   /** 加密密码确认（仅内存） */
@@ -414,6 +435,7 @@ export function defaultChannelSyncState(): ChannelSyncState {
     encrypt: false,
     includeSecrets: false,
     deletePlugins: false,
+    installPlugins: true,
     encryptPassword: '',
     encryptPasswordConfirm: '',
     decryptPassword: '',
@@ -530,7 +552,7 @@ export interface SyncButtons {
  * - 活动通道远端地址未就绪（remoteReady=false）→ 禁用（无从同步）；
  * - busy 时按钮文案切换为「正在推送/拉取…」（配 Spinner）。
  */
-export function computeSyncButtons(busy: 'sync' | 'push' | 'pull' | 'apply' | 'rollback' | null, remoteReady: boolean, t: UiT): SyncButtons {
+export function computeSyncButtons(busy: 'sync' | 'push' | 'pull' | 'apply' | 'rollback' | 'retry' | null, remoteReady: boolean, t: UiT): SyncButtons {
   const idle = busy === null;
   const enabled = idle && remoteReady;
   return {
@@ -630,6 +652,17 @@ export function pushReportView(
   countsBySection: Readonly<Record<string, number>> = {},
 ): PushReportView | null {
   if (report === null) return null;
+  // issue #158：未落地守卫拒绝是「按设计扣下」，不是通道故障 —— 独立状态位决定它走 skipped 档，
+  // 不再借 `!ok` 落到 error（那会把「重新合并至干净落地即可」显示成「推送失败」）。
+  if (report.skipped === 'unlanded-dropped') {
+    return {
+      kind: 'skipped',
+      headline: report.message ?? t('sync.pushUnlandedDropped'),
+      sections: report.sections,
+      counts: countsBySection,
+      warnings: report.warnings,
+    };
+  }
   if (!report.ok) {
     return { kind: 'error', headline: report.message ?? t('sync.pushFailed'), sections: report.sections, counts: countsBySection, warnings: report.warnings };
   }
@@ -654,6 +687,16 @@ export function pushReportView(
       warnings: report.warnings,
     };
   }
+  // issue 152：全被「上一轮没落地」扣下 ⇒ 同样一个分区都没推；成因不是冲突，文案分开（别让用户去裁决冲突）。
+  if (report.skipped === 'all-unlanded') {
+    return {
+      kind: 'skipped',
+      headline: t('sync.pushAllUnlanded'),
+      sections: report.sections,
+      counts: countsBySection,
+      warnings: report.warnings,
+    };
+  }
   return {
     kind: 'ok',
     headline: t('sync.pushOk', { id: report.snapshotId }),
@@ -665,20 +708,57 @@ export function pushReportView(
 
 /* ------------------------------------------------ P0-② push 前只读预览渲染模型 */
 
+/**
+ * 体积可见阈值（字节）—— 单分区 / 合计。
+ *
+ * 权威常量在 `src/adapters/attachments.ts`（`ATTACHMENT_WARN_UNIT_BYTES` / `ATTACHMENT_WARN_TOTAL_BYTES`），
+ * 但那个模块必带 node fs ⇒ 客户端只能镜像数值。漂移由
+ * `sync-push-preview-size.test.ts` 直接 import adapter 常量逐值比对钉住（改了忘同步 = 测试红）。
+ * 语义与 T4 的导出侧告警一致：**只告警不阻断**（大附件照推，用户自己决定要不要先清理）。
+ */
+export const PUSH_PREVIEW_WARN_UNIT_BYTES = 100 * 1024 * 1024;
+export const PUSH_PREVIEW_WARN_TOTAL_BYTES = 500 * 1024 * 1024;
+
+/** 推送预览的分区行（体积口径 = 引擎算的**白名单载荷**字节，不是全库）。 */
+export interface PushPreviewRow {
+  /** 分区 id 来自宿主 SyncPushPreviewSection.section（SectionId）——写 string 会让渲染侧被迫转型 */
+  section: SectionId;
+  count: number;
+  changed: boolean;
+  /**
+   * 本轮**沿用远端最新快照的原样副本**（引擎 `preserved:true`，计划 §11.3 / ADV-15）。
+   *
+   * 这一行不是本轮导出的字节 ⇒ 体积一律不报（`sizeBytes`/`sizeText` 为空），`changed` 恒 false
+   * （旧宿主就算给了 `changed:true` 也不采信：那描述的是远端旧副本，不是本机这一轮改了什么）。
+   * 只在为 true 时出键：普通行没有这个字段，既有「行对象精确相等」的断言才不会被无谓打破。
+   */
+  preserved?: boolean;
+  /** 载荷字节；`null` = 宿主没给（老宿主 / 该分区算不出）—— **不是 0** */
+  sizeBytes: number | null;
+  /**
+   * 人类可读体积；`sizeBytes` 为 `null` 时为 ''（界面什么都不显示）。
+   *
+   * 空载荷是 **0 而不是「未知」**：引擎对每个分区恒给 `sizeBytes`（`sizes[id] ?? 0`），
+   * 所以「空分区」必须显示 `0 B`，「缺字段」才不显示 —— 两者不能混成一句「未知」。
+   */
+  sizeText: string;
+}
+
 export interface PushPreviewView {
   ok: boolean;
-  /** 将推送的分区行（含计数 + 是否相对基线有变化） */
-  /** 分区 id 来自宿主 SyncPushPreviewSection.section（SectionId）——写 string 会让渲染侧被迫转型 */
-  rows: { section: SectionId; count: number; changed: boolean }[];
+  /** 将推送的分区行（含计数 + 是否相对基线有变化 + 载荷体积） */
+  rows: PushPreviewRow[];
   /** 变更分区数（要展示「新增/更新 N 个分区」） */
   changedCount: number;
-  /** 远端现有快照数（0 = 首次推送创建首个基线） */
-  remoteSnapshotCount: number;
+  /** 远端现有快照数：`undefined` = 未知（引擎读不出远端时删键），0 = 确知为空（首次推送） */
+  remoteSnapshotCount?: number;
   /**
-   * 本轮没有可推送的分区（全被未裁决冲突扣下，issue #146）。
-   * 此分支下 remoteSnapshotCount 恒为 0（引擎早退，根本没去列远端）——**不能**把它当「首次基线」渲染。
+   * 本轮一个分区都推不了时的成因：`'conflicted'` = 有分区待冲突裁决（issue #146）；
+   * `'unlanded'` = 这些分区上一轮没完整落地、本机状态已知不完整（issue #152，force 不解除）。
+   * `null` = 正常预览。此分支下 remoteSnapshotCount 恒为 0（引擎早退，没去列远端）——
+   * **不能**把它当「首次基线」渲染。
    */
-  allConflicted: boolean;
+  heldReason: 'conflicted' | 'unlanded' | null;
   /** 加密快照提示（基线不可比） */
   encryptedHint: string;
   /** issue #38：本次推送将带上真实凭据值的提示（未带凭据时为空串） */
@@ -689,6 +769,21 @@ export interface PushPreviewView {
    * 响应体里，用户看到的分区数会静静变少。
    */
   hint: string;
+  /**
+   * 显式窄化把远端最新快照里的分区挤出了本轮载荷（引擎 `droppedRemoteSections`，计划 §11.3 / ADV-16）：
+   * 非空串 = 这些分区这次不会出现在远端**最新**快照里（历史快照仍在）；空串 = 没有这件事（不占版面）。
+   *
+   * 与 `hint` 分开：`hint` 是引擎随响应回的原文（裸分区 id、与其它告警同串），这里是客户端按结构化字段 +
+   * 分区显示名单独生成的**提示**（不是错误：推送照样进行，只是远端的「最新版」少几块）。
+   */
+  remoteDropHint: string;
+  /**
+   * 体积超阈值的可见告警（单分区 > 100 MiB / 合计 > 500 MiB；空数组 = 无告警）。
+   *
+   * 与 `hint` 分开：`hint` 是引擎随响应回的原文（分区导出失败、issue #91 未打包），
+   * 这里是客户端按字节数自己判的 —— 混进同一串会让「哪句是引擎说的」不成立。
+   */
+  sizeWarn: string[];
   headline: string;
   error: string | null;
 }
@@ -698,40 +793,180 @@ export interface PushPreviewView {
  * 用户显式勾 force（就算一样也新建）时扣下语义整体不生效，按钮必须放行。
  */
 export function pushPreviewBlocked(preview: Pick<SyncPushPreview, 'skipped'> | null, force: boolean): boolean {
+  // issue 152：`all-unlanded` 是引擎侧恒扣下 —— force 只覆盖「就算一样也新建」，不覆盖「本机状态不完整」。
+  // （issue #158 的守卫拒绝是另一档：它确实有 force 出口，见下一行。）
+  if (preview?.skipped === 'all-unlanded') return true;
+  // issue #158：未落地守卫拒绝时 force **确实**能出口（用户明确覆盖远端）—— 与 all-conflicted 同一条放行规则。
+  if (preview?.skipped === 'unlanded-dropped') return !force;
   return preview?.skipped === 'all-conflicted' && !force;
 }
 
-/** push 预览 → 渲染模型（P0-②）：列分区 + 变更计数 + 远端基线提示。 */
-export function pushPreviewView(preview: SyncPushPreview | null, t: UiT): PushPreviewView | null {
+/**
+ * 预览行状态徽章的文案键：沿用 > 有改动 > 无改动。
+ *
+ * 沿用行必须单独一句（而不是「无改动」）：它描述的不是「本机这一轮没改」，而是「这一行不是本轮导出的
+ * 字节，快照里用的是远端那份」—— 用「无改动」会把来源吞掉，用户会以为远端那份是本机这次传上去的。
+ */
+export function pushRowStatusKey(
+  row: Pick<PushPreviewRow, 'changed' | 'preserved'>,
+): 'syncflow.pushChanged' | 'syncflow.pushUnchanged' | 'syncflow.pushPreserved' {
+  if (row.preserved === true) return 'syncflow.pushPreserved';
+  return row.changed ? 'syncflow.pushChanged' : 'syncflow.pushUnchanged';
+}
+
+/** 推送终局回执的文案键（140/146/152：零推送必须说清成因，不能一律报「已推送」）。 */
+export function pushDoneToastKey(
+  skipped: SyncPushReport['skipped'],
+): 'toast.pushSkipped' | 'toast.pushAllConflicted' | 'toast.pushAllUnlanded' | 'toast.pushUnlandedDropped' | 'toast.pushDone' {
+  switch (skipped) {
+    // 引擎只在「零推送」时才写 skipped；undefined = 真推了新快照
+    case undefined: return 'toast.pushDone';
+    case 'unchanged': return 'toast.pushSkipped';
+    case 'all-conflicted': return 'toast.pushAllConflicted';
+    case 'all-unlanded': return 'toast.pushAllUnlanded';
+    // issue #158：走的是「失败」通道（ok:false）但成因是按设计扣下 —— 回执必须说清成因，不能落「已推送」。
+    case 'unlanded-dropped': return 'toast.pushUnlandedDropped';
+    default: {
+      // 审计 AUD-D1-5：不再往「推送完成」兜底。类型层由上面的穷尽 switch 钉死（这里 skipped 已收窄成
+      // never），走到这里只可能是「宿主比本客户端新」返回了不认识的跳过码：此时宁可说「这次没推新的」，
+      // 也不报成功；也不抛错 —— 一次真实完成的推送不该因为文案分档未知就变成 JS 异常、连回执都丢掉。
+      const unknown: never = skipped;
+      void unknown;
+      return 'toast.pushSkipped';
+    }
+  }
+}
+
+/**
+ * 体积告警（只读模型，**绝不阻断**推送）。
+ *
+ * 口径限制（issue #91）：非文件类分区的预览产物不打包，引擎给的 `sizeBytes` 只是文件类分区
+ * 的真实字节 + 其余分区的近似值 ⇒ 文案统一按「预览未打包 / 实际可能更大」措辞，
+ * **不承诺精确包体积**（同理不写「包体积」这种会被读成整包大小的词）。
+ *
+ * 合计只在「所有分区都报了字节」时判定：老宿主缺一两个分区的字节时合计只是下限，
+ * 拿它跟阈值比会把「至少超了」说成「合计超了」—— 宁可不报，也不报错。
+ *
+ * 沿用远端副本的行（`preserved`）不是本轮入包的字节：既不参与单分区判定，也不参与「都报了字节」的
+ * 前提（它按 0 计），否则一个沿用行就能把整条合计告警压掉。
+ */
+function pushSizeWarnings(rows: readonly PushPreviewRow[], t: UiT): string[] {
+  const warns: string[] = [];
+  const carried = rows.filter((row) => row.preserved !== true);
+  for (const row of carried) {
+    if (row.sizeBytes !== null && row.sizeBytes > PUSH_PREVIEW_WARN_UNIT_BYTES) {
+      warns.push(t('sync.pushPreviewSizeUnit', {
+        section: row.section,
+        size: formatBytes(row.sizeBytes),
+        limit: formatBytes(PUSH_PREVIEW_WARN_UNIT_BYTES),
+      }));
+    }
+  }
+  if (carried.every((row) => row.sizeBytes !== null)) {
+    const total = carried.reduce((n, row) => n + (row.sizeBytes ?? 0), 0);
+    if (total > PUSH_PREVIEW_WARN_TOTAL_BYTES) {
+      warns.push(t('sync.pushPreviewSizeTotal', {
+        total: formatBytes(total),
+        limit: formatBytes(PUSH_PREVIEW_WARN_TOTAL_BYTES),
+      }));
+    }
+  }
+  return warns;
+}
+
+/** `pushPreviewView` 的可选注入（都可不传：缺省 = 裸 id + 当前语言的 sync 字典，与 `applyItemsReportView` 同口径）。 */
+export interface PushPreviewOptions {
+  /** 分区 id → 用户看到的显示名（窄化告警要念得出「设置」，而不是 `settings`） */
+  sectionName?: (id: SectionId) => string;
+  /** sync 命名空间取词器（组件注入自己的 t；缺省 = 按当前语言取 sync 目录） */
+  syncText?: SyncTextFn;
+}
+
+/**
+ * 「这些分区这次不进远端最新快照」的提示（ADV-16 / 计划 §11.3）。
+ *
+ * 为什么单开一句而不并进 `hint`：`hint` 是引擎原文（裸分区 id，和导出失败等告警挤在一串里）；这一条
+ * 由结构化字段 `droppedRemoteSections` 生成 —— 分区名可读，且语气是「提示」不是「错误」（推送照常进行）。
+ */
+function pushDroppedRemoteHint(
+  dropped: readonly SectionId[] | undefined,
+  syncText: SyncTextFn,
+  sectionName: (id: SectionId) => string,
+): string {
+  if (dropped === undefined || dropped.length === 0) return '';
+  // 显示名缺失就回落裸 id：宁可难看，也不能让「这次会丢分区」这条事实整条消失
+  const names = dropped.map((id) => sectionName(id) || String(id));
+  return syncText('syncflow.pushDroppedRemote', { sections: names.join(syncText('syncflow.listSeparator')) });
+}
+
+/** push 预览 → 渲染模型（P0-②）：列分区 + 变更计数 + 远端基线提示（count 可缺 = 未知，别折成 0）。 */
+export function pushPreviewView(
+  preview: SyncPushPreviewView | null,
+  t: UiT,
+  options: PushPreviewOptions = {},
+): PushPreviewView | null {
   if (preview === null) return null;
   if (!preview.ok) {
+    const dropped = preview.skipped === 'unlanded-dropped';
     return {
       ok: false, rows: [], changedCount: 0, remoteSnapshotCount: preview.remoteSnapshotCount,
-      allConflicted: false,
-      encryptedHint: '', credentialsHint: '', hint: '', headline: '',
-      error: preview.message ?? t('sync.pushFailed'),
+      // issue #158：被扣下的是未落地分区（不是冲突）—— 处置方向仍是「重新合并至干净落地」，别让人去翻裁决项
+      heldReason: dropped ? 'unlanded' : null,
+      encryptedHint: '', credentialsHint: '', hint: '', remoteDropHint: '', sizeWarn: [], headline: '',
+      error: preview.message ?? (dropped ? t('sync.pushUnlandedDropped') : t('sync.pushFailed')),
     };
   }
   if (preview.skipped === 'all-conflicted') {
     // issue #146：全被冲突扣下不是错误（与 push 同口径 ok:true）—— 说「没得推」而不是「将推送 0 个分区」
+    // 这两个早退分支引擎不会带 droppedRemoteSections（没有推送计划可窄化）⇒ 提示恒为空
     return {
       ok: true, rows: [], changedCount: 0, remoteSnapshotCount: preview.remoteSnapshotCount,
-      allConflicted: true,
-      encryptedHint: '', credentialsHint: '', hint: preview.message ?? '',
+      heldReason: 'conflicted',
+      encryptedHint: '', credentialsHint: '', hint: preview.message ?? '', remoteDropHint: '', sizeWarn: [],
       headline: t('sync.pushAllConflicted'), error: null,
     };
   }
-  const rows = preview.sections.map((s) => ({ section: s.section, count: s.count, changed: s.changed }));
-  const changedCount = preview.sections.filter((s) => s.changed).length;
+  if (preview.skipped === 'all-unlanded') {
+    // issue 152：同上无分区可推，但成因是「上一轮没落地」——必须与冲突分开说，否则用户会去翻不存在的冲突
+    return {
+      ok: true, rows: [], changedCount: 0, remoteSnapshotCount: preview.remoteSnapshotCount,
+      heldReason: 'unlanded',
+      encryptedHint: '', credentialsHint: '', hint: preview.message ?? '', remoteDropHint: '', sizeWarn: [],
+      headline: t('sync.pushAllUnlanded'), error: null,
+    };
+  }
+  const syncText = options.syncText ?? defaultSyncText;
+  const sectionName = options.sectionName ?? ((id: SectionId) => String(id));
+  const rows: PushPreviewRow[] = preview.sections.map((s) => {
+    const preserved = s.preserved === true;
+    // 缺字段 = 未知（null），不是 0：把「宿主没给」折成「0 B」等于替它编了个体积。
+    // 沿用行（preserved）不是本轮导出的字节：引擎那 0 是占位，报「0 B」会被读成「这一行是空的」。
+    const sizeBytes = !preserved && typeof s.sizeBytes === 'number' && Number.isFinite(s.sizeBytes) && s.sizeBytes >= 0
+      ? s.sizeBytes
+      : null;
+    return {
+      section: s.section,
+      count: s.count,
+      // 沿用行恒不算本轮改动：它描述的是远端旧副本，旧宿主给了 changed:true 也不采信
+      changed: preserved ? false : s.changed,
+      ...(preserved ? { preserved: true } : {}),
+      sizeBytes,
+      sizeText: sizeBytes === null ? '' : formatBytes(sizeBytes),
+    };
+  });
+  // 变更数按渲染行算：与「行上那个徽章」同一份数据（沿用行已在上面被钉成 changed:false）
+  const changedCount = rows.filter((row) => row.changed).length;
   return {
     ok: true,
     rows,
     changedCount,
     remoteSnapshotCount: preview.remoteSnapshotCount,
-    allConflicted: false,
+    heldReason: null,
     encryptedHint: preview.encrypted ? t('sync.pushPreviewEncrypted') : '',
     credentialsHint: preview.credentialsIncluded ? t('sync.pushPreviewCredentials') : '',
     hint: preview.message ?? '',
+    remoteDropHint: pushDroppedRemoteHint(preview.droppedRemoteSections, syncText, sectionName),
+    sizeWarn: pushSizeWarnings(rows, t),
     headline: t('sync.pushPreviewHeadline', {
       total: String(preview.sections.length),
       changed: String(changedCount),
@@ -1063,8 +1298,8 @@ export interface ApplyItemsView {
   headline: string;
   sections: string[];
   warnings: string[];
-  /** 未生效项（kind='partial' 时非空）：逐条展示「哪一步没写进去」 */
-  ineffective: { itemId: string; adapter: string; message?: string }[];
+  /** 未生效项（kind='partial' 时非空）：逐条展示「哪一步没写进去」；category/sectionId 供分类汇总（issue #154） */
+  ineffective: { itemId: string; adapter: string; message?: string; category?: string; sectionId?: string }[];
   restoreId: string;
   needsRestart: boolean;
   /**
@@ -1194,6 +1429,39 @@ export function autosyncFailureMessage(
   const message = status.lastRunMessage
   return message === undefined || message === '' ? null : message
 }
+
+/**
+ * 未落地分区展开区的「本轮原因」（AC-1）。与 autosyncFailureMessage 同一道渲染层守门，但把 partial 也放进来：
+ * 宿主 lastRunFailureMessage 在 `partial && consecutiveFailures > 0` 时同样回传原因，而 unlanded 行正需要它。
+ * 语义是**本轮**原因，不是每个分区的专属原因；原文可能含远端地址内嵌凭据，渲染前必须过 redact()。
+ */
+export function unlandedReasonText(statusInfo: SyncStatusResponse | null, channel: SyncChannel): string | null {
+  const autosync = statusInfo?.autosyncByChannel?.[channel]
+  if (autosync === undefined) return null
+  if (autosync.lastRunStatus !== 'failed' && autosync.lastRunStatus !== 'partial') return null
+  const message = autosync.lastRunMessage
+  return message === undefined || message === '' ? null : redact(message)
+}
+
+/**
+ * 自动同步一轮失败时，UI 该不该把它当成「宿主没装调度器」（503 `autosync-unavailable`）。
+ * 走结构判定而不是 import `ConfigManagerApiError`：本文件是纯渲染模型，不依赖 HTTP 实现。
+ */
+export function isAutosyncUnavailable(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === 'autosync-unavailable'
+}
+
+/**
+ * 错误明细后缀：`''` 或「分隔符 + 脱敏原文」。
+ * 裸原因码（`^[a-z][a-z0-9._-]*$`，如 `autosync-unavailable`）**不渲染**：界面只回字典文案，
+ * 绝不把裸枚举铺给用户；有自然语言原文时才附在标题后面，且先过 redact()。
+ */
+export function failureDetailSuffix(raw: unknown, separator: string): string {
+  const rawText = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : ''
+  const text = rawText.trim()
+  if (text === '' || /^[a-z][a-z0-9._-]*$/.test(text)) return ''
+  return separator + redact(text)
+}
 /** 自动同步状态行的可读文案（未运行 / 仅检查无变化 / 上次真实同步状态 / 连续失败计数）。 */
 export function autosyncStatusText(status: AutosyncStatusResponse, t: UiT): string {
   // P0-2：最近一次「真实同步结论」可能早于最近一次 upToDate 检查时间 —— 状态徽章只引用
@@ -1240,13 +1508,150 @@ export function autosyncLastCheckText(
 
 /** E3：界面展示的自动同步策略默认值直接复用跨端唯一常量，禁止写死第二份。 */
 export function autosyncEffectiveOptions(
-  autosync: Pick<AutosyncStatusResponse, 'realtime' | 'autoApplyTier' | 'conflictPolicy'> | null | undefined,
-): { realtime: boolean; autoApplyTier: AutosyncAutoApplyTier; conflictPolicy: AutosyncConflictPolicy } {
+  autosync: Pick<
+    AutosyncStatusResponse,
+    'realtime' | 'autoApplyTier' | 'conflictPolicy' | 'autoApplySections' | 'rollbackOnError'
+  > | null | undefined,
+): {
+  realtime: boolean;
+  autoApplyTier: AutosyncAutoApplyTier;
+  conflictPolicy: AutosyncConflictPolicy;
+  /**
+   * 自动应用分区白名单：`undefined` = 从未设置（宿主仍按 autoApplyTier 分流，绝不当成 `[]`）；
+   * `[]` = 用户显式选择一个都不自动应用。两种语义必须区分（见 sync/auto-apply-sections.ts）。
+   */
+  autoApplySections: SectionId[] | undefined;
+  /** 应用失败是否整体回滚（缺省 true = 既有行为，宿主侧同一缺省） */
+  rollbackOnError: boolean;
+} {
   return {
     realtime: autosync?.realtime ?? DEFAULT_AUTOSYNC_REALTIME,
     autoApplyTier: autosync?.autoApplyTier ?? DEFAULT_AUTOSYNC_AUTO_APPLY_TIER,
     conflictPolicy: autosync?.conflictPolicy ?? DEFAULT_AUTOSYNC_CONFLICT_POLICY,
+    autoApplySections: autosync?.autoApplySections,
+    rollbackOnError: autosync?.rollbackOnError ?? true,
   };
+}
+
+/** 「自动应用分区」选择器里某一行的三态。 */
+export type AutoApplyOptionState = 'selectable' | 'disabled' | 'hidden';
+
+/**
+ * 某分区在「自动应用分区」选择器里的状态（**picker 的过滤规则只在这里**，红队 F-19：
+ * 组件里内联 `.filter(...)` 会让 A6 测不到过滤规则，也会让「哪些能自动」出现第二份判据）。
+ *
+ * - `autoSyncEligible !== true` ⇒ `'hidden'`：host 判定为 manual-only / high 风险，或旧宿主没给
+ *   该字段 —— 缺字段一律当「不候选」，绝不因为「不知道」而放行；
+ * - 未在「同步内容」勾选集合 ⇒ `'disabled'`：这个分区根本不会随同步走动，先勾内容才有意义；
+ * - 否则 `'selectable'`。
+ */
+export function autoApplyOptionState(
+  option: Pick<SyncSectionOption, 'id' | 'autoSyncEligible'>,
+  selectedSyncSections: readonly SectionId[],
+): AutoApplyOptionState {
+  if (option.autoSyncEligible !== true) return 'hidden';
+  return selectedSyncSections.includes(option.id) ? 'selectable' : 'disabled';
+}
+
+/**
+ * 选择器要渲染的那些行（= 非 hidden，保留 catalog 顺序）。
+ * 组件里**不得**另写一份过滤条件（红队 F-19）：过滤规则只经 `autoApplyOptionState`，
+ * 这样 A6 一条断言就能证明「哪些分区会出现在候选面」。
+ */
+export function autoApplyVisibleOptions(
+  options: readonly SyncSectionOption[],
+  selectedSyncSections: readonly SectionId[],
+): SyncSectionOption[] {
+  return options.filter((o) => autoApplyOptionState(o, selectedSyncSections) !== 'hidden');
+}
+
+/**
+ * 白名单里有、但**当前不可见/不生效**的分区（审计 AC2-2：旧宿主不给 `riskTier`，或分区是 high /
+ * manual-only 时，这些 id 在 picker 里一行都渲染不出来 —— 用户既看不见也取消不掉）。
+ *
+ * 判定与 picker 用的是同一个 `autoApplyOptionState`；catalog 里根本没有该 id（宿主版本差异）也一并算
+ * 「不在候选面」。**只读展示**：保存时照旧把 draft 原样回存，剔除是宿主 `normalizeAutoApplySections`
+ * 的职责，客户端不得自行改写白名单。
+ */
+export function autoApplyHiddenPicked(
+  options: readonly SyncSectionOption[],
+  selectedSyncSections: readonly SectionId[],
+  autoApplySections: readonly SectionId[] | undefined,
+): SectionId[] {
+  if (autoApplySections === undefined) return [];
+  return autoApplySections.filter((id) => {
+    const option = options.find((o) => o.id === id);
+    return option === undefined || autoApplyOptionState(option, selectedSyncSections) === 'hidden';
+  });
+}
+
+/** 选择器里可被「全选」勾上的分区（= 非 hidden 且已在同步内容勾选，保留 catalog 顺序）。 */
+export function autoApplySelectableIds(
+  options: readonly SyncSectionOption[],
+  selectedSyncSections: readonly SectionId[],
+): SectionId[] {
+  return options
+    .filter((o) => autoApplyOptionState(o, selectedSyncSections) === 'selectable')
+    .map((o) => o.id);
+}
+
+/**
+ * 风险等级序号 —— **本文件内联**，绝不 `import` `src/sync/risk.ts`。
+ *
+ * 跨端铁律：client 运行时 import 宿主模块会把整条依赖链（fs / 子进程 / 适配器）打进
+ * bundle，插件加载直接失败。这里只需要「比大小」的三档序号；**哪个分区是几档**仍只有
+ * 宿主注册表一处来源，客户端只读 `riskTier` 的透传值。
+ */
+const RISK_TIER_RANK: Readonly<Record<SectionRiskTier, number>> = { low: 0, medium: 1, high: 2 };
+
+/** `autoApplyTier` 阈值序号（与宿主 `tierWithinAutoApply` 同口径：`rank(分区) <= rank(阈值)`） */
+const AUTO_APPLY_TIER_RANK: Readonly<Record<AutosyncAutoApplyTier, number>> = { low: 0, medium: 1 };
+
+/**
+ * 「下一次自动应用真正会生效」的分区集合 —— 摘要、picker 草稿、壳层展示都只经这一处算。
+ *
+ * - 白名单已存在（含 `[]`）：宿主 `classifyMergePlan` 里名单**压过**等级阈值 ⇒ 生效集合 =
+ *   名单 ∩ `selectable`。名单里已被「同步内容」取消的分区永不进本轮计划，不算生效；但这里
+ *   **既不剔除也不改写名单** —— 取消某个分区不该顺手清空白名单，那是越界的写。
+ * - 白名单 `undefined`（从未设置）：宿主仍按 `autoApplyTier` 分流 ⇒ 必须**按 tier 现算**。
+ *   `autoApplyTier:'low'` 的存量配置若被界面报成「全都能自动」，用户既看不出差异（tier 下拉
+ *   已删）也改不回去。`riskTier` 缺失（旧宿主）⇒ 不猜，按「不会自动」处理。
+ */
+export function autoApplyEffectiveIds(
+  options: readonly SyncSectionOption[],
+  selectedSyncSections: readonly SectionId[],
+  autoApplySections: readonly SectionId[] | undefined,
+  autoApplyTier: AutosyncAutoApplyTier,
+): SectionId[] {
+  const selectable = options.filter((o) => autoApplyOptionState(o, selectedSyncSections) === 'selectable');
+  if (autoApplySections !== undefined) {
+    return selectable.filter((o) => autoApplySections.includes(o.id)).map((o) => o.id);
+  }
+  return selectable
+    .filter((o) => o.riskTier !== undefined && RISK_TIER_RANK[o.riskTier] <= AUTO_APPLY_TIER_RANK[autoApplyTier])
+    .map((o) => o.id);
+}
+
+/**
+ * 「N / M 个分区」摘要。
+ *
+ * N = `autoApplyEffectiveIds` 的长度（真正会生效的）；M = `selectable` 个数 —— 分母只数
+ * 「会出现且勾得上」的行。`disabled`（未在同步内容启用）既不进分子也不进分母，否则会报出
+ * 「9 / 10」而第 10 个永远不会生效。
+ *
+ * `t` 是 sync 命名空间的取词器（缺省 = 当前语言的 zh/en 字典）—— 与本文件既有的
+ * `applyItemsReportView(report, t, syncText)` 一致：跨端纯函数只碰 sync 字典，不碰 ui 字典。
+ */
+export function autoApplyScopeSummary(
+  options: readonly SyncSectionOption[],
+  selected: readonly SectionId[],
+  autoApplySections: readonly SectionId[] | undefined,
+  autoApplyTier: AutosyncAutoApplyTier,
+  t: SyncTextFn = defaultSyncText,
+): string {
+  const total = options.filter((o) => autoApplyOptionState(o, selected) === 'selectable').length;
+  const effective = autoApplyEffectiveIds(options, selected, autoApplySections, autoApplyTier).length;
+  return t('autosync.autoApplySummary', { n: String(effective), total: String(total) });
 }
 
 /**

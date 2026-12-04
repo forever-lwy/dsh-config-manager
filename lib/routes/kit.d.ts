@@ -8,8 +8,8 @@
  * - 「每条路由首行 guard」这条安全不变量此前**只写在注释里**，零测试覆盖；
  * - 3 条 prefix 路由自造围栏（裸 isLoopbackRequest + 自判方法）。
  *
- * 计数口径（三路一致 = 82，勿再照抄旧审计初稿的计数 —— 那是计数口径 overcount）：
- *   路由快照 82 条 ＝ 现行 `endpoint()` 声明 82 条 ＝ 运行期 `buildRoutes()` 75 条 + `src/index.ts` 保留的 7 条。
+ * 计数口径（三路一致 = 84，勿再照抄旧审计初稿的计数 —— 那是计数口径 overcount）：
+ *   路由快照 84 条 ＝ 现行 `endpoint()` 声明 84 条 ＝ 运行期 `buildRoutes()` 77 条 + `src/index.ts` 保留的 7 条。
  * 增删路由后必须同步这段计数、`src/routes/index.ts` 的头注释与 parity 快照清单；`tests/route/route-parity.test.ts`
  * 的「路由计数散文」守卫会拿真实声明数逐条对账（写错即红灯）。
  *
@@ -96,8 +96,14 @@ export interface MutationLogSink {
 export declare function writeMutationError(res: ServerResponse, host: MutationLogSink, error: unknown): boolean;
 /** Cap on raw JSON bodies (4 MiB) —— 文件上传走 MAX_UPLOAD_BYTES 的另一条路径。 */
 export declare const MAX_JSON_BODY_BYTES: number;
-/** 读取 JSON 请求体：非法 JSON / 超限 / 非对象 → undefined（调用方决定语义）。 */
-export declare function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown> | undefined>;
+/**
+ * 读取 JSON 请求体：非法 JSON / 超限 / 非对象 → undefined（调用方决定语义）。
+ *
+ * `maxBytes` 缺省 = `MAX_JSON_BODY_BYTES`（4 MiB，绝大多数端点都是「小参数」）。只有**自带
+ * 明文体积契约**的端点才放宽：`/coverage-audit` 按 §3d.4 吃 64 MiB（两份报告文本），
+ * 但它自己先看 `content-length` 并回 `audit-too-large`，不靠这里兜。
+ */
+export declare function readJsonBody(req: IncomingMessage, maxBytes?: number): Promise<Record<string, unknown> | undefined>;
 /**
  * 读取 JSON 请求体，非法即抛 400（原先 25 处「readJsonBody + if (body === undefined) writeJson(400…)」
  * 的三行样板，响应体逐字相同）。

@@ -19,6 +19,9 @@
  * 与同步引擎（src/sync/snapshot-crypto.ts 的 credentialsMapFromYaml）共用同一份实现 ——
  * 同一个文件格式，两处解析必须一致。
  */
+export declare class BundleCredentials extends Map<string, string> {
+    readonly mcp: Map<string, string>;
+}
 /**
  * 已 `yaml.load` 的 `.credentials.yaml` 文档 → `Map<ref, value>`。
  * 顶层不是对象（null / 数组 / 标量）→ 空 Map（调用方据此判定「没有可用凭据」并告警，绝不静默写入）。

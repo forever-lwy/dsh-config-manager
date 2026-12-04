@@ -6,6 +6,17 @@ export declare const GIST_DEFAULT_API_BASE_URL = "https://api.github.com";
 /** 缺省文件前缀 */
 export declare const GIST_DEFAULT_FILE_PREFIX = "dsh-sync";
 /**
+ * 含附件推送的稳定**机器码**（计划 2026-11-28 §4 D3）。
+ *
+ * 为什么是「能力边界」而不是「故障」：gist 的远端布局是**扁平单文件**（每份快照 = 一整个
+ * JSON 文件，见文首「不做 blob 外置」），装不下附件分区 —— 与凭据错、网络断这类可修复的
+ * 故障不同，它换一次配置就好（改走 git / webdav / s3）。上层（路由 / UI）据此按中性提示
+ * 渲染，而不是提示「重试」。同族先例 = `PROBE_UNSUPPORTED_CODE`（`../transport.ts`）。
+ *
+ * 用户文案键 = `sync.gistAttachmentsUnsupported`（落在 `src/sync/messages.ts`，engineMsg 口径）。
+ */
+export declare const GIST_ATTACHMENTS_UNSUPPORTED_CODE = "attachments-unsupported";
+/**
  * **gist 通道不做条件写**（issue #110，2026-10 实测）：`PATCH /gists/{id}` 对**任何**条件请求头
  * 都直接回 400 —— `Conditional request headers are not allowed in unsafe requests unless supported
  * by the endpoint`，与 ETag 强弱无关（同一请求去掉 If-Match 即 200）。故本通道的 PATCH 一律不带
@@ -70,6 +81,23 @@ export declare class GistTransport implements SyncTransport {
     get indexFileName(): string;
     /** 列出远端已有快照（按 createdAt 升序）；索引文件缺失视为空 gist。 */
     list(): Promise<SyncSnapshotMeta[]>;
+    /**
+     * 含附件 ⇒ 在**写任何远端内容之前**拒绝（计划 2026-11-28 §4 D3）。
+     *
+     * 为什么不「把附件裁掉继续推」（D3 明令禁止静默裁剪）：gist 一份快照就是一个 JSON 文件
+     * （二进制按 base64 再放大 33%），带附件的载荷要么超单文件/解析上限，要么被 GitHub 截断成
+     * 半份 —— 两种都会在远端留下「看起来成功、实际缺东西」的快照。同步的成功必须能被读回证明，
+     * 所以这里直接失败：零远端请求、零 PATCH、不写半截索引。
+     *
+     * 文案解析是三层：宿主 msg（认得就用）→ **sync 域目录**（键在这里，engineMsg 口径）→
+     * gist 本地目录。中间那层必须显式给：构造期组的是「宿主 → gist 本地目录」，而这个键只在
+     * sync 域目录里，宿主没注入 msg 时会回落成裸键名 —— 可这条错误**必须**在报告里显示成人话
+     * （路由 `writeSyncRouteError` 把 message 原样放进响应体）。
+     *
+     * kind='client'：请求本身（把装不下的载荷推给 gist）不成立，重试无意义；
+     * retryable=false 与「网络抖一下」显式分开，避免调度器把能力边界当瞬时故障反复重试。
+     */
+    private assertAttachmentsSupported;
     /**
      * 上传快照（同 id 覆盖，幂等友好）；内容未变时零 PATCH 直接返回远端 meta。
      *

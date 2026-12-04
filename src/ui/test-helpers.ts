@@ -3,6 +3,7 @@
  * 仅供 src/ui/*.test.ts 使用，不参与生产构建语义。
  */
 import type { Manifest } from '../schema/types.ts';
+import type { ExecutableEntry, ImportAnalysisPortResult } from '../core/executable-entries.ts';
 import type {
   ExportReport, ImportAnalysis, ImportDecisions, ImportPlan, ImportResult,
   PlanItem, RollbackReport, SessionFormatDisposition,
@@ -21,7 +22,7 @@ export function makeManifest(): Manifest {
       settings: true, ui: false, providers: false, plugins: false, mcp: false, prompts: false,
       skills: false, agentPresets: false, agentInstructions: false, workspaces: false, pluginFiles: false,
       credentialsStatus: false, secrets: false, sessions: false, self: false,
-      pluginData: false, pluginAssets: false, attachments: false,
+      pluginData: false, pluginAssets: false, attachments: false, extras: false,
     },
     security: { containsSecrets: false, encrypted: false, encryption: null },
   };
@@ -107,7 +108,7 @@ export function makePlan(overrides: Partial<ImportPlan> = {}): ImportPlan {
     estimatedActions: {
       settings: 2, ui: 0, providers: 0, plugins: 1, mcp: 1, prompts: 1,
       skills: 0, agentPresets: 0, agentInstructions: 0, workspaces: 0, pluginFiles: 0,
-      credentialsStatus: 0, secrets: 0, sessions: 0, self: 0, pluginData: 0, pluginAssets: 0, attachments: 0,
+      credentialsStatus: 0, secrets: 0, sessions: 0, self: 0, pluginData: 0, pluginAssets: 0, attachments: 0, extras: 0,
     },
     ...overrides,
   };
@@ -149,6 +150,10 @@ export class MockImportPort implements ImportPort {
   plan: ImportPlan;
   result: ImportResult;
   analyzeCalls = 0;
+  /** 可执行文件清单（analyzeImport 返回 `analysis` + 本清单；默认空） */
+  executableEntries: ExecutableEntry[] = [];
+  /** 分析失败注入（默认 null = 正常返回 analysis）；用于「换包后 analyze 失败」这类分裂态用例 */
+  analyzeError: Error | null = null;
   planCalls: ImportDecisions[] = [];
   /** 每次 createImportPlan 的附加参数（解密密码 / 会话格式处置；仅内存） */
   planOptsCalls: { decryptPassword?: string; sessionFormatDisposition?: SessionFormatDisposition }[] = [];
@@ -164,9 +169,11 @@ export class MockImportPort implements ImportPort {
     this.result = opts.result ?? makeImportResult();
   }
 
-  async analyzeImport(): Promise<ImportAnalysis> {
+  async analyzeImport(): Promise<ImportAnalysisPortResult> {
     this.analyzeCalls += 1;
-    return this.analysis;
+    if (this.analyzeError !== null) throw this.analyzeError;
+    // 可执行文件清单（默认空：既有夹具语义不变；需要折叠块的用例往 executableEntries 里塞）
+    return { ...this.analysis, executableEntries: this.executableEntries };
   }
   async createImportPlan(
     _zip: string,

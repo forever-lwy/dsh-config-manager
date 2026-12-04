@@ -42,7 +42,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { TranslateNS } from '../client-types.ts'
-import type { SyncPullReport, SyncPushPreview, SyncPushReport } from '../../sync/sync-engine.ts'
+import type { SyncPullReport, SyncPushReport } from '../../sync/sync-engine.ts'
 import type { SectionId } from '../../schema/types.ts'
 import { Badge, Banner, Button, Card, Checkbox, SectionTitle, Spinner } from '../common/ui.tsx'
 import { ErrorBanner } from '../common/ErrorBanner.tsx'
@@ -56,9 +56,10 @@ import { sectionLabeler } from '../common/section-labels.ts'
 import { runStore, toSyncStoreSlice, type SyncConfirmDecisions, type SyncStoreSlice } from '../run-store.ts'
 import type {
   AutosyncAutoApplyTier, AutosyncConflictPolicy, AutosyncInterval, MergePreviewResponse, SyncApi,
-  SyncPushPayload, SyncStartResponse, SyncStatusResponse,
+  SyncPushPayload, SyncPushPreviewView, SyncStartResponse, SyncStatusResponse,
 } from './sync-api.ts'
 import { resolveSmartSync } from './sync-entry.ts'
+import { skipReasonKey } from './history-model.ts'
 import { consumeMergeDecision } from './merge-request.ts'
 import { reportPreviewFailure } from './preview-failure.ts'
 import { savedConfigState } from './config-save-state.ts'
@@ -66,9 +67,10 @@ import { formPatchFromStatus, markDirty, resetDirty } from './config-dirty.ts'
 import { clearedChannelFormFields, prepareClear, shouldDiscardSaveResult } from './config-clear-guard.ts'
 import {
   channelMapOf, channelStateMap, computeGithubLoginView, computeSyncButtons, defaultChannelSyncState,
-  githubPollMessage, isClientChannel, pushPreviewBlocked, pushReportView, readStoredChannel, sectionCountsOf,
+  githubPollMessage, isClientChannel, pushDoneToastKey, pushPreviewBlocked, pushReportView, readStoredChannel, sectionCountsOf,
   gistSessionsRiskKey,
   initialSyncSections, normalizeSessionsLimit, syncSectionOptions, writeStoredChannel, SYNC_CHANNEL_ORDER,
+  failureDetailSuffix, isAutosyncUnavailable,
 } from './sync-view.ts'
 import type {
   ChannelSyncState, GithubLoginPhase, SyncChannel, SyncSectionOption,
@@ -116,8 +118,8 @@ export interface SyncPanelProps {
 
 /** P0-②：push 前预览弹窗的视图数据（持久化切片；非敏感，刷新后可恢复确认态） */
 export interface PushPreviewSlice {
-  /** 预览结果（null = 尚未取到 */ 
-  preview: SyncPushPreview | null
+  /** 预览结果（null = 尚未取到；`remoteSnapshotCount` 可缺 = 远端快照数未知） */
+  preview: SyncPushPreviewView | null
   /** 弹窗是否打开（预览完成后自动打开；确认/关闭后关闭） */
   open: boolean
 }
@@ -135,6 +137,8 @@ interface SelectionPatch {
   includeSecrets?: boolean
   /** 跟随远端删除插件（issue 132；破坏性，缺省关） */
   deletePlugins?: boolean
+  /** 恢复时安装/升级插件（issue 152；缺省开，关掉 = 只写配置、不碰插件环境） */
+  installPlugins?: boolean
   /** 非空 = 写入本机凭据库（长期复用） */
   encryptPassword?: string
   decryptPassword?: string
@@ -182,29 +186,28 @@ interface SyncUiState {
   catalog: SyncSectionOption[]
   /** 通道配置保存中（「保存配置」按钮 spinner；自动保存同用） */
   savingConfig: boolean
-  busy: 'sync' | 'push' | 'pull' | 'rollback' | null
+  busy: 'sync' | 'push' | 'pull' | 'rollback' | 'retry' | null
   pushReport: SyncPushReport | null
   /** D-12：推送前从只读预览派生的 sectionId → 条数（预览缺失时为空 ⇒ 结果弹窗只显示分区名）。 */
   pushSectionCounts: Record<string, number>
   /** P0-②：push 前只读预览弹窗（preview 结果 + 打开状态；非敏感，切 tab/刷新不丢） */
   pushPreview: PushPreviewSlice
   /**
-   * 拉取报告（**仅作 run-store 切片的镜像字段**保留）：拉取的 UI 路径已整体移除
-   * （按钮 / runPull / pullView / 报告弹窗 / pullReportView import 全部删除），
-   * 此字段只为满足 SyncStoreSlice 的结构契约；彻底删除需同步改 run-store.ts（已报 lead）。
+   * 拉取报告（**仅作 run-store 切片的镜像字段**保留）：拉取的 UI 路径已整体移除，
+   * 此字段只为满足 SyncStoreSlice 的结构契约（彻底删除需同步改 run-store.ts）。
    */
   pullReport: SyncPullReport | null
   /** 一键同步差异确认会话（POST /sync/sync 结果；非空时渲染 SyncConfirmView） */
   confirmSession: SyncStartResponse | null
   /** 一键同步差异确认的逐项决策（adopted/resolution；与 confirmSession 生命周期绑定，切 tab/刷新不丢） */
   confirmDecisions: SyncConfirmDecisions | null
+  /** 失败是否整体回滚（缺省 true = 既有行为；非敏感，随切片持久化） */
+  rollbackOnError: boolean
   /** 最近一次一键同步执行结果（回滚入口） */
   lastRestoreId: string | null
   /**
-   * 动作失败文案（R-20 后**不再作为展示通道**）。
-   * 保留该字段仅因 run-store 的 SyncStoreSlice 结构契约要求（toSyncStoreSlice 读取它，
-   * 而 run-store.ts 不在本任务改动范围）；失败反馈已全部改走 Toast（见下方各 catch 分支），
-   * 因此不再写入消息，页面也没有对应渲染点。
+   * 动作失败文案（R-20 后**不再作为展示通道**，仅为满足 SyncStoreSlice 的结构契约保留；
+   * 失败反馈一律走 Toast，页面没有对应渲染点）。
    */
   error: string | null
   /** GitHub OAuth device flow 状态（flowId/userCode 仅内存，token 只存宿主） */
@@ -266,6 +269,7 @@ const initial: SyncUiState = {
   pushPreview: { preview: null, open: false },
   confirmSession: null,
   confirmDecisions: null,
+  rollbackOnError: true,
   lastRestoreId: null,
   error: null,
   github: initialGithub,
@@ -314,6 +318,7 @@ function initFromStore(): SyncUiState {
       pushPreview: s.pushPreview ?? { preview: null, open: false },
     confirmSession: s.confirmSession,
     confirmDecisions: s.confirmDecisions,
+    rollbackOnError: s.rollbackOnError,
     lastRestoreId: s.lastRestoreId,
     error: s.error,
     loadError: s.loadError,
@@ -914,16 +919,8 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
       if (report.ok) {
         // 输入框清空，但「已保存」标记保留 —— 密码在本机凭据库里，下次留空即用
         patchChannel({ encryptPassword: '', encryptPasswordConfirm: '' })
-        // M-19：推送终局回执（结果弹窗关闭后不再有任何痕迹）。
-        // issue 140：没新建快照时必须说「已跳过」，不能报「已推送」。
-        // issue 146：全被冲突扣下同样不是「推送完成」，必须换文案（否则用户以为远端已更新）
-        toast.ok(
-          report.skipped === 'unchanged'
-            ? t('toast.pushSkipped')
-            : report.skipped === 'all-conflicted'
-              ? t('toast.pushAllConflicted')
-              : t('toast.pushDone'),
-        )
+        // M-19：推送终局回执（弹窗关掉后不留痕迹）；M-19/140/146/152 的写法都在 pushDoneToastKey 里
+        toast.ok(t(pushDoneToastKey(report.skipped)))
         void loadSnapshots()
       } else {
         // 失败保留结果弹窗（K-15，含告警明细）；同时给出不依赖弹窗的回执
@@ -991,10 +988,14 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
     void saveSelection(channel, linked.selectionPatch)
   }
 
-  /** 「跟随远端删除插件」开关（issue 132；勾上 = 显式授权手动与自动都删，执行在宿主 applyMergePlan）。 */
-  const setDeletePlugins = (channel: SyncChannel, next: boolean): void => {
-    patchChannelOf(channel, { deletePlugins: next })
-    void saveSelection(channel, { deletePlugins: next })
+  /**
+   * 插件环境两个开关（132 跟随删除 / 152 安装升级；方向相反、各自缺省，补丁与落盘必须同源）。
+   * 132 的授权语义与 152 的「只写配置」语义都在宿主执行期，这里只负责把值存下去。
+   */
+  const setPluginSwitch = (channel: SyncChannel, key: 'deletePlugins' | 'installPlugins', next: boolean): void => {
+    const patch: SelectionPatch = key === 'deletePlugins' ? { deletePlugins: next } : { installPlugins: next }
+    patchChannelOf(channel, patch)
+    void saveSelection(channel, patch)
   }
 
   /** 当前通道导出密钥开关（持久化）。勾选时自动联动选中加密（密钥绝不明文进同步通道）。 */
@@ -1087,6 +1088,23 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
     }
   }
 
+  /** AC-4：未落地重试 = 宿主真跑一轮自动同步（`rollbackOnError` 语义分区级落地；手动合并确认复用了也没用）。
+   * 失败与跳过都必须可见（静默会让重试看着像生效）；进行态独立（`busy:'retry'`），不借「一键同步」的转圈。 */
+  const retryUnlanded = async (channel: SyncChannel): Promise<void> => {
+    patch({ busy: 'retry' })
+    try {
+      const res = await api.autosyncRun(channel)
+      if (res.status === 'failed' || res.status === 'partial') toast.error(t(res.status === 'partial' ? 'channel.autosyncPartial' : 'channel.autosyncFailed') + failureDetailSuffix(res.error, t('common.labelSeparator')))
+      if (res.status === 'skipped') toast.info(t(skipReasonKey(res.skipReason) ?? 'history.autosyncReasonUnknown'))
+      await loadStatus()
+    } catch (err) {
+      const missing = isAutosyncUnavailable(err)
+      toast.error(t(missing ? 'toast.autosyncRunUnavailable' : 'toast.autosyncRunFailed') + failureDetailSuffix(missing ? '' : err, t('common.labelSeparator')))
+    } finally {
+      patch({ busy: null })
+    }
+  }
+
   /** 一键同步的实际分派（busy/阶段标志由 runSyncSmart 统一持有）。 */
   const dispatchSmartSync = async (channel: SyncChannel): Promise<void> => {
     switchChannel(channel)
@@ -1159,14 +1177,11 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
     }
   }
 
-  /**
-   * 更新「真·自动同步」的三个策略项（realtime / autoApplyTier / conflictPolicy）。
-   * 只传要改的字段，其余沿用当前通道状态（显式传 enabled+interval，宿主按 read-modify-write 落盘）。
-   */
+  /** 更新自动同步策略项（只传要改的字段；enabled+interval 显式带上是宿主 read-modify-write 的前提）。返 `true` = 已写盘。 */
   const updateAutosyncOptions = async (
     channel: SyncChannel,
-    patch: { realtime?: boolean; autoApplyTier?: AutosyncAutoApplyTier; conflictPolicy?: AutosyncConflictPolicy },
-  ): Promise<void> => {
+    patch: { realtime?: boolean; autoApplyTier?: AutosyncAutoApplyTier; conflictPolicy?: AutosyncConflictPolicy; autoApplySections?: SectionId[]; rollbackOnError?: boolean },
+  ): Promise<boolean> => {
     const cs = channelStateOf(channel)
     if (patch.realtime !== undefined) patchChannelOf(channel, { autosyncRealtime: patch.realtime })
     try {
@@ -1183,8 +1198,10 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
         autosyncRealtime: updated.realtime ?? true,
       })
       toast.ok(t('toast.autosyncUpdated'))
+      return true
     } catch (err) {
       toast.error(t('toast.autosyncUpdateFailed') + t('common.labelSeparator') + redact(err instanceof Error ? err.message : String(err)))
+      return false
     }
   }
 
@@ -1199,30 +1216,11 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
   /** GitHub 流程进行中（请求设备码 / 等待授权 / 轮询）：禁用 push/pull，避免无凭据操作 */
   const githubBusy = isGithubFlowInFlight(state.github.phase)
 
-  /** 勾选为空 → 禁止推送（勾选集合就是同步范围）。 */
+  /** 勾选为空 → 禁止推送（勾选集合就是同步范围）；加密推送校验见 ui/sync-settings-view.computeEncryptInvalid（密码只进内存 / 凭据库）。 */
 
-  /**
-   * 加密推送校验：勾选加密时，要么本机凭据库里已有密码（输入框留空即沿用），
-   * 要么两个输入框都填了且一致。密码本身只在内存 / 凭据库中出现。
-   * t42：判定下沉到 ui/sync-settings-view.ts 的 computeEncryptInvalid（四条分支有单测）。
-   */
-
-  /**
-   * 单个通道卡（UI v2 §8：**两张恒显示**，各自独立操作）。
-   *
-   * **未配置 → 矮态**：只渲染入口卡（名称 + 未配置徽章 + [配置]），约 56px。
-   * 不做手动折叠 —— 少一层用户状态，也少一个「我上次折叠了哪张卡」的持久化字段；
-   * 两个通道通常只有一个已配置，56 + 176 之后日志仍有 300px 以上。
-   *
-   * ⚠️ 必须是**渲染函数**而不是内联组件：组件内定义的组件每次渲染都是新的函数标识，React 按类型
-   * 不同**整棵子树重挂** —— Select 的展开态当场清零（真机：打开「选择历史快照」下拉（onOpen 会触发
-   * 一次 loadSnapshots → 父组件重渲染）立刻被关掉，根本选不中）。返回 JSX 直接调用即可保持标识稳定。
-   */
-  /**
-   * v3 §2.2-3：通道详情折叠态。缺省（键不存在）=「当前活跃通道展开」——
-   * 用户点过哪张卡的按钮，哪张卡就是活跃的。四个通道全部展开会远超 564×720 画布（P-IA-8）。
-   * 折叠态**不持久化**：它是瞬态的查看状态，刷新后回到「活跃通道展开」即可。
-   */
+  /** 单个通道卡（UI v2 §8：未配置走矮态单行 ≈56px）。⚠️ 必须是**渲染函数**而不是内联组件：内联组件每次渲染都是新标识，
+   *  React 整棵子树重挂 —— 真机上「选择历史快照」下拉（onOpen → loadSnapshots → 父重渲染）当场被关掉、选不中。 */
+  /** v3 §2.2-3：通道详情折叠态，缺省 = 活跃通道展开；纯瞬态查看状态，不持久化（四卡全开远超 564×720 画布）。 */
   const [channelExpanded, setChannelExpanded] = useState<Partial<Record<SyncChannel, boolean>>>({})
   const isChannelExpanded = (c: SyncChannel): boolean => channelExpanded[c] ?? (c === state.channel)
   const toggleChannelExpanded = (c: SyncChannel): void => {
@@ -1244,8 +1242,11 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
           repoUrl={state.repoUrl} webdavUrl={state.webdavUrl} s3Endpoint={state.s3Endpoint} gistId={state.gistId}
           onOpen={() => { openChannelDialogFor(channel) }}
           onClear={() => { setClearTarget(channel) }}
-          onReviewMerge={() => { void runSyncSmart(channel) }}
+          onRunSync={() => { void runSyncSmart(channel) }}
+          onRetryUnlanded={() => { void retryUnlanded(channel) }}
+          busy={busy}
           onOpenAutosync={() => { openSyncSettingsFor(channel, 'settings') }}
+          unlanded={{ show: channel === state.channel, sectionName, retrying: state.busy === 'retry' }}
           expanded={ready ? isChannelExpanded(channel) : undefined}
           contentId={ready ? channelContentId(channel) : undefined}
           onToggleExpanded={ready ? () => { toggleChannelExpanded(channel) } : undefined}
@@ -1429,17 +1430,18 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
             sessionsLimit={chState.sessionsLimit}
             sessionsInclude={chState.sessionsInclude}
             deletePlugins={chState.deletePlugins}
+            installPlugins={chState.installPlugins}
             sessionNode={sessionPickerNode}
             sessionPending={sessionInvPending}
             sessionFailed={sessionInvFailedRef.current}
             onToggleSection={(id, checked) => { toggleSyncSection(state.channel, id, checked) }}
             onSessionsLimit={(value) => { setSessionsLimit(state.channel, value) }}
             onSessionsInclude={(ids) => { setSessionsInclude(state.channel, ids) }}
-            onToggleDeletePlugins={(next) => { setDeletePlugins(state.channel, next) }}
+            onTogglePluginSwitch={(key, next) => { setPluginSwitch(state.channel, key, next) }}
             busy={state.busy !== null}
             onToggleAutosync={(enabled) => { void toggleAutosync(state.channel, enabled) }}
             onUpdateAutosyncInterval={(interval) => { void updateAutosyncInterval(state.channel, interval) }}
-            onUpdateAutosyncOptions={(patchOptions) => { void updateAutosyncOptions(state.channel, patchOptions) }}
+            onUpdateAutosyncOptions={(patchOptions) => updateAutosyncOptions(state.channel, patchOptions)}
             settings={chState}
             {...(state.statusInfo?.pendingMerge === undefined ? {} : { pendingMerge: state.statusInfo.pendingMerge })}
             onToggleEncrypt={(next) => { setEncrypt(state.channel, next) }}
@@ -1574,6 +1576,7 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
                 t={t}
                 decisions={state.confirmDecisions}
                 onDecisionsChange={(d) => { patch({ confirmDecisions: d }) }}
+                rollbackOnError={state.rollbackOnError} onRollbackChange={(v) => { patch({ rollbackOnError: v }) }}
                 onCancel={cancelConfirm}
                 onRollbackDone={onRollbackApplied}
                 remoteChannelBody={buildSyncChannelBody(formOf(state))}
@@ -1584,6 +1587,3 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
     </div>
   )
 }
-
-
-

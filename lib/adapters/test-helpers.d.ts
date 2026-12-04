@@ -1,5 +1,6 @@
 import { type Logger } from '../utils/logger.ts';
 import { sha256Hex } from '../utils/hashing.ts';
+import type { ExtrasIoPort } from './extras.ts';
 import type { PatchChainRead } from '../core/patch-chain.ts';
 import type { CredentialsFacade, FileSystemFacade, HostContext, ImportContext, NamespaceInfo, PatchFileFacade, PluginInfo, PluginsFacade, SettingsFacade, Snapshot, SnapshotStore, WorkspaceFacade } from '../core/types.ts';
 import type { Manifest, WorkspaceRecord } from '../schema/types.ts';
@@ -13,7 +14,9 @@ export declare class MemFs implements FileSystemFacade {
     realpathDir?: FileSystemFacade['realpathDir'];
     /** 可选（只读预览）：目录体积上界。测试按需注入；缺省维持「宿主不支持」的旧行为（`link:` 体积按 0）。 */
     dirSizeBytes?: FileSystemFacade['dirSizeBytes'];
-    private readonly homeDir;
+    /** 可选：宿主只提供 `statInfo`（没有 `mtimeMs`）时的「体积 + 时间」探测。测试按需注入。 */
+    statInfo?: FileSystemFacade['statInfo'];
+    readonly homeDir: string;
     constructor(homeDir: string);
     private key;
     readFile(relPath: string): Promise<Uint8Array>;
@@ -25,6 +28,7 @@ export declare class MemFs implements FileSystemFacade {
      * 测试用 mtime 表（key 与 files 同一规则）。**未登记的文件返回 null**，
      * 与真实门面「读不到时间」同语义 —— 让「把未知当最旧」这类缺陷在测试里必然暴露。
      */
+    linkTargets: Map<string, string>;
     mtimes: Map<string, number>;
     /** 测试助手：登记某文件的 mtime（null = 恢复为「读不到」） */
     setMtime(relPath: string, ms: number | null): void;
@@ -40,28 +44,10 @@ export declare class MemFs implements FileSystemFacade {
     mkdir(): Promise<void>;
 }
 /** ns.set 时自动注册（有值即视为对应插件已激活；对齐真实 dsh-settings 的注册语义） */
-declare class AutoRegisterMap extends Map<string, {
-    value: unknown;
-    base?: unknown;
-    revision: number;
-    applies?: string[];
-    secrets: {
-        path: string[];
-        set: boolean;
-    }[];
-}> {
+declare class AutoRegisterMap extends Map<string, NamespaceInfo> {
     private readonly registered;
     constructor(registered: Set<string>);
-    set(key: string, value: {
-        value: unknown;
-        base?: unknown;
-        revision: number;
-        applies?: string[];
-        secrets: {
-            path: string[];
-            set: boolean;
-        }[];
-    }): this;
+    set(key: string, value: NamespaceInfo): this;
 }
 export declare class MemSettings implements SettingsFacade {
     /** 已注册命名空间（对齐真实 dsh-settings：插件激活时注册；未注册的 describe/replace 抛错） */
@@ -207,6 +193,14 @@ export declare class MockHostContext implements HostContext {
     constructor(platform: string, homeDir: string, profile?: string);
 }
 export declare function makeContext(platform: string, homeDir: string, profile?: string): MockHostContext;
+/**
+ * 把内存夹具的门面包装成 extras 的遍历端口（`ExtrasIoPort`）。
+ *
+ * 为什么需要：`FileSystemFacade` 只有 `listRecursive*`，而它**跟随 junction** —— 正是 extras
+ * 明令禁止的语义（§3o RT18-2），所以 extras 自带 lstat 即停的端口；生产实现是 node:fs，测试
+ * 必须注入内存实现，否则 `new ExtrasAdapter()` 会去读真实磁盘上并不存在的 `/home/me`。
+ */
+export declare function memFsExtrasIo(fs: MemFs): ExtrasIoPort;
 /** 构造最小合法 manifest（adapter 单测用；真实 manifest 由 exporter 生成） */
 export declare function makeManifest(platform?: string): Manifest;
 /** 构造 ImportContext（adapter 单测用；sections 键运行时即 SectionId 字符串） */

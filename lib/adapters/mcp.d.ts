@@ -1,3 +1,4 @@
+import { type ArmoryServerOptions } from '../core/mcp-patch-values.ts';
 import type { MsgFunc } from '../core/messages.ts';
 import type { McpServerEntry } from '../schema/types.ts';
 import type { ApplyResult, ConfigAdapter, ExportOptions, ExportSection, ExportUnit, HostContext, ImportContext, PlanItem, ValidationResult } from '../core/types.ts';
@@ -5,6 +6,8 @@ import type { McpConnectorExport } from '../core/mcp-connector-store.ts';
 /** 导出记录：McpServerEntry 之外附加来源 patch 行 id 与所在层（导入写回定位用） */
 export interface McpExportEntry extends McpServerEntry {
     sourceLineId: string;
+    taggedFields?: string[];
+    options?: ArmoryServerOptions;
     /**
      * 来源 patch 层（相对 homeDir 的 POSIX 路径；见 core/patch-layers.ts）。
      * 缺省 = 用户层（旧备份包没有该字段 → 按旧行为写回 home 层）。
@@ -14,6 +17,7 @@ export interface McpExportEntry extends McpServerEntry {
 export interface McpExportSection {
     version: 1;
     servers: McpExportEntry[];
+    armoryTokens?: string[];
     /**
      * MCP 连接器（\`dsh-mcp-connector\` 插件）的连接，第二个数据源。
      *
@@ -47,7 +51,8 @@ export declare function stripMcpEntries(raw: unknown): unknown | undefined;
  * `config.transport` 必须显式写：读侧靠它判定 server 类型，只在「没有 transport 的旧行」
  * 上才回落 url 猜测（issue #133：此前写回丢了这个字段，stdio/http 只能靠 url 有没有值猜）。
  */
-export declare function buildMcpPatchLine(lineId: string, server: McpServerEntry): Record<string, unknown>;
+type WritableServer = McpServerEntry & Pick<McpExportEntry, 'taggedFields' | 'options'>;
+export declare function buildMcpPatchLine(lineId: string, server: WritableServer): Record<string, unknown>;
 /**
  * 单元 id：两条数据源各自独立前缀。
  *
@@ -96,3 +101,4 @@ export declare class McpAdapter implements ConfigAdapter<McpExportSection> {
     private applyConnectorItem;
     validate(data: McpExportSection, msg?: MsgFunc): Promise<ValidationResult>;
 }
+export {};

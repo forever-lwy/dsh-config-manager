@@ -1,4 +1,10 @@
 import type { ConfigAdapter, HostContext, RollbackReport, Snapshot, SnapshotStore } from './types.ts';
+/** 写侧登记：本次写入将创建这些目录（顺序无关；只会被回滚消费，不会被任何人清空式删除） */
+export declare function noteCreatedDirs(dirs: readonly string[]): void;
+/** 测试专用：清空登记表（生产路径不需要 —— 回滚会消费掉命中的那些） */
+export declare function resetCreatedDirNotes(): void;
+/** 当前登记表（只读快照；诊断/测试用） */
+export declare function createdDirNotes(): readonly string[];
 export interface RollbackOptions {
     ctx: HostContext;
     snapshot: Snapshot;

@@ -29,7 +29,7 @@ export declare function pendingMergeFor(state: SyncState, remoteSnapshotId: stri
 export declare function writeMergeBaseline(deps: PendingMergeDeps, opts: {
     pending?: PendingMerge;
     advanceRemoteId?: string;
-}, nowIso: string): Promise<void>;
+}, nowIso: string): Promise<SyncState>;
 /**
  * 把本轮被冲突挡下的分区落成「待裁决」（自动同步冲突分支调用）。
  *

@@ -1,15 +1,17 @@
 import { Importer } from '../core/importer.ts';
-import type { ConfigAdapter, GlobalConflictStrategy, HostContext, ImportAnalysis, ImportPlan, ImportResult, PathMapping, PlanItem, PlanItemKind, SecretScanner } from '../core/types.ts';
+import type { ConfigAdapter, GlobalConflictStrategy, HostContext, ImportAnalysis, ImportIneffectiveItem, ImportPlan, ImportResult, PathMapping, PlanItem, PlanItemKind, SecretScanner } from '../core/types.ts';
 import type { SectionData, SectionId } from '../schema/types.ts';
 import { RoundExportCache } from './round-export-cache.ts';
 import type { SnapshotFs } from './fs.ts';
 import type { PluginRemovalReportItem } from './plugin-removal-apply.ts';
+import type { SkippedApplyItem } from './plugin-removals.ts';
 import type { RetentionPolicy } from './retention-policy.ts';
 import type { PendingMerge, SectionHashes } from './sync-state.ts';
+import { type DroppedRemoteSectionsField, type PreservedFlagField, type PreservedRemoteSectionsField } from './preserve-remote.ts';
 import type { RecordBaselineOptions } from './baseline-record.ts';
 import type { SyncProbeResult, SyncSnapshotMeta, SyncTransport } from './transport.ts';
 import type { MsgFunc } from '../core/messages.ts';
-import type { MergePlan } from './merge.ts';
+import type { MergePlanReport } from './merge.ts';
 import type { MergePreview } from './merge-preview-view.ts';
 export type { MergePreview, MergePreviewConflictView, MergePreviewSectionView } from './merge-preview-view.ts';
 import type { SyncApplyPlan } from './risk.ts';
@@ -63,13 +65,13 @@ export interface SyncEngineOptions {
      */
     sections?: SectionId[];
     /**
-     * 跟随远端删除插件（issue #132）：祖先快照里有、远端快照里没有、本机未改过的插件 →
-     * 在本轮应用成功后执行 `dsh plugin remove`。
-     *
-     * 缺省 **false**（既有行为逐字不变）。只由宿主的持久化选择注入 —— 用户勾开关即授权，
-     * 手动合并与自动同步因此共享同一个判据（不再由调用点各自决定）。
+     * issue #132 / #152：两个插件环境开关，方向刻意相反、各自归一（不共用 `?? true/false` 助手）：
+     * - `deletePlugins` 跟随远端删除（缺省 **false**：破坏性动作必须显式授权，`dsh plugin remove`）；
+     * - `installPlugins` 恢复时安装/升级（缺省 **true**：延续改造前的现有行为，关 = 只写配置不碰插件）。
+     * 都只由宿主的持久化选择注入，手动合并与自动同步共享同一判据（不再由调用点各自决定）。
      */
     deletePlugins?: boolean;
+    installPlugins?: boolean;
     /**
      * 本插件自己的包名（跟随删除时**永不**碰它；'' = 不设防，只用于不关心自身的测试）。
      * 宿主注入 `PLUGIN_NAME`：删掉正在运行的宿主插件会让下一次启动直接缺功能。
@@ -151,7 +153,7 @@ export interface SyncPullOptions {
      */
     pathMappings?: PathMapping[];
 }
-export interface SyncPushReport {
+export interface SyncPushReport extends PreservedRemoteSectionsField, DroppedRemoteSectionsField {
     ok: boolean;
     snapshotId: string;
     /** 实际进入同步的 portable 分区 */
@@ -181,10 +183,15 @@ export interface SyncPushReport {
      * 只是把基线指针**收养**到远端最新快照（`adoptedSnapshotId`），让下一轮判定有正确起点。
      * GUI / 报告必须显式区分它（「内容未变化，已跳过」），不能显示成「已推送 xx」。
      * issue #146：`all-conflicted` = 一个分区都没推（`ok:true` + `snapshotId:''`，远端与基线都没动），不是失败，但绝不能显示成「已推送」。
+     * issue #155：`all-unlanded` = 同一种「什么都没推」，但原因是**上一轮没完整落地**（本机状态已知不完整）
+     * 而不是「仍在等裁决」—— 两者必须分开报，否则用户会去找根本不存在的待裁决分区（`force` 也不解除这个）。
+     * issue #158：`unlanded-dropped` = 本轮**按设计被拒**（未落地分区在远端已有新版本、本轮沿不到那份明文，上传会抹掉它）；不是冲突、也不是通道故障，故单开一档，出口判据 → `unlandedGuardExempt`。
      */
-    skipped?: 'unchanged' | 'all-conflicted';
+    skipped?: 'unchanged' | 'all-conflicted' | 'all-unlanded' | 'unlanded-dropped';
     /** issue #140：`skipped='unchanged'` 时被收养的远端快照 id（= 本次报告里的 snapshotId） */
     adoptedSnapshotId?: string;
+    /** 结构化错误码（ADV-5）：`state-read-failed` = 读不到 sync-state.json；与 previewPush 同码同文案，绝不一边抛一边 ok */
+    errorCode?: string;
 }
 /** 差异报告中的单个变更项（PlanItem 摘要，不含敏感细节） */
 export interface PullChange {
@@ -202,18 +209,29 @@ export interface SyncPullReport {
      * 插件 Install 不算 —— 插件安装随同步自动采用（product requirement）。 */
     needsReview: boolean;
     message?: string;
+    /** ADV2-B-1：`state-read-failed` = 读不到 sync-state.json（结构化返回，零远端调用、零基线变化）。 */
+    errorCode?: string;
 }
 /** P0-②：push 前只读预览 ——「将推送什么」的单分区摘要（不写远端、不落盘）。 */
-export interface SyncPushPreviewSection {
+export interface SyncPushPreviewSection extends PreservedFlagField {
     /** 分区 id（将进入快照的 portable 分区） */
     section: SectionId;
     /** 分区内条目计数（adapter.export 的 counts 聚合；无计数时为 0） */
     count: number;
     /** 相对上次基线（sync-state）是否变化：true = 本次会更新该分区；false = 与基线一致 */
     changed: boolean;
+    /**
+     * 该分区本趟载荷的体积（字节；**可选**，缺省 = 未知，读取侧按「未知」处理而不是 0）。
+     *
+     * 口径：**预览的条目数与体积 = 附件白名单集合，不是全库** —— 与 push 实际上传的是同一份字节
+     * （白名单由 sessions 实际入包单元派生，见 `src/sync/companion-sections.ts` 的
+     * `attachmentWhitelist()`；计划 §4 D2/D4）。超阈值（附件单对象 > 100 MiB、总量 > 500 MiB）
+     * **只告警不阻断**，数值进预览文案，不改变推送是否发生。
+     */
+    sizeBytes?: number;
 }
 /** P0-②：push 前预览结果（零写入）。 */
-export interface SyncPushPreview {
+export interface SyncPushPreview extends DroppedRemoteSectionsField {
     ok: boolean;
     /** 将推送的分区清单（含计数与变化标记） */
     sections: SyncPushPreviewSection[];
@@ -223,8 +241,12 @@ export interface SyncPushPreview {
     encrypted: boolean;
     /** 本次推送是否真的会带上凭据载荷（.credentials.yaml 可读且非空；issue #38） */
     credentialsIncluded: boolean;
-    /** issue #146：与 push 同口径的终态（全被冲突扣下 ⇒ 预览也是「什么都没得推」，不是错误） */
-    skipped?: 'all-conflicted';
+    /**
+     * issue #146：与 push 同口径的终态（全被冲突扣下 ⇒ 预览也是「什么都没得推」，不是错误）；
+     * issue #155：`all-unlanded` = 全被「上一轮没落地」扣下（与待裁决无关，`force` 不解除）；#158 `unlanded-dropped` = 未落地守卫本轮会拒绝（`force` / 隔离沿用轮不拦）。
+     */
+    skipped?: 'all-conflicted' | 'all-unlanded' | 'unlanded-dropped';
+    errorCode?: string;
     message?: string;
 }
 /** 一键 sync 预览结果（preview() 返回；临时 ZIP 由调用方持有并负责清理）。 */
@@ -252,8 +274,6 @@ export interface SyncPreviewResult {
 /** 自动应用执行器（P2b）报告 */
 export interface ApplyReport {
     ok: boolean;
-    /** Nonfatal import failures: durable applied changes are kept, but the baseline is not advanced. */
-    ineffective?: ImportResult['ineffective'];
     /** 实际写入本地的分区 id 列表 */
     applied: string[];
     /** 应用前快照 id（UI 可借此一键回滚）；失败时仍透传以便排查 */
@@ -280,6 +300,13 @@ export interface ApplyReport {
     pluginRemovals?: PluginRemovalReportItem[];
     /** 删过插件 → 必须重启（与安装同语义；导入结果说不用也不能吞） */
     needsRestart?: boolean;
+    /** 本次应用**没有落地**的计划项（issue #154；Importer 报的 + 卸载失败的；空数组 = 明确「没有」） */
+    ineffective?: ImportIneffectiveItem[];
+    /** 引擎**主动跳过**的计划项（issue #154 / D-7；口径见 `projectApplyReport`）。 */
+    skipped?: SkippedApplyItem[];
+    unlandedSections?: SectionId[];
+    /** ADV2-B-1：`state-read-failed` = 读不到 sync-state.json（结构化返回，一次配置写入都没发生）。 */
+    errorCode?: string;
 }
 /** 一条插件卸载结果（实现与 undo 编排见 ./plugin-removal-apply.ts；此处再导出保持既有导入面）。 */
 export type { PluginRemovalReportItem } from './plugin-removal-apply.ts';
@@ -312,14 +339,17 @@ export interface ApplyItemsReport {
      * （路由 / 历史 / 界面）必须靠这个字段才能把「部分成功」讲出来，而不是只报一句「同步完成」。
      * 真机：插件安装失败（warning）排在凭据写入之前，密钥因此没导进来，用户以为成功了。
      */
-    ineffective: {
-        itemId: string;
-        adapter: string;
-        message?: string;
-    }[];
+    ineffective: ImportIneffectiveItem[];
     /** 透传 executeImportPlan 结果 */
     result: ImportResult | null;
     needsRestart?: boolean;
+    /**
+     * 关掉整体回滚（`rollbackOnError:false`）且本轮**真的写了又失败**（需求 2）：`applied` 只含干净落地
+     * 的分区，其余进 `unlandedSections` 并**不推基线**。缺省 undefined = 整体回滚语义（改造前逐字不变）。
+     */
+    partial?: boolean;
+    /** 未落地分区（与 `partial` 同一次结算，只有 partial 时出现；同 ApplyReport.unlandedSections） */
+    unlandedSections?: SectionId[];
 }
 /**
  * 远端快照保留数量上限（**缺省策略**的 keepLast 层）：每次 push 上传成功后对远端裁剪，
@@ -401,6 +431,7 @@ export declare class SyncEngine {
      * false = 明文通道/未知（保持既有明文副本，行为逐字不变）。
      */
     private lastMergedRemoteEncrypted;
+    private lastMergedCredentials?;
     /** 最近一次 merge() 收到的用户路径映射（applyMergePlan 复用；缺省 []） */
     private lastMergedPathMappings;
     /**
@@ -414,15 +445,22 @@ export declare class SyncEngine {
      * 原始值（键级冲突只给键值），而 'useRemote' / 'keepLocal' 必须落**整分区**数据才能进导入计划。
      */
     private lastMergeInputs;
-    /** issue #132：跟随远端删除插件（缺省 false = 既有行为逐字不变） */
+    /** issue #132：跟随远端删除插件（缺省 false） */
     private readonly deletePlugins;
+    private readonly installPlugins;
     /** 本插件自己的包名（永不跟随删除；'' = 不设防） */
     private readonly selfPluginName;
     /** I 项：单轮自动同步作用域内的本地导出缓存（null = 停用，外部手动 API 不走缓存）。 */
     private roundExportCache;
+    /** 最近一次基线记下时用的 sessions 导出参数（AUD-E2）：比对必须同参，否则受限推送后永远「有改动」。 */
+    private baselineSessions;
     /** I 项：在给定单轮缓存作用域内执行 `fn`（自动清理）。 */
     withRoundExportCache<T>(fn: () => Promise<T>, cache?: RoundExportCache): Promise<T>;
-    private exportSectionCached;
+    /**
+     * 分区导出编排（六处接入的唯一入口）：伴随分区白名单、缓存口径、sessions 同源纪律都在
+     * `section-export.ts` 里只有一份实现，引擎这里只把当下环境交出去（每次现取，不吃旧状态）。
+     */
+    private sectionExport;
     constructor(opts: SyncEngineOptions);
     /** 删除计划（预览与执行共用同一份判据；本机清单读不到 → undefined = 本轮不判也不删）。 */
     private pluginRemovalPlan;
@@ -447,6 +485,8 @@ export declare class SyncEngine {
     private candidateAdapters;
     /** 本次显式放行的「可选分区」adapter（空集 = 一个都不放行；顺序跟随 adapters） */
     private optInAdapters;
+    /** 崩溃残留收敛的唯一转调（实现全在 `apply-accounting.ts`；`dryRun` = preview/merge 的零写入路径）。 */
+    private convergeResidue;
     /**
      * push 候选 adapter：缺省 = portable 全量 + 放行的可选分区；显式 sections 只取命中项，非 portable 警告跳过。
      * issue #146 的「扣下」判定一并解完（`push-skip.ts`）⇒ 过滤只有一处，push 与 previewPush 必然同口径。
@@ -477,31 +517,18 @@ export declare class SyncEngine {
     /** 凭据计划项补录（实现下沉至 credential-plan.ts，口径与安全不变量见该模块注释）。 */
     private appendCredentialPlanItems;
     /**
-     * sessions 分区的导出选项（opt-in 分区）：显式勾选清单优先于「最新 N 个」。
-     *
-     * 为什么 include 非空时必须让 limit 失效：adapter 里 restrictUnits（最新 N 个）先于
-     * includeItems 白名单执行 —— 两者叠加得到的是交集，用户要的是他勾中的那些。
-     * 返回值直接展开进 adapter.export 的 options，其余分区恒返回 {}（零变化）。
-     */
-    private sessionExportOptions;
-    /**
      * push：导出 portable 分区 → 组装快照 → 本地散文件副本 → transport.upload → 更新 sync-state。
-     * 单项分区导出失败只告警跳过（§34.17），全部失败才整体失败。
-     * opts.sections：指定仅同步这些分区（高级/自定义模式）；缺省 = 全部 portable 推荐分区。
-     * opts.encrypt/password/includeSecrets：加密快照（含可选密钥导出）。
-     * 安全不变量：includeSecrets ⇒ encrypt（密钥绝不明文进入同步通道）；密码仅内存。
-     *
-     * 前置：**远端已被其它设备推进时默认拒绝写入**（见 assertRemoteNotAdvanced）—— 这一条在导出
-     * 之前执行，因为「本机这一版要不要推」是被远端状态决定的，先别做无谓的导出（plugins 还会 npm pack）。
+     * 单项分区导出失败只告警跳过（§34.17），全部失败才整体失败；includeSecrets ⇒ encrypt（密码仅内存）。
+     * opts：sections = 仅同步这些分区（缺省全部 portable）、encrypt/password/includeSecrets。前置：
+     * **远端已被其它设备推进时默认拒绝写入**（见 assertRemoteNotAdvanced）—— 它在导出之前执行，
+     * 因为「本机这一版要不要推」由远端状态决定，先别做无谓导出（plugins 还会 npm pack）。
      */
     push(opts?: SyncPushOptions): Promise<SyncPushReport>;
     /**
-     * P0-②：push 前只读预览「将推送什么」—— 零写入、零远端变更：
-     *  - 导出目标 portable 分区（与 push 同口径：sections 过滤 + secret 剥离）；
-     *  - 逐分区相对上次基线（sync-state.sections hash）的 changed 标记；
-     *  - 远端现有快照数（list 只读；首次推送 = 0）。
-     * 加密快照（encrypt）时不再比较基线（密文不可比），sections 只带计数。
-     * 任何失败都不写任何内容；预览只是 push 的「确认前说明书」。
+     * P0-②：push 前只读预览「将推送什么」—— 零写入、零远端变更（崩溃残留只判定、不落盘）：
+     *  - 导出目标 portable 分区（与 push 同口径：sections 过滤 + secret 剥离），逐分区标 changed；
+     *  - 远端现有快照数（list 只读；首次推送 = 0）；加密快照不再比基线（密文不可比），只带计数。
+     * 任何失败都不写任何内容；预览只是 push 的「确认前说明书」—— 全扣下时也必须把崩溃成因带出来。
      */
     previewPush(opts?: SyncPushOptions): Promise<SyncPushPreview>;
     /**
@@ -531,9 +558,9 @@ export declare class SyncEngine {
     /** 读取远端保留策略；提供者缺失/抛错 → 缺省策略（保守多留，绝不因读取失败误删）。 */
     private resolveRetentionPolicy;
     /**
-     * pull：拉取远端最新（或指定）快照 → 过滤 portable 分区 → 转临时标准 ZIP →
-     * 复用 Importer 预览流程（analyzeImport/createImportPlan）产出差异报告。
-     * 绝不直接写配置、绝不执行导入；执行由上层按用户确认后走 Importer.executeImportPlan。
+     * pull：拉取远端最新（或指定）快照 → 过滤 portable 分区 → 转临时标准 ZIP → 复用 Importer 预览流程
+     * （analyzeImport/createImportPlan）产出差异报告。绝不直接写配置、绝不执行导入；执行由上层确认后走
+     * executeImportPlan。崩溃残留在这里也收敛（真写），成因并进 message（pull 没有 warnings 通道）。
      */
     pull(opts?: SyncPullOptions): Promise<SyncPullReport>;
     /**
@@ -629,24 +656,21 @@ export declare class SyncEngine {
      */
     preview(opts?: SyncPullOptions): Promise<SyncPreviewResult>;
     /**
-     * 三方合并（不写本地配置、不执行导入）：local = 现场 export，remote = 下载的远端快照，
-     * ancestor = 本地祖先副本；副本缺失 → 退化为两方合并（整分区 conflict 交用户裁决）。
-     * 副作用只有进程内备忘（远端快照 id / sourceHome / 用户映射 / 祖先可用性 / plan / 三方输入），
-     * 供紧随其后的 previewMerge / applyMergePlan / applyMergeResolutions 复用：同一次调用只下载一次远端。
+     * 三方合并（不写本地配置、不执行导入）：local = 现场 export，remote = 下载的远端快照，ancestor = 本地
+     * 祖先副本（缺失 → 两方合并，整分区 conflict 交用户裁决）。副作用只有进程内备忘（远端快照 id /
+     * sourceHome / 用户映射 / 祖先可用性 / plan / 三方输入），供 previewMerge / applyMergePlan /
+     * applyMergeResolutions 复用（同一次调用只下载一次远端）。崩溃残留只做**零写入**判定，成因走 warnings。
      */
     merge(opts?: {
         snapshotId?: string;
         password?: string;
         pathMappings?: PathMapping[];
-    }): Promise<MergePlan>;
+    }): Promise<MergePlanReport>;
     /**
      * 合并预览（只读、零写入）：把 merge() 的三方结果翻成界面可渲染的结构化视图。
-     *
-     * 与 merge() 的关系：**复用**同一次调用（同一实例上只下载一次远端快照、只 export 一次本地），
-     * 不改远端、不写 sync-state、不落祖先副本、不动本机配置。
-     *
-     * 安全：每侧预览文本都先过 redact() 再截断到 2 KiB（敏感值绝不回传浏览器）；原始值对象
-     * （对象 / 数组 / 字节数组）**绝不**上抛给调用方。
+     * **复用**同一次 merge()（同一实例只下载一次远端快照、只 export 一次本地），不改远端、不写
+     * sync-state、不落祖先副本、不动本机配置；崩溃残留成因走 message。每侧预览文本先过 redact()
+     * 再截断到 2 KiB，原始值对象**绝不**上抛给调用方。
      */
     previewMerge(opts?: {
         snapshotId?: string;
@@ -710,16 +734,13 @@ export declare class SyncEngine {
     recordBaseline(snapshotId: string, sections: Partial<Record<SectionId, SectionData>>, nowIso?: string, opts?: RecordBaselineOptions): Promise<void>;
     /**
      * 应用自动应用计划：写本地（走 Importer.executeImportPlan 标准路径；应用前调 backup.createSnapshot 兜底）；
-     * 任一 auto 项失败 → 整体 rollback；成功后 recordBaseline 更新祖先基线。
-     * 返回 ApplyReport；不抛错到调用方（失败返回 ok:false + rolledBack:true）。
-     * 不再写 review-queue（§2.3/§7.4：待审语义改由同步历史 skipped 标记表达）。
-     *
-     * @param opts.snapshotBinding journal 绑定面（审计 P0-23）——由 runJournaled / runExternalIntent 的
-     *   ctx 透传。**自动同步路径必须传**：否则 ctx 里的 recordRollback 到不了引擎，applyMergePlan 内部
-     *   完成的整体回滚会被 executeImportPlan 正常返回，最终被记成 COMMITTED（已回滚却报成功）。
-     * @param opts.remoteSnapshotId 本次应用对应的**远端**快照 id（写进 sync-state.lastSnapshotId，P0-7）。
-     *   缺省 = 同一实例上最近一次 merge() 命中的远端快照（「自动同步 merge → applyMergePlan」的调用形态，
-     *   引擎实例由宿主每次运行新建）；都拿不到则写 ''（远端 id 未知，不冒充远端 id）。
+     * 任一 auto 项失败 → 整体 rollback；成功后 recordBaseline 更新祖先基线。不抛错：失败返回 ok:false +
+     * rolledBack:true；待审语义走同步历史 skipped（不再写 review-queue，§2.3/§7.4）。入口先收敛崩溃残留。
+     * @param opts.snapshotBinding journal 绑定面（审计 P0-23）——由 runJournaled / runExternalIntent 的 ctx
+     *   透传。**自动同步必须传**：否则 ctx 的 recordRollback 到不了引擎，内部整体回滚会被 executeImportPlan
+     *   正常返回、记成 COMMITTED（已回滚却报成功）。
+     * @param opts.remoteSnapshotId 本次应用对应的**远端**快照 id（写进 sync-state.lastSnapshotId，P0-7）；
+     *   缺省 = 本实例最近一次 merge() 命中的远端快照，都拿不到则写 ''（不冒充远端 id）。
      */
     applyMergePlan(apply: SyncApplyPlan, opts?: {
         remoteSnapshotId?: string;
@@ -739,6 +760,7 @@ export declare class SyncEngine {
          * applyMergeResolutions 在**仍有未裁决冲突**时必须传 true：共同基线仍是「本机与远端都认可的上一版」。
          */
         preserveAncestor?: boolean;
+        rollbackOnError?: boolean;
         /**
          * 待裁决冲突记录（基线纪律）：null = 清除（全部裁决完）；缺省 = 不动该字段。
          * 与 recordBaseline 同语义，随本次成功的基线写入**同一次落盘**（原子，不留中间态）。
@@ -753,39 +775,25 @@ export declare class SyncEngine {
     /**
      * applyItems：按用户对差异项的逐项决策执行导入（§3.4/§5.3）。
      *
-     * 与 applyMergePlan 的区别：applyItems 接收「会话级临时 ZIP + 子计划」，
-     * 直接执行（backup.createSnapshot 兜底 → importer.executeImportPlan →
-     * 成功 recordBaseline / 失败 rollback），不构造中间 SyncApplyPlan。
-     *
-     * @param zipPath 会话级临时标准 ZIP（由 sync/sync 生成，包含采纳项的 merged payload）
-     * @param subPlan 子计划（仅含采纳项的 ImportPlan；globalStrategy/pathMappings/needsRestart 沿用会话 plan）
-     * @param opts 执行选项（onItem 进度回调）
-     * @returns ApplyItemsReport（ok/applied/restoreId/rolledBack/warnings/result）
+     * 与 applyMergePlan 的区别：收「会话级临时 ZIP + 子计划」直接执行（快照兜底 → executeImportPlan →
+     * 成功 recordBaseline / 失败 rollback），不构造中间 SyncApplyPlan。**结算与 applyMergePlan 同一个
+     * 实现**（`settleApplyOutcome`）：`rollbackOnError` 缺省 true 时它内部直接转调 `settleLandedSections`，
+     * 因此缺省路径逐字不变；关掉才走分区级部分落地（partial-apply.ts）。
      */
     applyItems(zipPath: string, subPlan: ImportPlan, opts?: {
         onItem?: (info: PlanItemProgress) => void;
         /** Phase 4 生产 journal↔snapshot 绑定（deferred；透传给 Importer.executeImportPlan） */
         snapshotBinding?: TransactionSnapshotContext;
-        /**
-         * issue #38：快照凭据载荷解密出的 `Map<ref, value>`（由 preview() 交给会话保管，
-         * 仅内存）→ 透传为 executeImportPlan 的 decryptedCredentials，credentials adapter
-         * 据此 credentials.set(ref, value) 写回本机。缺省 = 无凭据可写。
-         */
+        /** issue #38：preview() 拆出的 ref→值（**仅内存**）→ 写回本机；缺省 = 无凭据可写 */
         credentials?: Map<string, string>;
-        /**
-         * P0-7：本次应用对应的**远端**快照 id（宿主应从同步会话的 SyncSession.snapshotId 透传）→
-         * sync-state.lastSnapshotId。缺省 ''：远端 id 未知就留空，绝不把本地随机快照 id 冒充成远端 id
-         * （那会让 hasNewRemoteSnapshot() 恒判「远端有新生」，每轮白跑 list + download + merge）。
-         */
+        /** P0-7：远端快照 id → sync-state.lastSnapshotId；'' = 未知（绝不拿本地随机 id 冒充） */
         remoteSnapshotId?: string;
-        /**
-         * issue #107 补漏：远端快照本身是加密快照时，本次基线对应的祖先副本也必须落**密文**。
-         * 提供密码 → 写密文祖先副本（下轮可三方合并）；不提供 → 由调用方传 `suppressAncestor`，
-         * **绝不落明文副本**（明文副本会违反「祖先副本只落密文」，也让加密通道的基线以明文散文件落盘）。
-         */
+        /** issue #107 补漏：加密快照的祖先副本只落**密文**；无密码由调用方传 `suppressAncestor`，绝不落明文 */
         ancestorPassword?: string;
-        /** 加密通道拿不到密码时：不落祖先副本，`ancestorId` 置 ''（下轮退回两方合并，绝不落明文） */
+        /** 加密通道拿不到密码时：不落祖先副本、`ancestorId` 置 ''（下轮退回两方合并） */
         suppressAncestor?: boolean;
+        /** 任一项失败是否整体回滚（缺省 true = 既有行为）。false ⇒ 分区级部分落地：干净落地的分区照常上行，失败项记未落地 */
+        rollbackOnError?: boolean;
     }): Promise<ApplyItemsReport>;
     /** 散文件快照 → 标准导出 ZIP（临时目录，用完即删）：实现下沉至 snapshot-zip.ts */
     private snapshotToZip;

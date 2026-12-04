@@ -3,6 +3,7 @@
  * 仅供 src/ui/*.test.ts 使用，不参与生产构建语义。
  */
 import type { Manifest } from '../schema/types.ts';
+import type { ExecutableEntry, ImportAnalysisPortResult } from '../core/executable-entries.ts';
 import type { ExportReport, ImportAnalysis, ImportDecisions, ImportPlan, ImportResult, PlanItem, RollbackReport, SessionFormatDisposition } from '../core/types.ts';
 import type { ExportPort } from './export-flow.ts';
 import type { ImportPort } from './types.ts';
@@ -41,6 +42,10 @@ export declare class MockImportPort implements ImportPort {
     plan: ImportPlan;
     result: ImportResult;
     analyzeCalls: number;
+    /** 可执行文件清单（analyzeImport 返回 `analysis` + 本清单；默认空） */
+    executableEntries: ExecutableEntry[];
+    /** 分析失败注入（默认 null = 正常返回 analysis）；用于「换包后 analyze 失败」这类分裂态用例 */
+    analyzeError: Error | null;
     planCalls: ImportDecisions[];
     /** 每次 createImportPlan 的附加参数（解密密码 / 会话格式处置；仅内存） */
     planOptsCalls: {
@@ -60,7 +65,7 @@ export declare class MockImportPort implements ImportPort {
         plan?: ImportPlan;
         result?: ImportResult;
     });
-    analyzeImport(): Promise<ImportAnalysis>;
+    analyzeImport(): Promise<ImportAnalysisPortResult>;
     createImportPlan(_zip: string, decisions: ImportDecisions, opts?: {
         decryptPassword?: string;
         sessionFormatDisposition?: SessionFormatDisposition;

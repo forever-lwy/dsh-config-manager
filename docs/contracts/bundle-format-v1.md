@@ -1,5 +1,8 @@
 # DSH Config Manager 配置 Bundle 格式规格（Bundle Format v1）
 
+工作区记录可包含 `projectFiles`。项目 `.dsh/mcp.json` 保存结构和排除清单，`.agents/skills/`、`.dsh/skills/` 中以 `SKILL.md` 标识的 Skill 保存文件内容和执行权限。MCP 的环境变量和请求头字面值、已识别的敏感 URL 或参数，以及 Armory 已保存的 OAuth 记录，只有导出真实密钥时才进入 `security/secrets.enc`。凭据载荷中的可选 `dshConfigManagerMcp` 与 DSH 自有 `refs` 分开存放。
+
+
 > **本文件回答一个问题：第三方在不阅读本仓库源码的前提下，能否实现一个兼容的 exporter / importer。**
 >
 > 读者对象：任何要读写 `.zip` 配置 bundle 的第三方实现者。
@@ -26,7 +29,7 @@
 |---|---|
 | 导出 ZIP 的顶层布局与文件命名 | `src/core/exporter.ts` |
 | `manifest.json` 的字段契约 | `src/schema/manifest.ts:27-44`、`src/schema/manifest.ts:65-123` |
-| 18 个分区的落盘形态与 section version | `src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（`payload.zipPath` / `payload.filePrefix`）、`src/schema/section-registry.ts` 的 `SECTION_DATA_VERSION` |
+| 19 个分区的落盘形态与 section version | `src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（`payload.zipPath` / `payload.filePrefix`）、`src/schema/section-registry.ts` 的 `SECTION_DATA_VERSION` |
 | `integrity/checksums.json` 的格式与校验语义 | `src/utils/hashing.ts:18-52`、`src/core/analyzer.ts:160-205` |
 | `security/secrets.enc` 的二进制布局与加密参数 | `src/security/encryption.ts:43-110` |
 | 整体加密容器 `DCA1` 的字节布局 | `src/security/encryption.ts:35-41`、`src/security/encryption.ts:203-232` |
@@ -82,11 +85,14 @@ bundle 是一个普通 ZIP。**顶层是扁平条目，不写显式目录条目*
 | `agents/presets/**` | 真实文件（递归） | `src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（`agentPresets` 条目） |
 | `custom/agent-instructions/**` | 真实文件 | `src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（`agentInstructions` 条目） |
 | `plugin-files/**` | 真实文件（递归） | `src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（`pluginFiles` 条目） |
-| `sessions/**` | 真实文件（递归） | `src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（`sessions` 条目） |
+| `sessions/**` | 真实文件（递归；会话日志可在导出时重打包，字节不等于源盘，见 §3.6） | `src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（`sessions` 条目） |
 | `self/**` | 真实文件 | `src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（`self` 条目） |
 | `plugin-data/**` | 真实文件（递归） | `src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（`pluginData` 条目） |
 | `plugin-assets/**` | 真实文件（递归） | `src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（`pluginAssets` 条目） |
 | `attachments/**` | 真实文件（递归） | `src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（`attachments` 条目） |
+| `extras/**` | 真实文件（递归；**包内相对路径与 home 相对路径 1:1**，见 §3.2） | `src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（`extras` 条目） |
+| `meta/extras/symlinks.json` | JSON（**包内载体**，不是分区数据；不在任何 `filePrefix` 下） | `src/core/exporter.ts`（`section.metaFiles` → `meta/<sectionId>/<name>`）、`src/schema/coverage-map.ts` 的 `PACKAGE_META_PREFIX` |
+| `meta/extras/excluded.json` | JSON（同上：导出侧被预算剔除的清单） | 同上 |
 
 真实产物的条目集合示例（来自 §0.2 的运行结果，未加密、默认分区）：
 
@@ -132,8 +138,20 @@ manifest.json
 | JSON 嵌套深度 | 64 | `src/utils/json.ts:9` |
 | JSON 单文档字节 | 64 MiB | `src/utils/json.ts:10` |
 | HTTP JSON 请求体 | 4 MiB | `src/routes/kit.ts:120`（超限 `:129` → 400；`POST /execute` 的 plan 也在其中） |
-| HTTP 上传 ZIP | 256 MiB | `src/routes/import.ts:24`，超限 413（`:102-104`） |
+| HTTP 上传 ZIP（上传体硬上限） | 2 GiB | `src/routes/import.ts:37`（`MAX_UPLOAD_BYTES = BUNDLE_MAX_BYTES`），超限 413（`:115`）；请求体经 `writeRequestBodyToFile` 流式落盘，不整读内存 |
 | 市场条目 `config.zip` 字节上限 | 64 MiB（**仅市场通道**，普通导入不受此限） | `src/market/types.ts:30` |
+
+**本插件备份包专用限额（2026-11 起，读侧与写侧同一份）**：GUI 导入/导出、`import` 执行、agent 的 `config_import_plan/apply`、加密凭据解密（`tryDecryptCredentials`）与 CLI 的「解锁/列表加密备份」只对**本插件自己产出的备份包**使用 `BUNDLE_ZIP_LIMITS`（`src/utils/zip.ts`）：`maxSingleBytes` = 2 GiB（单条目）、`maxTotalBytes` = `maxCompressedBytes` = 2 GiB + 64 MiB；`maxEntries`（10000）与 `maxRatio`（200）仍取上表的默认值，**压缩比与条目数两道防爆闸不放宽**。
+
+> **为什么要动 `maxCompressedBytes` 这一条（最容易漏）**：200 MiB 是**压缩数据累计**上限，而 2 GiB 的备份包压后约 1 GiB —— 只抬解压侧会让「导出成功、导入必拒」。三条体积上限都要放大，否则这条路径是单向的。
+>
+> **为什么解压/压缩累计各留 64 MiB 余量**：①解压累计 = payload + manifest/checksums 等元数据，一个 2 GiB 的包必然略超 2 GiB；②deflate 对**不可压缩**数据会膨胀（每 64 KiB 块 5 B + 头）：实测 2 GiB 随机 payload 的单条目包 2 148 139 857 B，比明文多 656 209 B（+0.03%）。把这两道钉成 2 GiB 会让「2 GiB 的包」在 parse 阶段就被自己拒掉。真正限制内存的是单条目闸（2 GiB）与解压累计闸（2 GiB + 64 MiB），膨胀余量不放宽任何一条。
+
+**导入的读取方式（2026-11 P2 起）**：读侧不再把整包读进内存 —— 包字节 > 64 MiB 时只读尾窗 EOCD 与中央目录（`openZipFile`），条目按需流式解压；**声明解压 > 64 MiB 的条目**会落到临时目录（`tmpdir()/dcm-import-<rand>/`，一次导入结束即整体删除），`files[].data` 为空、身份仍按 `contentHash` 比。这条旁路只对声明 `supportsExternalEntries` 的分区开放；当前是文件类分区（`skills` / `attachments` 等）与会话分区（`sessions`，2026-11 P3 起）。会话日志的首帧读取、逐行比对、cwd 读取与写盘都按文件流处理（`readLogHeaderFromFile` / `iterateCanonicalLinesFromFile` / `scanLogFromFile`），不再把整份日志读进内存；**旁路存在但读不出文件内容时一律回落内存字节路径**（老包、内存后端、临时文件被外部清掉），绝不把空 `data` 当内容。若某分区进了旁路而适配器未声明支持，导入直接失败（`import.externalEntryUnsupported`），不会把空内容当文件写入。
+
+> **内存预检口径**：峰值 = `B + min(ΣU, maxTotalBytes) + 3.5 × maxSingle`（B = 包字节，ΣU = 中央目录声明的解压总量，maxSingle = 最大单条目声明解压字节），超过 `os.freemem()` 的 60% 即拒绝并建议分卷。`3.5` 是按三组真机实测拟合的**保守上界**（实测单条目 2 GiB 为 `B + ΣU` 的 2.57×、8×256 MiB 与 2047 MiB 为 1.22×），不是理论值；回归表见 `src/core/bundle-memory.test.ts`。
+
+> **跨版本限制（已知）**：**旧版本（0.13.0 及更早）打开大于 256 MiB 的新包会被拒**——上传体超 256 MiB 先吃 413，即便绕过上传闸，读侧仍会撞 `MAX_FILE_SECTION_BYTES` / `DEFAULT_ZIP_SAFETY_LIMITS`（500/200/100 MiB）而整体拒绝。因此大包只保证在**同版本或更新版本**之间互通；**反向（老包 → 新版本）逐项兼容不变**：老包体积更小，仍落在两套限额之内，行为与改造前一致（验收见 `docs/evidence/sessions-import-export.md`）。需要跨版本搬运时按「分卷导出」处理：拆成多个各自 <256 MiB 的包，旧版本可逐个导入。
 
 超出限额的后果是**抛错并整体拒绝**，不是部分导入（`src/utils/zip.ts` 的 `assertZipEntryCount` 与 `ZipArchive.readEntry`（超限即抛 `ZipSafetyError`）、`src/utils/zip.ts:231-239`）。
 
@@ -334,10 +352,13 @@ crc32(空) = 0
 | `security.encrypted` | `boolean` | 必需 | 是否需要密码才能导入 | 必须是布尔 | `src/schema/manifest.ts` |
 | `security.encryption` | `EncryptionInfo \| null` | 必需（可为 `null`） | 加密参数元数据，见 §4 | 必须是对象或 `null` | `src/schema/manifest.ts` |
 | `foreign` | `ManifestForeignOrigin?` | 可选 | **外部来源迁移的溯源块**（仅由外部来源转换层写入；普通备份没有这个键）。含 `agent` / `locations` / `sourceVersion` / `projects` / `plugins[]` / `skipped[]` / `credentialRefs[]` —— **只放标识与计数，绝不放值**（凭据只有引用名；`skipped` 只有 `{code,count}`） | **绝不 error**：缺失=合法；非对象或内部字段类型不对=仅 **warning**，因此不阻止解析、不拒绝包 | `src/schema/types.ts`（ManifestForeignOrigin）、`src/schema/manifest.ts`（validateForeignOrigin）、`src/foreign/bundle.ts`（source→agent 映射） |
+| `extrasSkipped` | `{path: string, bytes: number, reason: string}[]?` | 可选 | **导出侧被预算剔除的 `extras` 条目清单**（只在非空时写）。`reason` 是机器码：`too-long` / `single-too-large` / `total-too-large` / `too-many-entries` / `ratio-too-high`。供导入侧在报告里点名「哪些文件没进包、为什么」，**不参与写盘决策** | **绝不 error**：缺失=合法（旧包）；非数组 / 行不是对象 / 字段类型不对=仅 **warning**（`path` 恒为 `'extrasSkipped'`，坏字段名以机器码进文案），不阻止解析、不拒绝包 | `src/schema/types.ts:79-83`、`src/schema/manifest.ts:118-152`（`validateExtrasSkipped`）、`src/core/exporter.ts:474-475`、`:545` |
 
 > **`sourceHome` 的语义**：DSH 的基础路径（`$DSH_HOME`）在不同设备上可能不同（`/opt/.../.dsh` vs Windows 盘符形态），而备份里的路径是绝对路径 —— 即使目标机把目录建出来，路径语义仍然错。因此导出时把基础路径随包带走，导入时若不同就**自动重定基**（只对位于导出机 home 之下、且落在段边界的路径生效；相对路径与不相关的绝对路径一律不动）。基础路径是机器身份、本机可精确得知，故比让用户手填自由前缀映射更安全可控；用户映射仍排在其后依次生效，可覆盖本规则。**schema 不声明该字段**：实现对它只做宽容读取（不校验类型），按本节 2.3 的约束强度原则（schema 不得比实现更严），不声明即为正确形态。
 
 > **`foreign` 的语义与「为何不进 schema 的 `properties`」**：它记录**来源溯源**（哪个外部 agent、实际读到哪些位置、扫过哪些项目根、带哪些插件元数据、哪几类内容被跳过、哪些凭据需要在目标机补录），**不参与任何写盘决策** —— 导入侧读它只为展示与事后审计。实现对它**只做 warning 级校验**（缺失合法；非对象或内部字段类型错仅告警、绝不拒绝包），按 §2.3 的约束强度原则，schema 一旦声明 `type: object` 就会在「`foreign` 是字符串」这类畸形输入上与实现**单侧漂移**（schema 拒收、实现接受），故**刻意不声明**（与 `sourceHome` 同款处置）。另外：导入**不回写** manifest，因此该块只存在于包内，不会被目标机沿用或传播。测试固定：`src/schema/manifest-schema.test.ts` 的 `F-01..F-04`（旧包合法 / 传入才写 / 合法通关 / 11 种畸形仅 warning 且 `parseManifest` 不抛）、`src/foreign/bundle-origin.test.ts` 的 `O-01..O-06`（映射逐字一致 / 无 origin 不写该键 / 两包 checksums 逐条相同 / 既有 Importer 可消费 / 假凭据不进 manifest 与 checksums / 真实转换层产物落盘）。
+
+> **`extrasSkipped` 为何同样不进 schema 的 `properties`**：判定规则与 `foreign` 完全一致 —— 缺失合法、畸形只 warning、绝不拒绝包。schema 的原则是「声明即必须与 `validateManifest` 同为拒绝」，把它声明成数组 + `required` 就会在「`extrasSkipped` 是字符串」这类输入上与实现单侧漂移。它只描述**导出侧为什么少带了文件**，导入侧读到它只用于在报告里点名（`ImportGapCode` 的 `extras-skipped`），不产生任何写盘动作。
 
 ### 2.3 未知字段的处理（manifest 层）
 
@@ -357,7 +378,7 @@ crc32(空) = 0
 win32 | darwin | linux | freebsd | openbsd | aix | sunos | android | cygwin | haiku | netbsd | other
 ```
 
-### 2.5 `sections` 的键集合（17 个，恒全量出现）
+### 2.5 `sections` 的键集合（19 个，恒全量出现）
 
 > **分区清单的唯一权威是 `SECTION_REGISTRY`（机器可读）**：`src/schema/section-registry.ts` 的
 > `SECTION_REGISTRY: Record<SectionId, SectionMeta>` 逐分区声明 id / 载荷形态 / 可移植性 / 同步可选 /
@@ -369,11 +390,11 @@ win32 | darwin | linux | freebsd | openbsd | aix | sunos | android | cygwin | ha
 
 `buildSectionFlags` 先为**全部已知分区**置 `false`，再把实际导出的置 `true`（`src/core/exporter.ts`）。所以：
 
-- `sections` 恒包含全部 **18 个键**（= `SECTION_IDS`；`SECTION_IDS.length === 18` 由 `src/schema/manifest-schema.test.ts` 的 S-02 断言），缺一不可：`settings, ui, providers, plugins, mcp, prompts, skills, agentPresets, agentInstructions, workspaces, pluginFiles, credentialsStatus, secrets, sessions, self, pluginData, pluginAssets, attachments`。
-- 这 18 个键要按**两种性质**分开读，否则极易误读为「只写 17 个键」（判据在注册表的 `payload.kind` 上）：
-  - **18 个真实数据分区 id**：上表里的 `settings, ui, providers, plugins, mcp, prompts, skills, agentPresets, agentInstructions, workspaces, pluginFiles, credentialsStatus, sessions, self, pluginData, pluginAssets, attachments`——即注册表中 `payload.kind !== 'none'` 的全部条目，每个都对应一个 adapter / ZIP 目录，可被置 `true` 或 `false`；
+- `sections` 恒包含全部 **19 个键**（= `SECTION_IDS`；`SECTION_IDS.length === 19` 由 `src/schema/manifest-schema.test.ts` 的 S-02 断言），缺一不可：`settings, ui, providers, plugins, mcp, prompts, skills, agentPresets, agentInstructions, workspaces, pluginFiles, credentialsStatus, secrets, sessions, self, pluginData, pluginAssets, attachments, extras`。
+- 这 19 个键要按**两种性质**分开读，否则极易误读为「只写 18 个键」（判据在注册表的 `payload.kind` 上）：
+  - **18 个真实数据分区 id**：上表里的 `settings, ui, providers, plugins, mcp, prompts, skills, agentPresets, agentInstructions, workspaces, pluginFiles, credentialsStatus, sessions, self, pluginData, pluginAssets, attachments, extras`——即注册表中 `payload.kind !== 'none'` 的全部条目，每个都对应一个 adapter / ZIP 目录，可被置 `true` 或 `false`；
   - **1 个状态位 `secrets`**：注册表里**唯一** `payload.kind === 'none'` 的条目——**不是数据分区**，全仓库没有它的 adapter（见 §3.2），因此它在 `sections` 里**恒为 `false`**（`src/core/exporter.ts`）。它出现在表里只为「键集合恒全量」这一条不变量，**不代表 bundle 含凭据**——是否含凭据由 `security.containsSecrets` / `security.encrypted` 承载（见 §4）。
-- **所以第三方 exporter 应当写满 18 个键**（17 个数据分区 + `secrets: false`）：本实现自己的导出端**永远**写满。需要留意校验强度——`validateManifest` 对 `sections` 只检查「值必须是布尔」与「键是否已知（未知键仅 warning）」（`src/schema/manifest.ts:97-104`），**并不强制 17 个键齐全**；但缺键会让接收端把该分区当作「未声明」，因此不建议依赖这种宽松。**取证**：`src/schema/manifest-schema.test.ts` 的 S-02 断言 `sections` 键集合等于 `SECTION_IDS` 且长度为 18（含 `secrets`）。
+- **所以第三方 exporter 应当写满 19 个键**（18 个数据分区 + `secrets: false`）：本实现自己的导出端**永远**写满。需要留意校验强度——`validateManifest` 对 `sections` 只检查「值必须是布尔」与「键是否已知（未知键仅 warning）」（`src/schema/manifest.ts:97-104`），**并不强制 18 个键齐全**；但缺键会让接收端把该分区当作「未声明」，因此不建议依赖这种宽松。**取证**：`src/schema/manifest-schema.test.ts` 的 S-02 断言 `sections` 键集合等于 `SECTION_IDS` 且长度为 19（含 `secrets`）。
 - **未知分区键可以存在**（仅 warning），但本实现的导出端**永不会**产生它们。
 
 > ### ⚠️ G-10：`sections.secrets` 语义澄清（**第三方必读，误读会直接导致安全判断错误**）
@@ -400,7 +421,7 @@ win32 | darwin | linux | freebsd | openbsd | aix | sunos | android | cygwin | ha
 > | 无密码导出 | `false` | `false` | 否 |
 > | 有密码、`includeSecrets=false`（只加密不导密钥） | `true` | `false` | 否（`secrets.enc` 是空占位） |
 > | 有密码、`includeSecrets=true`、凭据文件非空 | `true` | `true` | **是** |
-> | 有密码、`includeSecrets=true`、凭据文件读不到/为空 | `true` | `false` | 否 |
+> | 有密码、`includeSecrets=true`、凭据文件读不到/为空且没有选中的 MCP 私密值 | `true` | `false` | 否 |
 >
 > **一句话**：判断「含秘密」只认 `security.containsSecrets`；判断「要密码」只认 `security.encrypted`。**`sections.secrets` 是一个恒假的占位键，不具备任何安全语义。**（该缺口登记为 §10 G-10。）
 
@@ -467,7 +488,7 @@ win32 | darwin | linux | freebsd | openbsd | aix | sunos | android | cygwin | ha
 
 ---
 
-## 3. 16 个数据分区（+ `secrets`）的语义
+## 3. 18 个数据分区（+ `secrets`）的语义
 
 ### 3.1 两类分区的落盘形态差异（**本规格最容易被误读的一点**）
 
@@ -476,11 +497,16 @@ win32 | darwin | linux | freebsd | openbsd | aix | sunos | android | cygwin | ha
 | ZIP 内形态 | **单个 JSON 文件**，路径见 §1.1 | **真实文件 + 目录前缀**，无独立 JSON 文件 |
 | 内存表示 | 各自的 `XxxSection` 接口 | 统一为 `FilesSection`（`src/schema/types.ts` 的 `interface FilesSection`） |
 | ZIP 内是否落 `FilesSection` JSON | — | **不落**。`src/schema/types.ts` 的 `interface FilesSection`（文件类分区专用；ZIP 内不落此 JSON） 明写「ZIP 内不落此 JSON，见 exporter」；`src/core/exporter.ts` 对文件类分区直接按前缀写真实文件 |
-| `version` 字段在哪 | 在 JSON 文件内 | 在内存对象里（`{version:1, files}`，由 `FileCollectionAdapter` 在导出时构造：`src/adapters/file-collection.ts`）；**ZIP 内不存在**这个 JSON |
-| 导入侧重建 | 读 JSON → `validateSectionData` | 按前缀扫描条目 → 就地构造 `{version:1, files}`（`src/core/analyzer.ts` 的 `extractSections`（按前缀扫描 → `{version: 1, files}`）） |
+| `version` 字段在哪 | 在 JSON 文件内 | 在内存对象里（`{version:1, files}`，由 `FileCollectionAdapter` 在导出时构造：`src/adapters/file-collection.ts`）；**ZIP 内不存在**这个 JSON，因此包内也没有任何字节承载这个 `version` |
+| 导入侧重建 | 读 JSON → `validateSectionData` | 按前缀扫描条目 → 就地构造 `{version:1, files}`（`src/core/analyzer.ts` 的 `extractSections`（按前缀扫描 → `{version: 1, files}`））；重建值**恒为 1**，不读包内版本 —— 包内没有可读的版本 |
 | 空分区 | 导出的 JSON 仍存在（内容为空结构） | 可能**一个条目都没有**（目录不存在即空）；导入侧不报错（`src/market/security.ts:141-150` 明写这是合法状态；§0.2 运行验证：`valid=true` 且零告警） |
 
 `relativePath` 语义：**相对该分区 baseDir**，不是相对 `$DSH_HOME`。归档条目名 = `SECTION_FILE_PREFIXES[section] + relativePath`（`src/core/backup-plan.ts:21-25`）。各分区 baseDir：`skills → skills`、`agentPresets → .agent-presets`、`agentInstructions → ''`（仅 `AGENTS.md` 单文件）、`pluginFiles`/`sessions`/`self → 各自目录`（`src/adapters/skills.ts`、`src/adapters/agent-presets.ts`、`src/adapters/agent-instructions.ts`、`src/adapters/self.ts`）。
+
+> **`extras` 是这条规则的唯一例外（也是它必须用 `meta/` 放载体的原因）**：它的 baseDir 是 `''`，但 `relativePath` **就是 home 相对路径本身**（1:1），归档条目名因此是 `extras/<home 相对路径>`。
+> 这带来一个结构性约束：包内元数据若写成 `extras/symlinks.json`，就会与用户 home 里真实存在的顶层 `symlinks.json` 撞成同名条目（谁覆盖谁取决于读侧去重顺序，两个方向都错）。
+> 所以 `extras` 的载体走 zip 根的 `meta/extras/symlinks.json` 与 `meta/extras/excluded.json`（`src/schema/coverage-map.ts` 的 `PACKAGE_META_PREFIX` + `src/core/exporter.ts:443-447`），
+> 用户的 `symlinks.json` / `excluded.json` 仍是普通单元、照常带走；写侧另有 `isExtrasCarrierRel` 拒绝把载体路径当用户文件写（`src/adapters/extras.ts:744`）。
 
 ### 3.2 分区总表
 
@@ -501,17 +527,26 @@ win32 | darwin | linux | freebsd | openbsd | aix | sunos | android | cygwin | ha
 | 11 | `pluginFiles` | 文件 | `plugin-files/` | 递归真实文件 | 1（内存） | **false** | deviceSpecific |
 | 12 | `credentialsStatus` | JSON | `security/credentials.json` | `{version:1, credentials}` | 1 | true | deviceSpecific |
 | 13 | `secrets` | 二进制 | `security/secrets.enc` | 见 §4 | 由 blob 内 `version` 字节承载（当前 `1`） | 恒 false | — |
-| 14 | `sessions` | 文件 | `sessions/` | 递归真实文件 | 1（内存） | **false** | deviceSpecific |
+| 14 | `sessions` | 文件 | `sessions/` | 递归真实文件（会话日志可在导出时重打包，见 §3.6） | 1（内存） | **false** | deviceSpecific |
 | 15 | `self` | 文件 | `self/` | 白名单配置文件 | 1（内存） | true | portable |
 | 16 | `pluginData` | 文件 | `plugin-data/` | 递归真实文件（**系统主目录**下第三方插件的数据目录；区域见 §3.3.1） | 1（内存） | **false** | deviceSpecific |
 | 17 | `pluginAssets` | 文件 | `plugin-assets/` | 递归真实文件（**系统主目录**下第三方插件的大体积文件） | 1（内存） | **false** | deviceSpecific |
 | 18 | `attachments` | 文件 | `attachments/` | 递归真实文件（**只含被选中会话引用过的**附件对象；孤儿对象不搬，见 §3.3.1） | 1（内存） | **false** | deviceSpecific |
+| 19 | `extras` | 文件 | `extras/` | 递归真实文件（**home 下未被任何其它分区认领的顶层条目**；`relativePath` 与 home 相对路径 1:1） | 1（内存） | **false** | deviceSpecific |
 
-> **计数说明（必须读，否则会数错）**：`SectionId` 共 **18** 个（`src/schema/types.ts:18-24`）。其中：
+> **第 19 行（`extras`）的契约要点**：
+> - **`applyOrder` 末位**：它只收「别的分区都不认领」的条目，必须排在所有分区之后扫描（`src/schema/section-registry.ts` 的 `extras` 条目：`applyOrder: 19`、`payload: {kind:'files', filePrefix:'extras/'}`、`syncOptIn:'off'`、`defaultIncluded:false`）。
+> - **收录面是排除法**：顶层条目不在其它分区的静态根 / `profiles` / `node_modules` 等结构性噪声里，且不是凭据形态（`isSensitiveHomeRel`）、通过严格路径规则，才归本分区（`src/adapters/extras.ts:71`）。
+> - **链接不进包**：符号链接与 junction 只记 `{path, target}` 进 `meta/extras/symlinks.json`，内容绝不复制（`src/adapters/extras.ts:203-232`）。
+> - **预算剔除必须可见**：单元原子剔除（一个顶层条目内任一文件超限则整块不带），逐条记进 `meta/extras/excluded.json` 并合并进 `manifest.extrasSkipped`（`src/core/exporter.ts:474-475`、`:545`）。
+> - **导入侧缺省不覆盖**：目标已存在、内容不同且未裁决时不写（`sameContent` 跳过 / `existingTargetSkipped` 告警）；**危险目标（启动关键文件、可执行面、带 `scripts` 的插件清单）恢复逐项决策**（2026-11-28 起）：本机没有即 `Create`（没有第二条边可选，不需要决策），本机已有且不同即 `Conflict` + `severity:'error'`（描述点名「影响启动或会被执行」），决策页把它单独成组固定最后、逐项选边或点整批；写侧只认**逐项 `useImported`**（`conflict.resolution`），全局 `strategy:'replace'` / 计划项 `kind:'Update'` 一律不算许可，命中时回 `core.extras.needsConfirm` 且不写；敏感文件名任何决议都不写（`src/adapters/extras.ts` 的 `analyzeImport` 危险目标分支、`applyItem` ③/④ 与 `overwriteRequested`）。
+
+> **计数说明（必须读，否则会数错）**：`SectionId` 共 **19** 个（`src/schema/types.ts`）。其中：
 > - `secrets` **没有 adapter**、没有 JSON 载荷、不参与 adapter 循环，其产物由 exporter 直接写（`src/core/exporter.ts`）。
 > - `sessions` 与 `attachments` 的 adapter 仅在 `includeSessions: true` 时挂载，且 `attachments` **必须排在 `sessions` 之后**（它的收集面由「本次选中的会话」决定，顺序反了会静默当成全量）（`src/adapters/index.ts`）。
+> - `extras` 的 adapter **无条件挂载且必须排在数组最后**：它只收「其它分区都不认领」的条目，扫描顺序就是 `createAdapters()` 的数组顺序，排在前面会让归属判定与收集顺序互相打脸（`src/adapters/index.ts`）。
 >
-> 因此仓库文档里「15 adapter」指的是：`createAdapters()` 在 `includeSessions` 缺省（false）+ `selfDir !== ''` 时的实际挂载数 = settings / ui / providers / plugins / mcp / prompts / skills / agentPresets / agentInstructions / workspaces / credentialsStatus / pluginFiles / self / pluginData / pluginAssets = **15**（`src/adapters/index.ts`）。`sessions` 与 `secrets` 都不在这 15 之内，但都在 §2.5 的 `sections` 键集合里（`pluginData` 与 `pluginAssets` 是同一个 adapter 类的两个实例）。
+> 因此仓库文档里「16 adapter」指的是：`createAdapters()` 在 `includeSessions` 缺省（false）+ `selfDir !== ''` 时的实际挂载数 = settings / ui / providers / plugins / mcp / prompts / skills / agentPresets / agentInstructions / workspaces / credentialsStatus / pluginFiles / self / pluginData / pluginAssets / extras = **16**（`src/adapters/index.ts`）。`sessions`、`attachments` 与 `secrets` 都不在这 16 之内（前两者只在 `includeSessions: true` 时挂载），但都在 §2.5 的 `sections` 键集合里（`pluginData` 与 `pluginAssets` 是同一个 adapter 类的两个实例）。
 
 取证（表内各列）：`src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（`payload.zipPath` / `payload.filePrefix`，即路径与前缀）、`src/adapters/index.ts:52-74`（挂载）、各 adapter 的 `defaultIncluded`/`portability` 字段（`src/adapters/*.ts`，例如 `src/adapters/plugins.ts`、`src/adapters/mcp.ts`、`src/adapters/credentials.ts`、`src/adapters/workspaces.ts`）。
 
@@ -540,13 +575,15 @@ win32 | darwin | linux | freebsd | openbsd | aix | sunos | android | cygwin | ha
 
 **所有分区**（除文件类在 ZIP 内无 JSON 的情形）都要求 `version === 1`（`src/schema/versions.ts` 的 `sectionDataVersionIssue`（`version === 1` 判定））。但**校验强度按「低于 / 等于 / 高于 1」三档不同**，这一点极易误读：
 
+> 先说清适用范围：**文件类分区在包内没有 `version` 载体**（上一节：`version` 只存在于导出/导入两侧的内存对象里，值恒为 `1`），所以「读到更高版本」「版本缺失」这两种情形对它们**不可能发生**，下面这张三档表只对 **JSON 类分区**生效。
+
 | 载荷 `version` | 当前行为 | 取证 / 实测 |
 |---|---|---|
 | `=== 1` | 正常读取 | `src/schema/versions.ts` 的 `sectionDataVersionIssue` |
 | `> 1`（如 `2`） | **跳过该分区**（不读入、不产生计划项），记一条 warning：`分区 settings 的数据版本 2 高于本版本支持的 1（已跳过该分区）`；**整个 bundle 仍可导入**（`valid=true`），其余分区照常 | `src/core/analyzer.ts` 的 `extractSections`（`import.unsupportedSectionVersion` → 跳过该分区；判据 `typeof rawVersion === 'number' && rawVersion > 1` → `unsupportedVersions.push` + `warnings.push` + `continue`）；**§3.3.3 实测** |
 | `< 1`、非数字、缺失 | **error → 整个 bundle 无法导入**：`分区 settings 数据无效: 分区 settings 的 version 必须为 1（收到 {v}）` | `src/schema/versions.ts` 的 `sectionDataVersionIssue`（`version === 1` 判定）、`src/core/analyzer.ts` 的 `extractSections`（`validateSectionData` 失败 → 抛错中断）；§0.2 运行验证 |
 
-> ⚠️ **这是一个真实的不对称**：**过高**的分区版本被优雅跳过（前向兼容），**过低/缺失**的分区版本反而让整个 bundle 硬失败。第三方 exporter 必须写 `version: 1`；第三方 importer 若照抄「任何 `version != 1` 都硬失败」，会在「更高版本的分区」上比本实现**更严格**（拒绝整个 bundle，而本实现只跳过该分区）。
+> ⚠️ **这是一个真实的不对称**：**过高**的分区版本被优雅跳过（前向兼容），**过低/缺失**的分区版本反而让整个 bundle 硬失败。第三方 exporter 必须写 `version: 1`；第三方 importer 若照抄「任何 `version != 1` 都硬失败」，会在「更高版本的分区」上比本实现**更严格**（拒绝整个 bundle，而本实现只跳过该分区）。**文件类分区连 `version` 都不在包内**（§3.1），这套不对称对它们没有适用对象：它们既不参与「过高跳过」，也不会因为「缺失」硬失败。
 
 #### 3.3.1 文件类分区条目名的归一化规则（**S-2：本规格此前缺失的一节**）
 
@@ -564,7 +601,7 @@ win32 | darwin | linux | freebsd | openbsd | aix | sunos | android | cygwin | ha
 | 归档条目名（全部分区统一） | `name = SECTION_FILE_PREFIXES[sectionId] + relativePath` —— **纯字符串拼接，无归一化、无 `path.join`、无去重** | `src/core/exporter.ts` |
 | CLI 离线备份路径 | 同一公式，但**先过 `isPathSafe(zipName)`**，不安全则跳过该条目并计入 `excludedCount`（写侧唯一做条目名校验的地方） | `src/core/backup-plan.ts` 的 `collectBackupEntries`（`isPathSafe` 闸） |
 
-`SECTION_FILE_PREFIXES` 全部以 `/` 结尾：`custom/skills/`、`agents/presets/`、`custom/agent-instructions/`、`plugin-files/`、`sessions/`、`self/`、`attachments/`（`src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（各文件类条目的 `payload.filePrefix`））。
+`SECTION_FILE_PREFIXES` 全部以 `/` 结尾：`custom/skills/`、`agents/presets/`、`custom/agent-instructions/`、`plugin-files/`、`sessions/`、`self/`、`plugin-data/`、`plugin-assets/`、`attachments/`、`extras/`（`src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（各文件类条目的 `payload.filePrefix`））。
 
 > **`skills` 的第二种来源（issue #71 起）**：技能不一定落在 `$DSH_HOME/skills` 目录里——外壳的技能来自宿主技能服务（`@deepseek-ai/dsh-skill` 注册表，服务名 `skills`），本机实例即 `$DSH_HOME/skills` 目录**不存在**而技能来自 profile 的 bundle 插件。导出侧因此把服务里的技能**虚拟**成 `<name>/SKILL.md`，同样按 `custom/skills/<name>/SKILL.md` 落归档（`relativePath = <name>/SKILL.md`，即上面这条裁剪规则的结果）；**同名相对路径以磁盘原文优先**（服务只补磁盘没有的）。第三方 importer 不需要知道来源：ZIP 里就是普通文件条目，照 §3.3.1 B 的规则还原即可。
 
@@ -730,6 +767,18 @@ THROW 备份 schema v2（高于当前 1，需升级插件），无法导入（�
 **实现者注意（issue #35）**：`pnpmWorkspace` 与 `patchFiles` 必须**同进同出**。若只搬运 `pnpmWorkspace` 文本而目标机没有对应 patch 文件，目标机 pnpm 会拒绝**一切** `add`（`Failed to read patch file ... (os error 2)`）。本实现的导入端在写入 `pnpmWorkspace` 前，会剔除目标机无法满足的 `patchedDependencies` 条目（并在计划里给出 Warning 项），再写配置。
 
 > 这属于**市场通道的产品决策**，不是 bundle 格式本身的限制。第三方 exporter 若目标是市场分发，必须遵守；若只做本地备份/迁移，不需要。
+
+### 3.6 会话日志的字节形态（导出侧重打包，`data` 不保证等于源盘）
+
+前提：DSH 的会话日志是 zstd 多帧容器（`session.*.jsonl.zstd`），首帧是 header 行，之后每帧是以 `0x0A` 结尾的记录批次。DSH 读标题只读前缀 1 MiB，`assertZstdHeaderFrame` 只认首帧逐字节相同。
+
+本实现在**用户手点的导出**上做重打包（`compressSessions`，缺省关闭）：首帧逐字节原样搬运，其余帧按明文 4 MiB 切块后以 zstd level 9 + checksum 重编码。因此第三方实现者必须知道三条：
+
+1. **`contentHash` 的口径 = 包内 `data` 的 sha256**，不是源盘文件的 sha256。导入侧判「已一致」时也比包内字节的哈希（`src/adapters/file-collection.ts` 的 `analyzeImport`），所以两个实现只要都按「包内字节」算，结论一致。
+2. **`data` 不保证是源盘的逐帧原始分解**：帧数、每帧字节边界、压缩级别都可能不同；只有「首帧逐字节相同」与「解帧拼接后的明文逐字节相同」两条被保证。第三方**不得**假设帧数或帧边界与源盘一致（例如「一帧 = 一条事件」这类推断）。
+3. **老版本导入这样的包会判 Conflict**：字节不同 ⇒ 哈希不同 ⇒ 判「冲突」而不是「已一致」。本版起，「`identical` 且两侧都没有单边领先」的 `sessions` 冲突项改判为 `Skip`（不写入、展示 info 文案），所以导入结果与重打包前等价。第三方若用别的判等口径（例如直接比字节），会把这种包报成冲突。
+
+降级：任何一条不满足（非 zstd / 尾帧被截断 / 首帧非单行 / 解帧失败 / 单文件 ≥512 MiB / 单文件累计明文 >512 MiB / 记录边界不成立 / 标题窗口装不下 / 压不动 / round-trip 不等）都**原样搬运**该文件，并在导出 `warnings` 里记一条可读原因；导出绝不因此中断，也绝不截断日志。判据与实测见 `docs/evidence/sessions-import-export.md`。
 
 ---
 
@@ -1112,7 +1161,7 @@ unsupportedSections= ["keybindings"]                                        ← 
 | `workspaces` | ✅ **是**（条目级未知字段原样落到目标记录） | `applyItem` 直接把 `data.workspaces.find(...)` 的**整个记录对象**交给 `ctx.target.workspace.writeRecord(rec)`，无字段过滤 | `src/adapters/workspaces.ts:67-77` |
 | `credentialsStatus` | ❌ 否（**该分区根本不写条目字段**） | `analyzeImport` 恒返回 `[]`；`applyItem` 只做 `credentials.set(ref, value)`，`value` 来自 `secretInputs` / `decryptedCredentials`，**从不读分区载荷里的条目字段** | `src/adapters/credentials.ts:105-118`、`src/core/analyzer.ts` 的 `executeImportPlan`（凭据写入路径；`ensureMissingSecrets` 只读 `ref` 与 `configured`） |
 | `plugins.patch[].raw` | ✅ **是**（原样写回） | `applyPatchChanges(resolveWriteLayer(pl.file, ctx.target.profile), [{ lineId: ref, raw: pl.raw, action }])`，不做字段过滤。**唯一例外是脱敏剥空的叶子**：命中 `redactedPaths`（旧包缺省则按「导入为空 + 本机非空」保守判定）且本机同叶子非空的，写回守卫保留本机值并出 warning，见 §3.4 | `src/adapters/plugins.ts:661-664`、`src/core/patch-secret-guard.ts` |
-| 文件类 9 个（`skills` / `agentPresets` / `agentInstructions` / `pluginFiles` / `sessions` / `self` / `pluginData` / `pluginAssets` / `attachments`） | ⛔ **不适用**（无 JSON 载荷可注入） | ZIP 内没有这些分区的 JSON 文件；导入侧按前缀扫描真实条目**就地重建** `{version:1, files}`，任何「注入到 JSON 里的未知字段」根本没有承载位置 | `src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（各文件类条目的 `payload.filePrefix`）、`src/core/analyzer.ts` 的 `extractSections`（文件类分区就地重建 `{version: 1, files}`）、`src/core/exporter.ts` |
+| 文件类 9 个（`skills` / `agentPresets` / `agentInstructions` / `pluginFiles` / `sessions` / `self` / `pluginData` / `pluginAssets` / `attachments`） | ⛔ **不适用**（无 JSON 载荷可注入） | ZIP 内没有这些分区的 JSON 文件；导入侧按前缀扫描真实条目**就地重建** `{version:1, files}`（`version` 同样不在包内，由接收侧给出），任何「注入到 JSON 里的未知字段」根本没有承载位置 | `src/schema/section-registry.ts` 的 `SECTION_REGISTRY`（各文件类条目的 `payload.filePrefix`）、`src/core/analyzer.ts` 的 `extractSections`（文件类分区就地重建 `{version: 1, files}`）、`src/core/exporter.ts` |
 
 **§7.3 实测命令与输出（S-3，可复现）**
 
@@ -1202,7 +1251,7 @@ errors   = []
 | **表缺失或为空** → 整段完整性逻辑跳过，改为产出**独立告警** `import.checksumsMissing`（`备份未提供完整性校验表，全部条目未被校验`） | `src/core/analyzer.ts` 的 `loadBundle`（表缺失/为空 → `import.checksumsMissing`）；一致性测试 `INT-02` / `INT-03`（`tests/conformance/roundtrip.test.ts:945-1006`） |
 | 目录条目（尾随 `/`）被排除在「多余条目」判定之外 | `src/core/analyzer.ts` 的 `loadBundle`（`!name.endsWith('/')` 排除目录条目） |
 | **自检路径**（`backup-verify`）也会把它列为 warning（不是 error） | `src/core/backup-verify.ts:265-272` |
-| 只有扩展名命中可执行黑名单时才产生一条 warning | `src/core/analyzer.ts` 的 `loadBundle`（`EXECUTABLE_EXTENSIONS` 扫描 → `import.executableWarning`）、`src/core/analyzer.ts` 的 `EXECUTABLE_EXTENSIONS` 扫描（见 `loadBundle`） |
+| ~~只有扩展名命中可执行黑名单时才产生一条 warning~~ → **2026-11（T2）起不再进 `warnings`**：命中仍被识别，但改为**结构化字段** `executableEntries: { section, path }[]`（界面默认折叠、按分区分组；`import.executableWarning` 键保留但不再产出） | `src/core/executable-entries.ts`（扩展名表 + 分区归属的**单一来源**，解压侧 `src/security/zip-security.ts` 同源）、`src/core/analyzer.ts` 的 `buildAnalysis` / `executeImportPlan` |
 
 即：**checksums 的校验方向是单向的**（保证表内条目未被篡改，`src/utils/hashing.ts:42-51`）——当前工作区**额外**做了一次反向「未登记条目」计数告警，但**不把它变成 error**，也**不拒绝**这类条目。第三方不应假定「ZIP 内没有多余内容」是被保证的。
 
@@ -1255,9 +1304,9 @@ errors   = []
 | 轴 | 字段 | 判定点 | 迁移能力 |
 |---|---|---|---|
 | bundle schema | `manifest.schemaVersion` | `src/core/analyzer.ts` 的 `loadBundle`（`isSupported` 判定） | **有**迁移链（`migrateToCurrent`） |
-| 分区载荷 | 每个分区 JSON 的 `version` | `src/schema/versions.ts` 的 `sectionDataVersionIssue`（`version === 1` 判定，精确 `=== 1`） | **没有**迁移链，直接 error |
+| 分区载荷 | 每个 **JSON 类**分区的 `version`（文件类分区在包内没有这个字段） | `src/schema/versions.ts` 的 `sectionDataVersionIssue`（`version === 1` 判定，精确 `=== 1`） | **没有**迁移链，直接 error |
 
-> ⚠️ 这意味着：未来若要演进**某个分区**的结构，实现者只有两条路——(a) 提升 `manifest.schemaVersion` 并在迁移步骤里改写该分区 JSON；或 (b) 保持 `version: 1` 并**只新增可选字段**（向后兼容的加法演进）。**推荐 (b)**：它是当前唯一被证明可用的路径。
+> ⚠️ 这意味着：未来若要演进**某个分区**的结构，实现者只有两条路——(a) 提升 `manifest.schemaVersion` 并在迁移步骤里改写该分区 JSON；或 (b) 保持 `version: 1` 并**只新增可选字段**（向后兼容的加法演进）。**推荐 (b)**：它是当前唯一被证明可用的路径。**文件类分区**没有包内 `version` 可演进（§3.1）：它们的「结构」就是文件与条目名，演进只能走 (a)，或只新增文件/条目而不改变既有条目的含义。
 >
 > **(a) 的当前工作区状态（勿沿用旧表述）**：迁移链**已经接入导入路径**——`analyzer.loadBundle` 在 `needsMigration(manifest.schemaVersion)` 为真时调用 `runSchemaMigration`（`src/core/analyzer.ts` 的 `needsMigration` 守卫分支（调用 `runSchemaMigration`），实现见 `src/core/analyzer.ts` 的 `runSchemaMigration`），迁移结果重新过 `validateManifest` 后才作为后续 manifest 使用。因此「迁移链只作用于文档、导入路径从不调用 `migrateToCurrent`」**不再成立**（该表述对应基线 `0.1.59`，见 §10 G-06 的「基线」列）。但**当前 `MIN_SUPPORTED_SCHEMA_VERSION = CURRENT_SCHEMA_VERSION = 1`**，`needsMigration` 恒假，所以这条路径在真实导入中**结构上仍不可达**（§10 G-07 仍成立）：接线已就绪，只是还没有可迁移的版本区间。
 

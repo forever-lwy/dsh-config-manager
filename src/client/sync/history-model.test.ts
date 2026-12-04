@@ -271,7 +271,20 @@ test('client-F1 源码守卫：标签函数体不得含中文字面量；跳过�
   assert.ok(mapStart >= 0, 'skipReasonKey 必须存在（守卫需同步更新）');
   const mapEnd = src.indexOf('\n}', mapStart);
   const mapBody = src.slice(mapStart, mapEnd < 0 ? src.length : mapEnd);
-  for (const key of ['history.autosyncReasonConflict', 'history.autosyncReasonNoRemote', 'history.autosyncReasonNotConfigured', 'history.autosyncReasonNetwork']) {
+  for (const key of [
+    'history.autosyncReasonConflict',
+    'history.autosyncReasonNoRemote',
+    'history.autosyncReasonNotConfigured',
+    'history.autosyncReasonNetwork',
+    // 审计 AUD-D1-4：零推送两档也必须是字典键（此前守卫只钉四档，删掉新码仍绿）
+    'history.autosyncReasonAllConflicted',
+    'history.autosyncReasonAllUnlanded',
+    // 审计 AC2-5：宿主已写 skipReason:'unlanded'（本轮有分区没落地），此前无映射 ⇒ 界面渲染「未知」
+    'history.autosyncReasonUnlanded',
+    // FC-1：`disabled` / `running` 无映射时 toast 落到「未知」、历史行露裸码
+    'history.autosyncReasonDisabled',
+    'history.autosyncReasonRunning',
+  ]) {
     assert.ok(mapBody.includes("'" + key + "'"), 'skipReasonKey 必须映射字典键 ' + key);
   }
   const reasonStart = src.indexOf('export function describeSkipReason');
@@ -296,6 +309,14 @@ test('issue #79：skipReasonKey —— 新旧码都映射到字典键，未知�
   assert.equal(skipReasonKey('mutation-safe-mode'), 'history.autosyncReasonSafeMode');
   // issue #136：下行告警 ≠ 冲突 —— 两类降级各说各的，不能共用「冲突」文案
   assert.equal(skipReasonKey('warning'), 'history.autosyncReasonWarning');
+  // 零推送两档（146 / 152）：同样一个分区没推，但成因与处置方向相反，不得共用一档文案
+  assert.equal(skipReasonKey('all-conflicted'), 'history.autosyncReasonAllConflicted');
+  assert.equal(skipReasonKey('all-unlanded'), 'history.autosyncReasonAllUnlanded');
+  // 审计 AC2-5：本轮有分区没落地（宿主 `scheduler` 写的 skipReason:'unlanded'）—— 与上一轮遗留不是同一档
+  assert.equal(skipReasonKey('unlanded'), 'history.autosyncReasonUnlanded');
+  // FC-1：宿主 `autosync-scheduler.ts:733/736` 真回传的两类 —— 未落地重试最常见的落点正是 `disabled`
+  assert.equal(skipReasonKey('disabled'), 'history.autosyncReasonDisabled');
+  assert.equal(skipReasonKey('running'), 'history.autosyncReasonRunning');
   assert.equal(skipReasonKey('future-code-from-newer-host'), null, '未知码不猜');
   assert.equal(skipReasonKey(undefined), null);
 });

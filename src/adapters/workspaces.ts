@@ -1,3 +1,4 @@
+import { PROJECT_FILES_LIMIT, desiredProjectFile, projectFileId, validProjectFile } from '../core/workspace-project-files.ts';
 /**
  * workspaces 分区 adapter（设计 §3.3/§11）：
  * 数据源 = ~/.dsh/storages/workspace.json 的 tables.workspaces（经 ctx.workspace 门面）。
@@ -94,13 +95,20 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
     // Phase 1 条目级选择：单元 = 一条工作区记录（id 与导入侧 `workspace:<id>` 一致）
     const allow = options.includeItems?.['workspaces'];
     const kept = allow === undefined ? records : records.filter((r) => allow.includes('workspace:' + r.id));
+    const budget = { remaining: PROJECT_FILES_LIMIT, files: 0 };
+    const exported: WorkspaceRecord[] = [];
+    for (const rec of kept) {
+      const files = ctx.projectFiles && (!options.only || options.only.includes('workspaces'))
+        ? await ctx.projectFiles.collect(rec, options, budget) : [];
+      exported.push(files.length ? { ...rec, projectFiles: files } : rec);
+    }
     const archived = await readSessionIdSet(ctx, kept, 'archive');
     const pinned = await readSessionIdSet(ctx, kept, 'pin');
     return {
       sectionId: 'workspaces',
       data: {
         version: 1,
-        workspaces: kept,
+        workspaces: exported,
         // 宿主没有归档/置顶能力 ⇒ 不带字段（「读不到」与「确实为空」必须分开）
         ...(archived.ids === undefined ? {} : { archivedSessionIds: archived.ids }),
         ...(pinned.ids === undefined ? {} : { pinnedSessionIds: pinned.ids }),
@@ -117,7 +125,8 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
       id: `workspace:${rec.id}`,
       label: rec.title !== undefined && rec.title !== '' ? rec.title : rec.id,
       detail: rec.path,
-      sizeBytes: 0,
+      sizeBytes: (rec.projectFiles ?? []).reduce((size, file) => size +
+        (file.base64 === undefined ? Buffer.byteLength(JSON.stringify(file.mcp)) : Buffer.byteLength(file.base64, 'base64')), 0),
       // issue #45：把「本工作区拥有的会话 id」带给选择器（会话↔工作区联动勾选）
       ...(rec.sessionIds.length > 0 ? { sessionIds: rec.sessionIds } : {}),
       // issue #45 第二判据：sessionIds 覆盖不到的会话靠「cwd 目录键相同」认领（与 DSH 的显示分组同口径）
@@ -132,7 +141,7 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
     // 派生 id）必须先**归并**再规划。否则会产出同 id 的两条 Create（用户一次决策命中两条，
     // 逐条决策语义错乱），且 applyItem 按 id 只能取到第一条 → 第二条记录的 path/title/sessionIds
     // 静默消失。归并口径与上游内核一致：sessionIds 取并集（按裸键去重），path/title 取先到者。
-    for (const { rec, duplicateCount } of mergeWorkspaceRecordsById(data.workspaces)) {
+    for (const { rec: { projectFiles: _files, ...rec }, duplicateCount } of mergeWorkspaceRecordsById(data.workspaces)) {
       const id = `workspace:${rec.id}`;
       /** issue #45：本工作区拥有的会话 id 随计划项带上（导入选择器据此联动勾选会话） */
       const ownedSessions = {
@@ -186,6 +195,20 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
   async applyItem(item: PlanItem, ctx: ImportContext): Promise<ApplyResult> {
     // PathMapping 项：数据已由 PathMapper 应用到 sections，无需额外写入
     if (item.kind === 'PathMapping') return { ok: true };
+    if (item.target?.workspacePath !== undefined) {
+      const { workspacePath, ref } = item.target;
+      const data = ctx.sections.get('workspaces') as WorkspacesSection | undefined;
+      const record = data?.workspaces.find(rec => projectFileId(rec.id, ref) === item.id);
+      const file = record?.projectFiles?.find(f => f.path === ref);
+      const local = (await ctx.target.workspace.listRecords()).find(rec => rec.id === record?.id || normalizePath(rec.path) === normalizePath(record?.path ?? ''));
+      if (!record || !validProjectFile(file) || !ctx.target.projectFiles || !local || normalizePath(local.path) !== normalizePath(workspacePath)) {
+        return { ok: false, message: ctx.msg('adapter.workspaceFileUnavailable', { path: ref }) };
+      }
+      const current = await ctx.target.projectFiles.read(workspacePath, ref);
+      const desired = desiredProjectFile(record, file, current, ctx.decryptedCredentials);
+      await ctx.target.projectFiles.write(workspacePath, ref, desired.bytes, desired.mode);
+      return { ok: true };
+    }
     const ref = item.target?.ref;
     if (!ref) return { ok: false, message: ctx.msg('adapter.missingTargetRef') };
     const data = ctx.sections.get('workspaces') as WorkspacesSection | undefined;
@@ -220,7 +243,9 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
       }
     }
     try {
-      await ctx.target.workspace.writeRecord(rec);
+      const { projectFiles: _files, ...metadata } = rec;
+      const local = item.target?.recordPath && (await ctx.target.workspace.listRecords()).find(r => normalizePath(r.path) === normalizePath(metadata.path));
+      await ctx.target.workspace.writeRecord(local ? { ...metadata, id: local.id } : metadata);
     } catch (err) {
       // 目标端无法写入（如路径 realpath 失败/目录不存在）→ 非致命警告（§34.17），
       // 不触发整体回滚——否则一个失效路径会拖垮已成功导入的其余配置。
@@ -284,6 +309,10 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
         issues.push({ path: 'workspaces', message: msg('adapter.validate.array', { subject: 'workspaces' }), severity: 'error' });
       } else {
         for (const w of section.workspaces as WorkspaceRecord[]) {
+          if (w?.projectFiles !== undefined && (!Array.isArray(w.projectFiles) || w.projectFiles.length > 10000
+            || !w.projectFiles.every(validProjectFile) || new Set(w.projectFiles.map(file => file.path)).size !== w.projectFiles.length)) {
+            issues.push({ path: 'workspaces.projectFiles', message: msg('adapter.workspaceFileUnavailable', { path: String(w.id) }), severity: 'error' });
+          }
           if (w === null || typeof w !== 'object' || typeof w.id !== 'string' || typeof w.path !== 'string') {
             issues.push({ path: 'workspaces[]', message: msg('adapter.validate.workspaceIdentity'), severity: 'error' });
             continue;

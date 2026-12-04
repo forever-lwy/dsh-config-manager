@@ -11,6 +11,9 @@ export { snapshotFileDiff, summarizeRestoreChanges, SNAPSHOT_DIFF_LIMITS, type R
 export { computeCompatibility, describeCompatibility, describeSchemaStatus, validateSections, } from './validator.ts';
 export { ImportNotConfirmedError, ImportFailedError, } from './types.ts';
 export type * from './types.ts';
+export { parseAuditReport, type AuditReport, type AuditSectionCoverage, type ParseAuditReportResult, } from '../schema/audit-report.ts';
+export type { CoverageBucket, CoverageEntry, SkipCode, } from '../schema/coverage-map.ts';
+export { runCoverageAudit, AUDIT_LIMITS, emptyBuckets, emptySections, type AuditClock, type AuditFs, type AuditLimits, } from './coverage-audit.ts';
 export { applyPathMapping, type PathMappingRule } from './path-mapping.ts';
 export { planSessionRepair, sessionRepairNeedsAttention, type SessionRepairAction, type SessionRepairActionKind, type SessionRepairOptions, type SessionRepairPlan, type SessionRepairReason, type SessionRepairSummary, type RepairSessionInput, } from './session-repair.ts';
 export { MigrationStore, sanitizeEntry, queryHistory, summarizeHistory, renderExport, parseHistoryQuery, isValidMigrationKind, redactHistoryText, makeHistoryFilename, isHistoryBasename, MIGRATION_HISTORY_DIR, DEFAULT_MIGRATION_RETENTION, MIGRATION_HISTORY_SCHEMA_VERSION, HISTORY_RETENTION_MIN, HISTORY_RETENTION_MAX, isValidHistoryRetention, resolveHistoryRetention, type MigrationKind, type MigrationResult, type MigrationHistoryEntry, type StoredMigrationHistoryEntry, type MigrationQuery, type MigrationHistoryStats, type ExportFormat, type ReadMigrationResult, type AppendResult, type MigrationIo, type MigrationStoreOptions, type MigrationSource, } from './migration-history.ts';

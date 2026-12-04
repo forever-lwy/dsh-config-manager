@@ -2,7 +2,7 @@
 
 这里记的是**当前架构下做不到**或**做了会出事故**的事，不是待办。写进来看的目的是：下一个 agent 不要在同一个方向重试三遍。
 
-- 最后核对：2026-11-15
+- 最后核对：2026-11-24
 
 ## 1. 凭据值无法回滚
 DSH 不回读已写入的凭据明文，插件也无法凭 ref 反查值。因此「导入/导出后把凭据恢复成原样」在值层面不可实现；
@@ -119,3 +119,45 @@ partial clone（`--filter=blob:none`）+ sparse-checkout 只在**首次 clone** 
 - **本仓怎么规避**：写任何 patch 行之前，先判断该 id 是否已由 bundle 层提供 —— 是则只写**顶层 targeting 行**（`name` 必须与 bundle `insert` 成员里的 `name` 逐字一致，否则宿主按 `name mismatch` 整行丢弃）；写后自检发现同 id 重复，即降级成顶层 targeting 行并告警，不把重复行留在盘上。
 - **为什么不自己修宿主**：宿主以 asar 分发，属上游代码；而且即使把文案改准，重复行本身仍是非法状态 —— 本仓该做的是**不产出**重复行，并把可直接反馈上游的复现步骤留在 issue #144 里（上游当前没有公开 tracker）。
 - **修复落点（0.9.2）**：写侧改按**整条生效链**判定 id 是否已存在（bundle 层 + profile 层 + home 层，索引在 `core/patch-chain.ts`）；已存在只写顶层覆盖行，导入清单显示「覆盖已存在条目」并注明提供层；`applyPatchChanges` 另有一道降级兜底（insert + 已被别层提供 ⇒ 改写成覆盖行），覆盖 mcp / prompts / 插件激活行这三条写入者。**上游行为本身未变**：宿主仍是「首匹配校验 + 最后匹配写入」，报错文案照旧把原因说反 —— 本仓仍会撞上这条文案，只是本插件不再产出触发它的重复行。
+
+## 21. 体检与 `extras` 的边界
+
+> **类型：混合**（一部分是设计约束，一部分是平台行为判断）。以下每条都给判据位置；证据与实测数据 → `docs/evidence/coverage-audit.md`。
+
+- **`profiles/**` 不进单元，只列清单**：体检把 `profiles/<其他档案>` 记一行 `skipped/otherProfile` 并**不下钻**；当前档案的 `profiles/<name>` 只作为 `plugins` / `mcp` / `prompts` 等 profileScoped 分区的落点出现，本身**不产生 `extras` 单元**（`profiles` 在 extras 的排除表里）。所以报告里出现 `profiles/` 只说明「这里有一份档案目录」，不说明它的内容会被搬走。判据：`src/schema/coverage-map.ts:202`（`profiles` 分支）、`src/schema/coverage-map.ts:249-262`（排除表含 `profiles`）、`src/core/coverage-audit.ts` 的 `otherProfile` / profileScoped 处理。
+- **`settings.yaml` 的 `covered` 只到文件级，不能证明「没搬的配置也不存在」**：体检把整份 `settings.yaml` 归 `settings` 分区（静态根就是这一个文件），而导出侧只搬**已注册 namespace** 的记录（`pickRecord`）。因此「体检说 covered」不能推出「文件里每一项都被搬走」，也不能反证「没搬的那部分不存在」——那些 namespace 只是没被登记，不是被证明为空。判据：`src/schema/coverage-map.ts:66-73`、`src/adapters/settings.ts:181-190`。
+- **`--deep` 没有侧车时只能判「判不了」**：体检接口没有 `readFile`，`contentUnverified` 恒为 true；`--compare` 能证的只有「尺寸不同 ⇒ 一定变了」与「两侧摘要不同 ⇒ 一定变了」。同尺寸又没摘要 ⇒ `unknowns/no-hash`；至少一侧缺尺寸 ⇒ `unknowns/no-size`。侧车只在 `--out` 时落盘，`--deep` 不给 `--out` 时会明确说「本次没有出口，对比时不会有内容判定力」。判据：`src/core/coverage-audit.ts:36-49`、`src/cli/audit-compare.ts:110-170`、`src/cli/audit.ts:41`。
+- **「跳过原因」只有本页口径**：宿主按 `offset`/`limit` 切 `entries`，且不提供 `skipTotals`；视图模型的 `summarizeSkips(entries, {scope})` 缺省 `scope:'page'`，明细缺失时 13 行全部是「未知」而不是 0。任何「N 个文件因为 X 被跳过」的文案都必须带「仅当前页 / 仅本次报告」的限定——把一页的计数说成全量就是过度宣称。判据：`src/ui/coverage-audit-view.ts:374`、`:396`、`:258`；`src/routes/audit.ts` 的 `runCoverageAuditRoute`（分页只切 `entries`，`totals` / `buckets` / `sections` 恒为整份）。
+- **两份 `AuditFs` 实现共存**：宿主路由用 `src/routes/audit-fs.ts` 的 `createHostAuditFs`，CLI 用 `src/cli/audit-fs-node.ts` 的 `createNodeAuditFs`；唯一共享的是冻结接口 `AuditFs`（`readdir` + `stat`，**没有** `readFile`）。两份实现各自负责「`kind` 按 `lstat` 判」与「相对路径拒绝越界」，接口层不共享代码 ⇒ 语义漂移只能靠两边测试发现（`src/routes/audit.test.ts`、`src/cli/audit.test.ts`），改一处不要假设另一处跟着变。
+- **`dcm audit --profile` 的档案名从目录推导**：CLI 的「其他档案」名单 = `readdir(profiles/)` 中名字不等于 `--profile`（缺省 `web`）的目录；它不查询运行中的 DSH，也不读宿主的 `profileContext`。名字写错时整片 `profiles/<名字>` 会被当成当前档案继续下钻、真正的其他档案反被当 `otherProfile` 跳过；`profiles/` 读不出时它明确告警「无法识别其他档案」，不按「没有其他档案」处理。判据：`src/cli/audit.ts:408-421`、`src/cli/audit.ts:526`。
+
+## 22. 新客户端 + 旧宿主：安装开关不生效（issue #152）
+
+> **类型：有意为之（跨版本兼容的取舍）**。开关的两半分居不同代码路径，版本不一致时它只能是装饰品。
+
+- **什么时候会遇到**：客户端界面（browser 半）与引擎（host 半）来自不同版本的插件 —— 升级只换了一半、或升级失败回滚后留下的组合。此时同步设置里能看到并切换「恢复时安装/升级插件」，但**引擎侧不认这个字段**。
+- **症状**：把开关关掉、跑恢复，插件照样被安装/升级；结果里也不会出现「因开关关闭而跳过」的项。反过来打开时行为与旧版完全一致，所以用户很难自己看出「开关没生效」。
+- **判据**：开关的生效面只有一处 —— 引擎构造期的 `installPlugins`（`sync-engine.ts` 的 `opts.installPlugins !== false`，缺字段回落**开**）与随后调用的 `gatePluginInstalls()`（`plugin-removals.ts`）。旧宿主半没有这段读取、也没有 gate，其 `Install`/`Update` 项照旧执行 ⇒ **行为等同默认开**，且提交给引擎的选择对象里那个字段被整条忽略。
+- **怎么绕过**：把插件升到同一版本并重启 DSH（宿主半重新加载后才会读新字段）；确认两处版本号一致再试。界面上的开关只表示本机的选择，不表示宿主半认不认它，别拿它当证据。
+- **为什么不给旧宿主加兜底**：旧版本的代码已经发出去、无法回改；新版本能做的只有自己内部自洽（默认开 + 缺字段回落开 + 源码守卫 `plugin-switch-source-guard.test.ts` 钉住两半的键名）并把这条限制写明 —— 由旧半去「猜」新字段，猜错方向（把缺字段读成 `false`）会让所有用户突然不装插件。
+
+## 23. 纯点名导致整轮扣下时，机器码仍是 `all-conflicted`
+
+> **类型：有意为之（客户端只有两档文案）**。判定只剩两档，第三档要连同界面文案一起加，不能先放机器码。
+
+- **什么时候会遇到**：整轮推送只因**调用方点名**（`skipSections` 传入的分区）被扣下，既没有待裁决冲突、也没有上一轮未落地分区。**当前没有任何调用方能构造出这个局面**：自动同步传的是本轮 `heldUp`（非空就说明有冲突或叶级扣下）、GUI 立即推送 / 预览与 agent `config_sync_push` 都传 `[]`。
+- **症状（若将来出现）**：`skipped:'all-conflicted'`，界面 headline 用**冲突**措辞（「仍有分区待裁决」），而真实原因只是「这次被点名不推」。用户会去找一个不存在的冲突。
+- **判据**：`push-skip.ts` 的 `skipped` 只有两档 —— `heldConflicted.length === 0 && heldUnlanded.length > 0 ⇒ 'all-unlanded'`，其余（真冲突、混合、纯点名）一律 `'all-conflicted'`。**明细句是准的**：`explainFullyHeld()` 按来源分句，纯点名只出「点名」那句；不准的只有机器码与 headline 档位。
+- **将来怎么办**：要新增会点名的入口（界面「只推选中分区」、#156 的逃生门这类），必须**先**加第三档（如 `all-named`）＋ zh/en 两句文案＋headline 分支，再放开该入口；直接复用 `all-conflicted` 等于把「用户自己选的」说成「需要裁决」。
+- **守卫**：`unlanded-all` 与 `all-unlanded-despite-named` 钉住「纯点名不得被误报成 `all-unlanded`」，`explainFullyHeld` 的分派用例钉住明细句；第三档落地时这三处要一起扩。
+
+## 24. 0.13 无法恢复第三方插件数据（`dsh.dataDirs` 与 `$DSH_HOME` 内的插件数据）
+
+> **类型：有意为之（跨版本兼容的取舍）**。新增的路径形态只在新版被承认；旧版把它们逐条判成「路径不允许」，那批数据因此不落盘。
+
+- **什么时候会遇到**：用新版导出、用 **0.13** 导入一个含 `@$/…`（`$DSH_HOME` 内的插件数据）或 `plugin-data/<包名>/…` 条目的包。反过来（旧版导出、新版导入）没有这条限制。
+- **症状**：落到这些路径上的计划项**逐条判 Error**，报 `adapter.pluginDataPathNotAllowed`（路径不允许），执行期记 `failed` —— **不落盘**，也不触碰目标路径上已有的内容。同一分区里用普通主目录相对路径的条目在 0.13 仍按老规则处理，所以后果是**分区级**：那一批数据不恢复，而不是整包拒收。
+- **不是整包拒收（两处可证）**：Error 项不参与「任一失败即整体回滚」的判定 —— `src/core/analyzer.ts:967` 的 `hardFailed` 显式排除 `item.kind === 'Error'`；它也不会进启动快照/回滚范围 —— `src/core/backup.ts` 的 `planItemWritesTarget` 对 Error 返 `false`。包内其它分区照常导入。
+- **判据**：Error 项直接记 `failed` 且**不调用** `applyItem`（`src/core/analyzer.ts:1328-1331`，注释原文「硬失败项：如实记 failed，不调用 applyItem（也不写目标）」）；`@$` 形态的包内引用在本树有 7 处拒绝点（`src/adapters/plugin-data.ts` 导出读取 `:429`；导入 `analyzeImport` `:532`/`:538`/`:549`、`applyItem` `:636`/`:640`/`:654`，2026-11-29 按实际源码复核）。**旧版那一侧只能以计划记述为据**：跨版本后果写在 `docs/plans/2026-11-29-plugin-data-abc.md` 的 D16 / R17，0.13 的源码不在本工作树（本树是下一版的开发线），本次**未能**现场复跑 0.13 导入。
+- **怎么绕过**：把配置管理器升到与导出侧同一版本再导入；或先只恢复 `pluginData` / `pluginAssets` 之外的分区，插件数据让插件在本机重新生成本地版本。`dsh.dataDirs` 声明与 `$DSH_HOME/plugin-data/<包名>/` 预留根都**不改变**这一点：它们是「识别哪些目录算插件数据」的规则，不是「跨版本解码」。
+

@@ -23,6 +23,8 @@ export declare const zh: {
     readonly 'adapter.patchPluginUnavailable': '暂缓写入 {ref}：插件 {name} 尚未安装成功，请安装后重新同步';
     readonly 'adapter.providerSecretRefKept': '已导入配置并保留本机可用的密钥引用：{refs}（备份未提供对应密钥）';
     readonly 'export.encryptionRequired': '导出包含秘密需要注入 EncryptionProvider（m4 实现），拒绝明文导出秘密';
+    readonly 'export.memoryBudgetExceeded': '导出峰值内存约需 {peak} MiB（已收集数据的两倍），超过本机可用内存 {free} MiB 的 {percent}%（上限 {limit} MiB）：请减少导出范围（会话/附加文件）后重试。';
+    readonly 'export.bundleTooLarge': '这个包写盘后会超过整包上限：已收集 {actual} MiB，上限 {limit} MiB。请减少导出范围（会话/附加文件）或分卷导出后重试。';
     readonly 'export.sectionFailed': '分区 {adapter} 导出失败: {reason}';
     readonly 'export.credentialsReadFailed': '读取凭据文件失败，跳过秘密导出: {reason}';
     readonly 'export.vaultRefreshed': '凭据明文未进入备份，已镜像到本机 vault（{count} 个文件，恢复时可回填）';
@@ -37,15 +39,23 @@ export declare const zh: {
     readonly 'export.attachmentsScanUnreadable': '读不到会话目录，无法判定哪些附件被引用：本次按整个附件库收集';
     readonly 'export.attachmentsScanFailed': '{count} 个会话日志读不出或解不开，无法判定附件引用：本次按整个附件库收集';
     readonly 'export.attachmentsNoZstd': '当前运行环境没有 zstd 解压能力，无法读取会话日志判定附件引用：本次按整个附件库收集';
+    readonly 'export.attachmentsLargeUnit': '附件里有 {count} 个对象超过 {limit}（最大 {max}：{detail}）：它们会照常进包，导出与传输会明显变慢（不设硬上限，只如实报体积）';
+    readonly 'export.attachmentsLargeTotal': '本次要带的附件合计 {total}，超过 {limit}：整包会偏大，建议只导出真正需要的那几条会话';
     readonly 'export.sessionsWorkspacesCoupled': '已连带导出 {count} 条与会话相关的工作区记录（会话要在目标机显示出来，必须有工作区指向它的 cwd）';
     readonly 'export.sessionsDeclaredInWorkspaces': '已把本次导出的 {count} 次会话声明进 {workspaces} 条工作区记录（DSH 工作区 sessionIds 覆盖率很低，漏了这一步目标机就看不见这些对话）';
     readonly 'export.sessionsWorkspacesCarriedAll': '选中的会话没有登记在任何工作区记录里：已连带导出全部 {count} 条工作区记录（漏带工作区 = 目标机上这些对话看不见）';
     readonly 'export.sessionsWithoutWorkspaces': '本机没有任何工作区记录，会话只能单独导出：目标机上这些对话可能不会出现在工作区里（会话可见的前提是有一条工作区指向它的 cwd）';
     readonly 'export.sessionsWorkspacesUnreadable': '读不到本机工作区记录，无法确认会话归属：会话已单独导出，目标机上可能显示不出来';
     readonly 'export.sessionsLimitNoMtime': '无法读取会话日志的修改时间，无法判定哪个更新：已改为全量导出会话（不按数量筛选）';
+    readonly 'export.sessionsTornTailDropped': '会话日志末尾帧被截断（导出瞬间仍在写入），重试 {retries} 次仍不完整：本次不带这 {units} 个会话（首个：{sample}）。宁缺不残——带上它，接收侧会把残帧整帧丢掉，那一帧里的事件会永久消失';
+    readonly 'export.sessionsTornTailRecovered': '会话日志末尾帧在读取瞬间被截断（导出时仍在追加），重读后已拿到完整字节：{units} 个会话内容无损，无需处理';
     readonly 'export.fileSectionSecrets': '文件类分区 {section} 中检测到疑似凭据: {path}';
     readonly 'import.readFailed': '无法读取备份文件 "{zip}": {reason}';
     readonly 'import.noManifest': '备份缺少 manifest.json，不是有效的 DSH Config Manager 备份';
+    readonly 'import.memoryBudgetExceeded': '这个备份包需要约 {peak} MiB 内存（整包 + 解压数据同时驻留），超过本机可用内存 {free} MiB 的 {percent}%（上限 {limit} MiB）：请分卷导出后重试。';
+    readonly 'import.externalEntryUnsupported': '备份包里的超大条目（分区 {section}）需要落盘旁路，但该分区的适配器不支持：拒绝导入以免丢文件。';
+    readonly 'import.externalWriteUnsupported': '这条超大文件（{path}，{size} MiB）只能流式写盘，但目标位置拿不到可写的真实路径：拒绝导入以免把它整份读进内存。';
+    readonly 'import.readBudgetExceeded': '备份包声明的解压量不可信：已读到 {read} MiB，超过整包可用的 {limit} MiB 上限，已停止导入。请分卷导出后重试。';
     readonly 'import.manifestParseFailed': 'manifest.json 解析失败: {reason}';
     readonly 'import.integrityFailed': '备份完整性校验失败: {entries}';
     readonly 'import.schemaUnsupported': '备份 {version}，无法导入（当前支持 v1）';
@@ -64,13 +74,20 @@ export declare const zh: {
     readonly 'import.sessionsFormatAborted': '包内有 {count} 条会话是 v{newer} 格式，高于本机 DSH 支持的 v{target}：按当前处置「中止」，本次导入在计划阶段已停止（未写入任何内容）。请改选「跳过这些会话」或「仅提示引导」，或先把本机 DSH 升级到相同/更新版本';
     readonly 'import.sessionsNeedRestart': '已写入 {count} 个会话文件：DSH 的会话列表在启动时读取，需要重启 DSH（桌面端：退出应用重开）后这些对话才会出现在工作区列表里';
     readonly 'import.sessionOverwrite': '导入会覆盖掉本机 {units} 条会话里的新消息（共 {events} 条；本次比对 {total} 条会话）：这些内容只存在于本机、备份包里没有，恢复后按包为准会被替换 —— 需要留下本机这份请先导出当前状态';
-    readonly 'import.sessionAttachmentsMissing': '包内有 {count} 个被对话引用的附件没有随包（{ids} …）：恢复后这些图片/文件会显示为缺失（多半是导出时未勾选「会话附件」分区）';
+    readonly 'import.sessionAttachmentsMissing': '包内有 {count} 个被对话引用的附件没有随包（{ids} …）：恢复后这些图片/文件会显示为缺失（可能是源机导出时未勾选「会话附件」分区，也可能是源机那一轮该分区读不出 —— 请查看源机的推送报告）';
     readonly 'import.sessionCompareSampled': '会话逐条比对为抽查：本次比对了 {sampled} 条，另有 {skipped} 条未比对（未比对不代表一致）';
+    readonly 'import.sessionTornTail': '有 {count} 个会话单元的日志末尾帧不完整（共 {files} 个日志文件）：DSH 打开时会截断到最后一个完整帧，被截掉的消息不会出现在包里。会话单元：{units}。';
+    readonly 'import.sessionTornTailUncheckedSuffix': '另有 {unchecked} 条超限/无法判定的日志文件未检查。';
+    readonly 'import.sessionTornTailUnchecked': '另有 {unchecked} 条日志文件未检查末尾帧（超限落盘或帧头无法解析）：这些文件的末尾帧是否完整无法判定。';
+    readonly 'import.sessionIdentical': '本机已有同一份会话（包内日志经过重打包，字节不同但事件逐条一致）：不写入任何内容';
     readonly 'export.sessionParentsCoupled': '已连带导出 {count} 个父对话（DSH 工作区只在父对话之下显示子代理会话；不带父对话时导入后在工作区里看不到）';
     readonly 'export.sessionParentsUncoupled': '有 {count} 个子代理会话未能连带其父对话：{detail} —— 只带子会话时，导入后 DSH 工作区里不会显示它们';
     readonly 'export.sessionChildrenCoupled': '已连带导出 {count} 个子代理会话（DSH 把子对话显示在父对话的树状图下面；只带父对话时那棵树是空的）';
     readonly 'export.sessionRelationNotFound': '本机找不到这条相关会话';
     readonly 'export.sessionParentTooLarge': '相关会话超出本分区大小上限';
+    readonly 'export.sessionsRepacked': '已重打包 {files} 个会话日志：{before} 字节 → {after} 字节（省 {saved} 字节）；另有 {keptNoGain} 份压不动、{keptDegraded} 份降级原样保留（内容与导入结果都不受影响）';
+    readonly 'export.sessionsRepackSkipped': '本次未能重打包会话日志，全部按原始字节导出（内容与导入结果都不受影响）';
+    readonly 'export.sessionsRepackDegraded': '{count} 份会话日志因 {reason} 原样保留（如 {path}）';
     readonly 'import.unsupportedSectionVersion': '分区 {section} 的数据版本 {version} 高于本版本支持的 1（已跳过该分区）';
     readonly 'import.checksumsMissing': '备份未提供完整性校验表，全部条目未被校验';
     readonly 'import.extraEntries': 'ZIP 内含未登记进校验表的条目: {entries}（未被校验）';
@@ -102,6 +119,8 @@ export declare const zh: {
     readonly 'import.sessionRewritten': '会话 {unit}：首帧 cwd 已按路径映射改写 {from} → {to}，并把会话目录归位到 {key}';
     readonly 'import.sessionRewriteFailed': '会话 {unit}：首帧 cwd 改写失败（{reason}），会话文件与会话目录保持原样';
     readonly 'import.sessionRewriteRolledBack': '会话 {unit}：首帧已改写但目录未能归位（{reason}），已把首帧改回原值（避免下次启动报 corrupt session log）';
+    readonly 'import.sessionReindexFailed': '会话 {unit} 的日志已改写/归位，但宿主会话索引刷新失败（{reason}）：列表里仍显示旧路径，重启 DSH 后才会更新';
+    readonly 'sync.sessionsSidePickDiscard': '会话分区按「{kept}」整侧落地：另一侧的 {units} 个会话单元没有参与逐事件合并，其中 {discardedEvents} 条事件（含首帧）被丢弃（首个：{sample}）';
     readonly 'import.sessionRewriteRollbackFailed': '会话 {unit}：首帧已改写、目录未能归位（{reason}），且回滚失败 —— 请手动检查该会话目录（否则下次启动 DSH 会报 corrupt session log）';
     readonly 'import.vaultBackfillFailed': 'vault 凭据回填失败（不影响导入结果）: {reason}';
     readonly 'import.vaultCredentialsFromArchive': '凭据已从备份包内的密文回填（{count} 项）；本机 vault 无 {rel} 镜像属预期（导出时凭据走加密归档，不镜像明文）';
@@ -190,7 +209,8 @@ export declare const zh: {
     readonly 'run.conflict.export': '已有进行中的导出任务（{runId}），请等待其完成后再试';
     readonly 'run.conflict.import': '已有进行中的导入任务（{runId}），请等待其完成后再试';
     readonly 'run.notFound': 'run {runId} not found（可能已过保留期被清理）';
-    readonly 'host.exportTimeout': '导出超时（5 分钟）：导出过程未完成，请重试；若反复超时请检查 profile 依赖状态';
+    readonly 'host.exportTimeout': '导出超时（{minutes} 分钟）：导出过程未完成，请重试；若反复超时请检查 profile 依赖状态';
+    readonly 'host.importTimeout': '导入检查超时（{minutes} 分钟）：还没读完这个备份包。可以重试；若反复超时，请分卷导出后重试。';
     readonly 'host.syncPushTimeout': '同步推送超时（5 分钟）：请检查网络与仓库可达性后重试';
     readonly 'host.syncPullTimeout': '同步拉取超时（5 分钟）：请检查网络与仓库可达性后重试';
     readonly 'host.syncStatusTimeout': '同步状态读取超时（10 秒）：DSH 凭据服务或工作副本自检没有在预算内返回，请重试';
@@ -255,6 +275,8 @@ export declare const zh: {
     readonly 'adapter.credStatusReadFailed': '凭据 {ref} 状态读取失败: {reason}';
     readonly 'adapter.settingsNsReadFailed': '设置 namespace {name} 读取失败: {reason}';
     readonly 'adapter.dirEmpty': '{type} 目录为空或不存在';
+    readonly 'adapter.dirUnreadable': '{type} 目录读不出（{code}）：本次不导出该分区 —— 读不出不等于空，绝不用空列表覆盖远端；请修好权限或磁盘后重试';
+    readonly 'adapter.targetFileBusy': '目标文件被其它进程占用（{reason}）：多为 DSH 正在使用该会话日志。请关闭 DSH 后重试，本次未写入任何字节（{path}）';
     readonly 'adapter.linksFollowed': '{type} 分区：已跟随 {count} 个链接目录收集内容（导入时按普通目录还原，链接结构不会重建）';
     readonly 'adapter.linksSkipped': '{type} 分区：{count} 个链接被跳过，其内容**未进备份** —— {detail}';
     readonly 'adapter.dirsUnreadable': '{type} 分区：{count} 个目录读取失败（权限/竞态），其内容**未进备份** —— {detail}';
@@ -262,6 +284,7 @@ export declare const zh: {
     readonly 'adapter.depsDirFiles': '{count} 个文件';
     readonly 'adapter.depsDirFilesUnknown': '文件数未统计（超过计数上限）';
     readonly 'adapter.fileSectionByteLimit': '{type} 分区累计体积达到单分区上限 {limit}（实际保留 {kept}）：{count} 个单元整块未进备份（单元不可拆分，宁可少带不可半带）—— {detail}';
+    readonly 'adapter.sensitiveSkipped': '{type} 分区：{count} 个凭据/私钥形态的文件**未进备份、也未读取**（源机秘密不出门）—— {detail}';
     readonly 'adapter.linkReason.loop': '自引用/重复链接';
     readonly 'adapter.linkReason.outsideHome': '目标在 DSH home 之外';
     readonly 'adapter.linkReason.broken': '断链';
@@ -274,6 +297,8 @@ export declare const zh: {
     readonly 'adapter.pluginFileCreate': '创建插件配置文件 {path}';
     readonly 'adapter.pluginFileReserved': '拒绝：{path} 落在内部 recovery/control-plane 保留区（快照/事务/锁/同步存储）';
     readonly 'adapter.fileReserved': '拒绝：{path} 落在内部 recovery/control-plane 保留区（快照/事务/锁/同步存储）';
+    readonly 'adapter.fileUnreadable': '无法读取 {type} 的 {path}（{code}），已阻止覆盖';
+    readonly 'adapter.extrasUnsafePath': '拒绝：{path} 命中目标机路径禁止规则（{rule}），不写入本机';
     readonly 'adapter.mcpCreate': '创建 MCP server {serverName}';
     readonly 'adapter.mcpSame': 'MCP server {serverName} 已一致';
     readonly 'adapter.mcpDiff': 'MCP server {serverName} 与目标不同';
@@ -552,6 +577,7 @@ export declare const zh: {
     readonly 'core.phase3.resumeMissing': '续跑失败：找不到 active journal {opId}（可能已被恢复面板收敛）';
     readonly 'core.phase3.resumeTerminal': '续跑失败：journal {opId} 已处于终态 {state}';
     readonly 'core.phase3.resumeWrongType': '续跑失败：journal {opId} 的操作类型是 {actual}，本次要求 {expected}';
+    readonly 'core.gaps.skipped.targetUnreadable': '目标位置 {path} 存在但读不出来，本次跳过（该分区其余照写）';
 };
 export declare const en: Record<keyof typeof zh, string>;
 /**

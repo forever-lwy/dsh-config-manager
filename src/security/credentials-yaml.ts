@@ -25,6 +25,10 @@ function addRef(map: Map<string, string>, key: string, value: unknown): void {
   if (typeof value === 'string' && value !== '') map.set(key, value)
 }
 
+export class BundleCredentials extends Map<string, string> {
+  readonly mcp = new Map<string, string>()
+}
+
 /**
  * 已 `yaml.load` 的 `.credentials.yaml` 文档 → `Map<ref, value>`。
  * 顶层不是对象（null / 数组 / 标量）→ 空 Map（调用方据此判定「没有可用凭据」并告警，绝不静默写入）。
@@ -39,6 +43,12 @@ export function collectCredentialRefs(parsed: unknown): Map<string, string> {
   const refs = root['refs']
   if (refs !== null && typeof refs === 'object' && !Array.isArray(refs)) {
     for (const [key, value] of Object.entries(refs as Record<string, unknown>)) addRef(map, key, value)
+  }
+  const privateValues = root['dshConfigManagerMcp']
+  if (privateValues !== null && typeof privateValues === 'object' && !Array.isArray(privateValues)) {
+    const result = new BundleCredentials(map)
+    for (const [key, value] of Object.entries(privateValues)) addRef(result.mcp, key, value)
+    return result
   }
   return map
 }

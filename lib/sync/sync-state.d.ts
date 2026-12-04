@@ -92,6 +92,29 @@ export interface SyncState {
      */
     pendingMerge?: PendingMerge;
     /**
+     * issue #155：**上一轮没完整落地**的分区（未生效项）。判据与写入规则见 `sync/unlanded.ts`。
+     *
+     * 语义：非空 ⇒ 这些分区的本机状态**已知不完整**（真机：plugins 里 21 个插件只装上 18 个）。
+     * 推送侧必须扣下它们的上行（`push-skip.ts` 的独立来源，`force` 也不清），基线也不许推进它们 ——
+     * 否则「不完整的本机」会覆盖远端（21 → 18，来回横跳）。
+     *
+     * 可选字段：老文件读回 `undefined` = 空集（没有任何扣留），**不提升 schemaVersion**。
+     */
+    unlandedSections?: SectionId[];
+    /**
+     * ADV-1（issue #155 的崩溃窗口）：**此刻正在被写**的分区 —— apply 动第一个字节**之前**落盘，
+     * apply 走完（记完未落地）再摘掉。判据与读写规则见 `sync/apply-accounting.ts`。
+     *
+     * 与 `unlandedSections` 是两件事，别合并：那个是「已尝试且没完整落地」，这个是「正在写」。
+     * 半落地本身要等 apply 结束（看未生效项）才知道，所以在知道之前唯一能说的就是「正在写」。
+     *
+     * 崩溃残留（进程被杀/断电 ⇒ 本字段没被摘掉）在读状态入口收敛成 `unlandedSections`：
+     * 于是下一轮推送必然扣下这些分区，半成品不会被当成本机正常改动上行。
+     *
+     * 可选字段：老文件读回 `undefined` = 没有正在进行的 apply，**不提升 schemaVersion**。
+     */
+    applyingSections?: SectionId[];
+    /**
      * issue #140：上一次**远端快照实际携带**的分区哈希（远端观测，不是本机观测）。
      *
      * 用途：拉取侧判定「远端最新快照的内容是否真的变了」——只比 id 时，任何一次新推送

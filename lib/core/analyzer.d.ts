@@ -2,7 +2,10 @@ import { type ZipArchive, type ZipSafetyLimits } from '../utils/zip.ts';
 import type { BootSafetyReport } from './boot-safety.ts';
 import type { SectionId } from '../schema/types.ts';
 import { type MsgFunc } from './messages.ts';
-import { type ConfigAdapter, type ExecutedItem, type HostContext, type ImportAnalysis, type ImportDecisions, type ImportPlan, type ImportResult, type SessionFormatProbeResult, type TransactionSnapshotContext, type SnapshotStore } from './types.ts';
+import { type BundleMemoryBudget } from './bundle-memory.ts';
+import { type ImportAnalysisWithExecutables, type ImportResultWithExecutables } from './executable-entries.ts';
+import type { ConsultAnalysisBundle } from './bundle-types.ts';
+import { type ConfigAdapter, type ExecutedItem, type HostContext, type ImportAnalysis, type ImportDecisions, type ImportPlan, type SessionFormatProbeResult, type TransactionSnapshotContext, type SnapshotStore } from './types.ts';
 /**
  * 执行阶段顺序（设计 §5.4：副作用大的 patch/安装最后）。导出供宿主生命周期等复用同一顺序。
  *
@@ -16,6 +19,8 @@ export interface AnalyzerOptions {
     adapters: ConfigAdapter[];
     snapshotStore: SnapshotStore;
     limits?: ZipSafetyLimits;
+    /** 整包内存预算闸门（缺省读 os.freemem()；测试注入小阈值，见 core/bundle-memory.ts） */
+    memoryBudget?: BundleMemoryBudget;
     /** 依赖存在性检查器（缺省不检查；m5/宿主可注入 which 类实现） */
     dependencyChecker?: (command: string) => Promise<boolean>;
     /** m4 可注入强化版 ZIP 安全解析 */
@@ -53,6 +58,7 @@ export declare class Analyzer {
     private readonly adapters;
     private readonly snapshotStore;
     private readonly limits?;
+    private readonly memoryBudget?;
     private readonly dependencyChecker?;
     private readonly parseZipFn;
     private readonly msg;
@@ -77,14 +83,8 @@ export declare class Analyzer {
      *   不给「校验后文件被换掉」留窗口。
      */
     private loadBundle;
-    private extractSections;
     private analyzeBundle;
-    /**
-     * e2e-F1 的第二道门（**不得放宽**）：归档声明携带凭据值（`containsSecrets=true` —— 导出侧只在
-     * 凭据原文非空时才置位，见 exporter.ts:449）却一条 ref 都解不出来时，必须显式告警：
-     * 「读不到 ≠ 没有凭据」。没给密码的情形由安全阀拒绝（`import.encryptedPasswordRequired`），不重复告警。
-     */
-    private secretsPayloadWarnings;
+    private analyzeBundleWith;
     /**
      * @param opts.decryptedCredentials 宿主用备份密码解开 `security/secrets.enc` 后的
      *   `ref → 值` Map（仅内存；issue #39 Feature 2）。**只用于统计 ref 名与「本机是否已配置」**，
@@ -92,7 +92,40 @@ export declare class Analyzer {
      */
     analyzeImport(zipPath: string, opts?: {
         decryptedCredentials?: Map<string, string>;
-    }): Promise<ImportAnalysis>;
+    }): Promise<ImportAnalysisWithExecutables>;
+    /**
+     * 咨询（迁移前评分）专用：**一次** loadBundle + **一次** analyzeBundle 同时产出 analysis 与 plan。
+     *
+     * 为什么要有它：`analyzeImport` 与 `createImportPlan` 各自全量读一遍包，在 470 MB 备份上各约
+     * 18 s，而两者读的是同一份字节 —— /consult 的 56 s 里有一半是这次重复。复用只发生在**本次调用内**，
+     * 绝不引入按 zipPath 的缓存（写盘入口 `executeImportPlan` 仍走 'refresh' 重读，门面语义不变）。
+     *
+     * ⚠️ 顺序不能反：`buildPlanFrom` 里的 `applyMappingsToSections` 会**原地改写** `analyzed.sections`，
+     * analysis 必须在映射之前算完 —— 否则报告里的路径/分区是映射后的样子（与单独 /analyze 不一致）。
+     */
+    analyzeWithPlan(zipPath: string, decisions: ImportDecisions, opts?: {
+        decryptedCredentials?: Map<string, string>;
+    }): Promise<{
+        analysis: ImportAnalysis;
+        plan: ImportPlan;
+    }>;
+    /**
+     * 咨询（/consult）专用：一次 `loadBundle + analyzeBundle` 同时产出 analysis、plan 与「同一次
+     * pass 的副产物」（条目摘要 + 文件分区文本命中）。三样共用同一次整包读取 —— 两遍变一遍就在这。
+     *
+     * `pass.archive` 交给调用方继续读 manifest / 校验表 / 分区 JSON（不必关：文件后端的 fd 是
+     * 按需租用、读完自动释放）；其余语义与 `analyzeWithPlan` 完全一致（同一 decisions、同一
+     * buildAnalysis → buildPlanFrom 顺序）。
+     */
+    analyzeForConsult(zipPath: string, decisions: ImportDecisions, opts?: {
+        decryptedCredentials?: Map<string, string>;
+        highEntropy?: boolean;
+    }): Promise<ConsultAnalysisBundle>;
+    /**
+     * analyzeImport 的主体：只依赖「已读好的 bundle + 已分析结果」，供上面两个入口共用。
+     * `errors` 由入口传入（FC-05 要求 adapterIssues 的并入点留在入口里）。
+     */
+    private buildAnalysis;
     /** 文件集合分区 id：这些分区的相对路径必须逐字保留（见 ConfigAdapter.fileCollection）。 */
     private fileCollectionIds;
     /**
@@ -104,6 +137,11 @@ export declare class Analyzer {
     createImportPlan(zipPath: string, decisions: ImportDecisions, opts?: {
         decryptedCredentials?: Map<string, string>;
     }): Promise<ImportPlan>;
+    /**
+     * 计划装配：纯计算那半边已外提到 `./analyzer-plan.ts`（本文件受 1400 行体量棘轮约束），
+     * 这里只注入依赖。**顺序**：调用方必须先把 analysis 算完（见 analyzeWithPlan 的顺序说明）。
+     */
+    private buildPlanFrom;
     executeImportPlan(zipPath: string, plan: ImportPlan, opts?: {
         confirm?: boolean;
         secretInputs?: Record<string, string>;
@@ -143,7 +181,7 @@ export declare class Analyzer {
          * （调用方正在正常返回路径上，抛错会把已知结论换成异常并触发 journal SAFE MODE）。
          */
         bootSafetyAudit?: () => Promise<BootSafetyReport>;
-    }): Promise<ImportResult>;
+    }): Promise<ImportResultWithExecutables>;
     /** 快照状态标记（M1）：成功→done / 失败回滚→rolled-back。元数据写失败只告警不抛错。 */
     private markSnapshotStatus;
     /**

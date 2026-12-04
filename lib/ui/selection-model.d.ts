@@ -15,7 +15,7 @@
  * 单元 id 由宿主侧 ConfigAdapter.listUnits() 产出，与导入侧 PlanItem.id 同一命名空间。
  */
 import type { SectionId } from '../schema/types.ts';
-import type { ImportPlan, PlanItem, PlanItemKind, PluginAreaRef, Portability } from '../core/types.ts';
+import type { ImportPlan, PlanItem, PlanItemKind, PluginAreaRef, PluginSourceRef, Portability } from '../core/types.ts';
 import type { ExportGroup } from './types.ts';
 /** 一个可单独勾选的最小单元（来自 /export-preview 的 items）。 */
 export interface SelectionUnit {
@@ -80,6 +80,17 @@ export interface SelectionUnit {
      * 纯展示字段，不参与勾选/导出契约（契约只认 id）。缺省 = 该插件没有已知关联（不猜）。
      */
     relatedAreas?: readonly PluginAreaRef[];
+    /**
+     * 勾选这个单元 = 一次性授权一整棵树（宿主判定，只有 `extras` 的顶层目录单元会带）。
+     *
+     * 字段来自 `ExportUnit.needsConfirm`（`adapters/extras.ts` 的 `EXTRAS_UNIT_CONFIRM` 阈值），
+     * **原样透传**：选择模型不重算阈值，也不决定弹不弹窗 —— 那是 `ui/extras-confirm-view.ts`
+     * 的判定与 `ExportView` 的装配（计划 §3j / RT16-6）。缺省 = 勾它只是勾一个条目。
+     */
+    needsConfirm?: {
+        fileCount: number;
+        sizeBytes: number;
+    };
 }
 /** 一个分区及其可勾选单元；units 为空 = 本分区不可细分（UI 只给整体开关）。 */
 export interface SelectionSection {
@@ -468,6 +479,10 @@ export interface PluginTreeLeaf {
     unitId: string;
     /** 宿主直出文本：插件包名 / 区域 home 相对路径 */
     label: string;
+    /** 区域声明方给的显示名（只有带 label 的声明才有；界面优先用它，缺省回落到 label） */
+    name?: string;
+    /** 这条区域由「哪个档案里装的插件」声明（内置来源没有）：换档案后同一份数据仍在原处 */
+    source?: PluginSourceRef;
     /** 单元副标题（版本等；只有已读到清单时才有） */
     detail?: string;
     sizeBytes: number;

@@ -20,7 +20,6 @@ import {
   EXPORTS_RETENTION_DEFAULT_MS, MARKET_RETENTION_DEFAULT_MS, TMP_RETENTION_DEFAULT_MS,
 } from '../core/cache-cleaner.ts'
 import { scanDiskUsage, type DiskUsageDirs, type DiskUsageReport } from '../core/disk-usage.ts'
-import { readSafeModeMarkerSync } from '../core/phase3-host.ts'
 import { listSnapshots, type SnapshotMeta } from '../core/restore.ts'
 import { readInstalledVersion, resolveProfileDir } from '../core/plugin-cli.ts'
 import { DshProfileError, DshProfileManager } from '../profiles/dsh-profile-manager.ts'
@@ -40,7 +39,7 @@ import {
   isProcessAlive, readLockState, readRunningInstances, readSafeMode,
   type LockReport, type RunningInstance, type SafeModeReport,
 } from './control-state.ts'
-import { checkWriteGates, locksDirFromControlRoots } from './write-gates.ts'
+import { checkWriteGates, classifySafeMode, locksDirFromControlRoots } from './write-gates.ts'
 export { isProcessAlive, readLockState, readRunningInstances, readSafeMode } from './control-state.ts'
 export type { LockReport, RunningInstance, SafeModeReport } from './control-state.ts'
 export { checkWriteGates, SAFE_MODE_REFUSAL_CODE, locksDirFromControlRoots } from './write-gates.ts'
@@ -925,7 +924,7 @@ export async function unlockEncryptedBackup(
     return { ok: false, code: 'not-found', message: '导出目录里没有这个备份：' + fileName }
   }
   const { decryptArchive, verifyEncryptedBlob } = await import('../security/encryption.ts')
-  const { parseZip } = await import('../utils/zip.ts')
+  const { parseZip, BUNDLE_ZIP_LIMITS } = await import('../utils/zip.ts')
   try {
     const blob = await fsp.readFile(target)
     const verified = await verifyEncryptedBlob(blob, password)
@@ -948,7 +947,9 @@ export async function unlockEncryptedBackup(
       return { ok: false, code: 'unsupported', message: '容器参数缺失，无法解密。' }
     }
     const plain = await decryptArchive(blob, verified.info, verified.kdf, password)
-    const archive = parseZip(plain)
+    // 读的是**本插件自己的**加密备份包（整包上限 2 GiB）：用 BUNDLE_ZIP_LIMITS，
+    // 不能用外部来源 ZIP 的 DEFAULT_ZIP_SAFETY_LIMITS（否则 >256 MiB 的备份在这里「解不开」）。
+    const archive = parseZip(plain, BUNDLE_ZIP_LIMITS)
     const entries: Array<{ path: string; sizeBytes: number }> = []
     let totalBytes = 0
     for (const name of archive.names()) {
@@ -1341,15 +1342,16 @@ export async function runDshReinstall(
   }
 }
 
-/** 与 CLI 的 SAFE MODE 门同源（fail-closed：读不到也算阻断）。 */
+/**
+ * 与 CLI 的 SAFE MODE 门同源（fail-closed：读不到也算阻断）。
+ * 判据只来自 `write-gates.ts` 的 `classifySafeMode`，本函数只负责重装场景的中文文案。
+ */
 function checkSafeModeBlockedLocal(controlRoots: readonly string[]): string | null {
-  if (controlRoots.length === 0) {
+  const safe = classifySafeMode(controlRoots)
+  if (safe.state === 'no-roots') {
     return '无法确定插件数据目录（控制面根），出于安全考虑拒绝执行。'
   }
-  for (const root of controlRoots) {
-    const state = readSafeModeMarkerSync(root)
-    if (state === 'blocked') return 'SAFE MODE 已激活（存在未结案的配置 transaction）：先处理恢复事项再重装。'
-    if (state === 'unknown') return 'SAFE MODE 标记无法判定（按最保守口径处理）：先人工核对标记文件。'
-  }
+  if (safe.state === 'blocked') return 'SAFE MODE 已激活（存在未结案的配置 transaction）：先处理恢复事项再重装。'
+  if (safe.state === 'unknown') return 'SAFE MODE 标记无法判定（按最保守口径处理）：先人工核对标记文件。'
   return null
 }

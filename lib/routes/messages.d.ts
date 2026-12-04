@@ -25,6 +25,7 @@ export declare const zh: {
     readonly 'route.syncApplySummary': '从远端合并：{count} 项{status}{ineffective}';
     readonly 'route.syncRollbackIncomplete': '（回滚未完成）';
     readonly 'route.syncRolledBack': '（已回滚）';
+    readonly 'route.syncKeptLanded': '（{count} 项已落地，其余未落地）';
     readonly 'route.syncIneffectiveSuffix': '（{count} 项未生效）';
     readonly 'route.syncApplyPartial': '同步应用部分成功：有项未生效（见告警明细）';
     readonly 'route.syncApplyFailed': '同步应用未完全成功';

@@ -40,9 +40,16 @@ export const zh = {
   'sync.layoutBlobRefsInvalid': '外置引用文件形状非法: {file}',
   'sync.layoutBlobRefsNoSink': '快照的 {section} 分区是内容寻址外置形态，但当前通道未提供 blob 仓',
   'sync.layoutFileSectionDirMissing': '快照缺少文件分区目录 {prefix}（{section}）',
+  'sync.layoutFileSectionHashMismatch': '快照声明文件分区 {prefix}（{section}）有内容，但读成空分区或读回内容与声明的 sectionHashes 不符（疑似远端目录或外置引用被删）',
+  'sync.layoutAttachmentHashMismatch': '{section} 分区读回时逐文件 contentHash 校验不符（{path}：声明 {hash}，实得 {actual}，{size} 字节）：外置 blob 与快照里的引用不一致，拒绝把错误字节写进同步载荷',
+  'sync.layoutAttachmentHashMismatchInline': '{section} 分区的内联载荷里，文件 {path} 的字节与其路径内声明的 sha256 不符（声明 {hash}，实得 {actual}，{size} 字节）：内联快照的路径哈希就是该对象的身份，字节被改写即视为损坏，拒绝读进同步载荷',
+  'sync.layoutSymlinkUnsupported': '快照文件分区 {prefix} 里含有符号链接 {path}：链接可能指向快照之外的文件，拒绝把它读进同步载荷',
+  'sync.layoutSymlinkUnsupportedRoot': '快照根目录 {prefix} 是链接（符号链接/junction）：可能指向另一份快照，拒绝读取',
   // ---------- 内容寻址 blob 仓 ----------
   'sync.blobMissing': '内容的 blob 缺失（{hash}，{path}）：远端仓不完整，拒绝降级为空分区',
   'sync.blobCorrupt': '内容的 blob 校验不符（{path}：期望 {hash}，实得 {actual}，{size} 字节）：远端仓已损坏，拒绝写回错误内容',
+  'sync.blobContentHashMismatch': '分区内文件 {path} 声明 contentHash 为 {hash}，但字节实际哈希是 {actual}：contentHash 就是 blob 的键，写着错键会在读回时必然自证失败，拒绝写入',
+  'sync.blobRefPathUnsafe': '外置引用里的文件相对路径不安全（{path}，blob {hash}）：快照与 blob 仓一律视为不可信输入，绝对路径、反斜杠或含 .. 的路径会把取回的字节写到快照目录之外，拒绝读取',
   'sync.webdav.blobHashInvalid': '内容哈希形状非法，拒绝写入 blob 仓: {hash}',
   // ---------- 按档案分作用域（sync-scope） ----------
   'sync.scopeDirCreateFailed': '无法创建档案同步目录 {dir}：{reason}',
@@ -104,7 +111,24 @@ export const zh = {
   // ---------- git 通道连通性探针（cloud-sync 借鉴项 ②，补齐四通道） ----------
   'sync.git.probeOk': '连接正常（远端可达、凭据可用）',
   'sync.git.probeReadOnlyHint': '只验证了「能读」：推送还需要写权限（细粒度 PAT 的 Contents: Read and write；SSH 部署密钥需勾 Allow write access）。',
-  'sync.git.cloneAuthFailed': '读不到这个仓库（HTTP 401/403）：当前凭据对它没有读权限。细粒度 PAT 只勾 Administration 不够，必须勾 Contents: Read and write；classic PAT 需要 repo 域。'
+  'sync.git.cloneAuthFailed': '读不到这个仓库（HTTP 401/403）：当前凭据对它没有读权限。细粒度 PAT 只勾 Administration 不够，必须勾 Contents: Read and write；classic PAT 需要 repo 域。',
+  // ---------- gist 通道的附件能力边界（计划 2026-11-28 §4 D3：不裁剪，写前直接拒绝） ----------
+  'sync.gistAttachmentsUnsupported': '这个 gist 通道装不下附件分区（attachments）：gist 里每份快照就是一个 JSON 文件，解析上限 512 MiB，二进制还按 base64 再放大 33%。含附件的推送在这里直接拒绝 —— 不裁剪、不写半份快照；要同步带附件的快照请改用 git / webdav / s3 通道。',
+  // ---------- 附件载荷自洽（ADV-1：引用面索引按 mtime+size 采信，看不见等长改写） ----------
+  'sync.attachmentsRefExpanded': '附件引用面按会话实际字节复核：补带 {count} 个被引用对象（引用索引此前按 mtime+size 采信了旧日志）',
+  'sync.attachmentsRefMissing': '{count} 个被引用对象不在本机，本次未能随包带出（推送照常继续）',
+  'sync.attachmentsRefUnreadable': '{count} 份会话日志读不出引用面，未做载荷自洽复核（这几条会话引用的附件可能没跟上）',
+  'sync.attachmentsRefExcluded': '{count} 个被引用对象因体积/闸门原因本次未随包带出（不是不在本机；调大单分区上限或清理大对象后可重试）',
+  // ---------- 导出失败 vs 远端已有（ADV-12：失败≠分区没了，上传会抹掉对端那份） ----------
+  'sync.pushExportFailedDropped': '这些分区本轮读不出/导不出（{sections}），而远端当前快照或本机基线里带着它们：再上传一份不含它们的快照等于删掉对端的备份，因此本轮拒绝推送（零远端写入、基线未变）。修好权限/磁盘后重试即可。',
+  // ---------- 沿用远端副本（ADV-15/ADV-16 收口，计划 2026-11-28 §11：能沿用就不整轮拒绝） ----------
+  'sync.pushPreservedRemoteSections': '这些分区本轮没能推上去（{sections}）：远端最新快照里那份原样保留，本轮没有被抹掉；本机基线也没动（修好后下一轮仍会照常推它们）。',
+  'sync.pushDroppedRemoteSections': '本轮载荷不含远端最新快照里的 {count} 个分区（{sections}）：上传后远端最新快照将不再包含它们（旧快照仍在历史里，需要时可以从历史拉回）。',
+  'sync.pushPreserveRemedy': '这里沿不了远端副本：① 修好读权限/磁盘后重试；② 若远端最新快照是加密的（分区清单不可见、取不到明文），关闭加密后重试。',
+  'sync.pushPreserveFailed': '这些分区本轮要沿用远端副本（{sections}），但取不到它的明文（远端快照读不出，或载荷是密文）：再上传一份不含它的快照等于删掉对端那份备份，因此本轮拒绝推送（零远端写入、基线未变）。① 修好读权限后重试；② 关闭加密后重试。',
+  // ---------- 结构性防线（ADV-18/ADV-20 复验收口：外来 sessions 副本 / force 覆盖看不见的远端） ----------
+  'sync.pushForeignSessionsLedgerSkipped': '本轮快照里的会话副本不是本机导出（隔离推送沿用了远端更新的会话）：会话台账本轮不推进（不写会话单元、不产生删除墓碑），否则下一轮会把对端独有的对话判成本机删除、上行墓碑后别的设备会真的删掉它们。快照照常上传，远端那份内容不受影响；sessions 恢复正常导出（或合并到位）后，下一轮会自动补齐台账。',
+  'sync.pushForceOverEncryptedRemote': 'force 强制覆盖：远端最新快照是加密的（分区清单不可见），本轮看不到它带着哪些分区 —— 强制覆盖会把其中那些分区的内容一并从最新快照丢弃（旧快照仍在历史里，需要时可以从历史拉回）。'
 } as const;
 
 export const en: Record<keyof typeof zh, string> = {
@@ -127,8 +151,15 @@ export const en: Record<keyof typeof zh, string> = {
   'sync.layoutBlobRefsInvalid': 'Malformed external reference file: {file}',
   'sync.layoutBlobRefsNoSink': 'Section {section} of the snapshot uses content-addressed external form, but the current channel provides no blob store',
   'sync.layoutFileSectionDirMissing': 'Snapshot is missing the file section directory {prefix} ({section})',
+  'sync.layoutFileSectionHashMismatch': 'The snapshot declares content for the file section {prefix} ({section}), but it read back as an empty section or its content does not match the declared sectionHashes (the remote directory or the external reference was probably deleted)',
+  'sync.layoutAttachmentHashMismatch': 'Section {section} failed its per-file contentHash check when read back ({path}: declared {hash}, got {actual}, {size} bytes): the external blob does not match the reference recorded in the snapshot, refusing to write the wrong bytes into the sync payload',
+  'sync.layoutAttachmentHashMismatchInline': 'Inlined payload of section {section}: file {path} has bytes that do not match the sha256 declared in its own path (declared {hash}, got {actual}, {size} bytes): for an inlined snapshot that path hash is the object identity, so rewritten bytes mean corruption — refusing to read it into the sync payload',
+  'sync.layoutSymlinkUnsupported': 'The snapshot file section {prefix} contains a symbolic link {path}: it may point at files outside the snapshot, so it is refused from being read into the sync payload',
+  'sync.layoutSymlinkUnsupportedRoot': 'The snapshot root directory {prefix} is a link (symlink/junction): it may point to another snapshot, so reading is refused',
   'sync.blobMissing': 'The blob for {path} is missing ({hash}): the remote store is incomplete, refusing to degrade to an empty section',
   'sync.blobCorrupt': 'The blob for {path} failed its hash check (expected {hash}, got {actual}, {size} bytes): the remote store is corrupted, refusing to write back wrong content',
+  'sync.blobContentHashMismatch': 'File {path} declares contentHash {hash}, but its bytes actually hash to {actual}: the contentHash is the blob key, so writing it as declared would fail the read-back self-check — refusing to write',
+  'sync.blobRefPathUnsafe': 'Foreign blob reference carries an unsafe relative path ({path}, blob {hash}): snapshots and blob stores are untrusted input, so an absolute path, backslash or .. segment would write the fetched bytes outside the snapshot directory — refusing to read',
   'sync.webdav.blobHashInvalid': 'Malformed content hash; refusing to write to the blob store: {hash}',
   'sync.scopeDirCreateFailed': 'Cannot create the profile sync directory {dir}: {reason}',
   'sync.scopeAdoptFailed': 'Failed to adopt {file}: {reason}',
@@ -179,7 +210,19 @@ export const en: Record<keyof typeof zh, string> = {
   'sync.deviceNameFallback': 'Unnamed device',
   'sync.git.probeOk': 'Connection OK (remote reachable, credentials accepted)',
   'sync.git.probeReadOnlyHint': 'Only read access was verified: pushing also needs write access (Contents: Read and write for a fine-grained PAT; Allow write access for an SSH deploy key).',
-  'sync.git.cloneAuthFailed': 'Cannot read this repository (HTTP 401/403): the current credential has no read access to it. A fine-grained PAT needs Contents: Read and write — Administration alone is not enough; a classic PAT needs the repo scope.'
+  'sync.git.cloneAuthFailed': 'Cannot read this repository (HTTP 401/403): the current credential has no read access to it. A fine-grained PAT needs Contents: Read and write — Administration alone is not enough; a classic PAT needs the repo scope.',
+  'sync.gistAttachmentsUnsupported': 'This gist channel cannot carry the attachments section: each gist snapshot is a single JSON document with a 512 MiB parse limit, and binary payloads are base64-encoded (another 33%). A push containing attachments is rejected here instead of being trimmed or half-written; use the git / webdav / s3 channel to sync snapshots with attachments.',
+  'sync.attachmentsRefExpanded': 'Attachment references were re-checked against the actual session bytes: {count} referenced object(s) added to the payload (the reference index had trusted an unchanged mtime+size)',
+  'sync.attachmentsRefMissing': '{count} referenced object(s) are not on this machine and were left out of the payload (the push continues)',
+  'sync.attachmentsRefUnreadable': 'Could not read the reference set of {count} session log(s), so the payload self-check was skipped for them (attachments referenced there may be missing)',
+  'sync.attachmentsRefExcluded': '{count} referenced object(s) were left out of this payload by the size gate (they ARE on this machine; raise the per-section limit or clean up big objects and retry)',
+  'sync.pushExportFailedDropped': 'These sections could not be read/exported in this round ({sections}), while the latest remote snapshot or the local baseline carries them: uploading a snapshot without them would delete the other side\u2019s backup, so this push is rejected (no remote write, baseline unchanged). Encrypted snapshots hide their section list from the remote side, which is why the local baseline counts too. Fix the permissions/disk and retry.',
+  'sync.pushPreservedRemoteSections': 'These sections could not be pushed in this round ({sections}): the copy in the latest remote snapshot is kept byte-identical and is not erased by this round, and the local baseline is untouched (they are still pushed normally once the problem is fixed).',
+  'sync.pushDroppedRemoteSections': 'This payload no longer carries {count} section(s) that the latest remote snapshot has ({sections}): the new latest remote snapshot will not include them anymore (the old snapshots stay in the history and can still be pulled).',
+  'sync.pushPreserveRemedy': 'The remote copy cannot be reused here: (1) fix the read permission/disk and retry; (2) if the latest remote snapshot is encrypted (its section list is invisible and the plaintext is unavailable), disable encryption and retry.',
+  'sync.pushPreserveFailed': 'These sections were meant to reuse the remote copy in this round ({sections}), but its plaintext is unavailable (the remote snapshot cannot be read, or the payload is encrypted): uploading a snapshot without them would delete the other side\u2019s backup, so this push is rejected (no remote write, baseline unchanged). (1) fix the read permission and retry; (2) disable encryption and retry.',
+  'sync.pushForeignSessionsLedgerSkipped': 'The session copy in this snapshot is not this machine\u2019s export (the conflict-isolated push reused the newer remote sessions): the session ledger is not advanced in this round (no session units recorded, no deletion tombstones), otherwise the next round would treat the other side\u2019s conversations as deleted locally and push tombstones, which really deletes them on other devices. The snapshot itself is uploaded as usual and the remote copy is unaffected; once sessions export normally again (or the merge lands), the next round fills the ledger in.',
+  'sync.pushForceOverEncryptedRemote': 'force overwrite: the latest remote snapshot is encrypted (its section list is invisible), so this round cannot see which sections it carries \u2014 forcing will also drop the contents of those sections from the latest snapshot (the old snapshots stay in the history and can still be pulled).'
 };
 
 registerMessageCatalog({ id: 'sync-domain', zh, en });

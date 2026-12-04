@@ -28,6 +28,167 @@ This file records release highlights of dsh-config-manager (bilingual: 中文 + 
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-04
+
+> **跨机恢复 Armory 和会话标题配置**
+> **Restore Armory and session title settings across devices**
+
+### 🆕 新增 · Added
+
+- 插件作者现在可以给自己的每个数据目录起名、编号、只挑几个子目录备份、标成「必须有」，导出报告还会提示「这次的声明和上次不一样」（改了目录名也还是同一份数据）。
+  Plugin authors can now name each data directory, give it a stable id, back up only chosen subfolders, mark one as required, and the export report will say when a declaration changed since last time (a renamed folder is still the same data).
+
+### 🔧 变更 · Changed
+
+- 「第三方插件数据」在导出选择里改成说人话：分区与目录都不再用「数据目录 / 大文件」这类泛称，内置插件与第三方声明都能有自己的名字（没起名的就显示路径，悬停补全路径与来源档案）；多条声明区域重叠时同一份文件只进包一次，不再可能产出一份自己都读不了的包。
+  Plugin data is stated plainly now: no more "data dir / large files" placeholders at the section or entry level — built-in plugins and third-party declarations can each have a real name (unnamed ones show their path, with path and origin profile on hover); when declared areas overlap, each file is packed only once, so a bundle can no longer be one this tool refuses to read.
+- 「第三方插件数据」认得更多真实位置了：插件的自述声明现在可以指向 DSH 自己的配置目录（`$DSH_HOME`）之内，DSH 的 `storages/` 与 ds-bot 的工作区会自动落到正确的分区，`$DSH_HOME/plugin-data/<包名>/` 也先留好了位置（DSH 目前还不往那里写）；同一个目录不会再被两个来源各收一份，`extras` 会给这些已被认领的顶层目录让位。跨版本提示：旧版本导入含这些新路径的备份包时，那部分插件数据不会恢复（见「已知限制」）。
+  "Third-party plugin data" now recognizes more real locations: a plugin's own declaration may point inside DSH's config directory (`$DSH_HOME`), DSH's `storages/` and ds-bot's workspace land in the right section automatically, and `$DSH_HOME/plugin-data/<package>/` is reserved up front (DSH does not write there yet). The same directory is never collected by two sources, and `extras` yields to those claimed top-level directories. Cross-version note: older versions will not restore that plugin data when importing a bundle that uses these new paths (see known limits).
+- 插件数据的分类更准了：mnemon 的技能台账现在会跟着走，背景插件的壁纸、视频与字体按「资产」收录而不是「配置」，上传/下载到一半的临时文件不再进包。
+  Plugin data is now classified more accurately: mnemon's skill ledger travels with your backup, the background plugin's wallpapers, videos and fonts count as assets rather than settings, and half-finished upload/download temp files are no longer packed.
+- 「从远端合并到本机」的确认弹窗改成了与导入页同一套分步向导：逐项确认 → 迁移前检查 → 确认 → 执行 → 完成，顶部有步骤条，迁移前检查从页面底部挪成独立一屏（拿不到结果时也照常往下走）。
+  The "merge from remote" confirmation is now the same step-by-step wizard as the import page: review items → pre-migration check → confirm → apply → done, with a step indicator on top; the pre-migration check moved from the bottom of the page into its own screen (and never blocks you when it cannot produce a report).
+
+### 🐛 修复 · Fixed
+
+- 勾选「导出密钥」并加密推送后，目标机可以恢复 Armory 的 MCP 凭据和已保存的 OAuth 授权。普通快照保留目标机已有的密钥值。
+  Encrypted pushes with credentials enabled restore Armory MCP secrets and saved OAuth credentials on the destination. Plain snapshots preserve existing local secret values.
+- 勾选「工作区」后，项目专属的 MCP、全局 MCP 排除清单和 Skill 随各自工作区恢复，可映射到另一台机器的目录。
+  Selecting workspaces restores each project's MCP servers, exclusions and skills into its mapped directory on the other machine.
+- 目标机的会话标题插件只有默认值时，可直接恢复标题模板、供应商、模型和超时设置。
+  A freshly configured session title plugin can now receive the saved template, provider, model and timeout.
+
+- 同步在「上一轮有分区没落地、而远端已有这些分区的新版本」时不再说谎：不再报成「仍在等冲突裁决」，自动同步也不再把它记成通道故障、不弹连接失败通知，而是单独说明「按设计扣下」；手动强制推送现在真的推得动（并明确告知哪些分区被覆盖），有冲突要走的隔离推送也不再被同一条守卫二次拦下。（issue #158）
+  Sync no longer misreports the case where sections did not fully land last round while the remote already has newer copies: it is no longer described as "still waiting for conflict review", automatic sync no longer records it as a channel failure or raises a connection alert, and the reason is stated as a deliberate hold; a forced push now actually goes through (naming which sections get overwritten), and an isolating push that resolves conflicts is no longer blocked a second time by the same guard.
+- 手动「从远端合并到本机」不再一失败就整批回滚、也不再说不出哪项坏了：确认页上可以关掉「任一项失败时整体回滚」，关掉后已成功写入的分区会保留、失败的分区留到下一轮重试，失败项会逐条列出名称与原因，不再只有一句「导入失败」。
+  A manual "merge from remote" no longer rolls everything back on the first failure, and no longer hides which item broke: you can turn off "roll back entirely when any item fails" on the confirmation screen, so sections that applied cleanly are kept, failing sections wait for the next round, and every failed item is listed by name with its reason instead of a bare "import failed".
+
+### 🔐 安全 · Security
+
+- 插件数据里的令牌文件（如 `agent-token.txt`）不再进包：此前只挡得住 `token.json` 这类固定文件名，换个名字就会把令牌打进备份包。
+  Token files inside plugin data (such as `agent-token.txt`) are no longer packed: previously only fixed names like `token.json` were blocked, so a differently named token could end up in a backup bundle.
+
+### 🗑️ 移除 · Removed
+
+- 不再把 dsh-ops 的 `~/.fastctx/` 当作插件数据采集：那是它早期后台组件留下的旧目录，当前版本从不读写它，收进备份只会带上一份永不更新的旧数据。
+  `~/.fastctx/` is no longer collected as dsh-ops plugin data: it is a leftover from its earlier background component, the current version never reads or writes it, and packing it only carried a copy of stale data.
+
+## [0.13.0] - 2026-11-29
+
+> **备份装得下、同步不误推、每处都看得清**：整包上限从 256 MiB 抬到 2 GiB，大包导入改流式解压（单条目 2 GiB 的会话包导入峰值从约 8.5 GiB 降到 0.6 GiB 以内），两端等待上限放宽到 15 分钟；同步会把对话真正用过的附件一起带到另一台机器，读不出或上一轮尚未落地的分区改为沿用远端最新副本而不是从远端删掉，并在通道卡上直接给出「未落地」入口与「立即重试」；新增只读 `dcm audit` 与 `dcm audit --compare`，迁移前后的取舍可对账。界面上常驻说明收掉、同步控件按类型归位，导入的冲突与可执行文件改为按分区、按组决策。
+>
+> **Theme**: Bigger backups, sync that never pushes back, and every step stated plainly: the whole-package limit rises from 256 MiB to 2 GiB and large imports stream to disk (a 2 GiB session log now peaks near 0.6 GiB instead of 8.5 GiB), with 15-minute waits on both sides; sync carries the attachments your conversations actually used, keeps the remote copy of sections it cannot read or that never landed instead of deleting them, and puts an "unlanded" entry with a one-click retry on the channel card; new read-only `dcm audit` and `dcm audit --compare` reconcile what a migration would take; standing explanation text is gone, sync controls are grouped by type, and import conflicts are decided by section and group.
+
+### 🆕 新增 · Added
+
+- 导出会话日志时按 4 MiB 明文块重打包（首帧逐字节原样、其余重编码），同样的历史对话占的 ZIP 体积大约减半；压不动或形状不可判的日志原样保留并附一条告警，降级的还会逐条说明原因并点名到具体文件。
+  Session logs are now repacked in 4 MiB plaintext blocks on export (header frame kept byte-identical, the rest re-encoded); the same history takes roughly half the ZIP size, and logs that cannot be shrunk or are not safely repackable are kept as-is with a warning — each degraded log is now named with its reason.
+- 导入这类备份时，本机已经一致的会话不再被报成冲突，而是显示「已有同一份会话」并跳过写入。
+  Importing such a backup no longer reports already-identical sessions as conflicts: they show as "the same session is already here" and nothing is written.
+
+- 新增只读命令 `dcm audit`：不启动面板也能看清哪些文件已被迁移带走、哪些被跳过（敏感/超大/链接/缓存等）以及哪些还没归属，并在被扫描预算截断时如实说明。
+  New read-only `dcm audit` command: see which files a migration would carry, which are skipped (sensitive, too large, links, caches…) and which are still unaccounted for — and it says so when a scan budget cut the run short.
+- 新增 `dcm audit --compare`：拿两台机器的体检报告直接对账，分「新增 / 移除 / 变更 / 未变」四桶，没有内容摘要时只报「判不了」而不冒充「没变」。
+  New `dcm audit --compare`: diff two machines' audit reports into added / removed / changed / unchanged, and says "cannot tell" instead of pretending "unchanged" when no content digest is available.
+- 导出时可以勾选 extras 分区里的顶层目录，行里直接标出它包含多少文件、共多大；勾上这类整棵目录不再悄悄生效，而是弹窗说明「这一次会带走 N 个文件 / M 字节」并要求确认，取消只退回这一次勾选。
+  Extras top-level directories are now pickable on export and each row states how many files and how much data it covers; checking such a whole-directory row no longer takes effect silently — a dialog says this single click carries N files / M bytes and asks for confirmation, and cancelling undoes only that one check.
+- 导入 extras 时，结构上根本写不进去的条目（撞 key、越出主目录、非法文件名、链接出界）只作为只读清单展示，界面上没有任何开关；会改启动行为或带可执行脚本的目标（启动配置、含 scripts 的插件清单、bat/cmd/ps1/exe）在「预览与决策」里单独成组「包含可执行文件」并排在最后，组内每一项都要自己选「保留当前 / 使用备份」，有未决项时「下一步」不可点；组内提供一键「全部使用备份」，顶部「全部使用备份」也会逐项把它们一起定下来。敏感文件名（精确 `.env`、私钥）另按只读错误显示，不进这个组 —— 它们仍然任何决议都不写。
+  On import, extras entries that structurally cannot be written (key collisions, paths escaping the home directory, illegal names, out-of-bound links) are shown as a read-only list with no control at all; targets that change boot behavior or carry executable scripts (boot config, plugin manifests with scripts, bat/cmd/ps1/exe) now form their own "Includes executable files" group at the end of the preview-and-decide step, where each item has to be decided as keep-current or use-backup one by one and "Next" stays unclickable while any item is undecided; that group offers a one-click "Use backup for all", and the top-level "Use backup for all" settles them one by one too. Sensitive file names (literal `.env`, private keys) show up as read-only errors instead and never enter that group — they are still never written under any decision.
+- 导入结果页尾部新增「还有这些没到位」清单：需要重启才生效的插件、需要重填的凭据、需要手工安装的外部工具与插件、只做了部分覆盖或目标机已有同名内容的条目都逐条列出；有缺口时不再显示「全部完成，无需额外处理」。
+  The import result page now ends with an "still outstanding" list naming what needs a restart, credentials to re-enter, external tools and plugins to install by hand, and items only partially covered or already present on this machine; when anything is outstanding, "All done — nothing else to handle" no longer appears.
+- 同步设置新增「恢复时安装/升级插件」（默认开启）：关掉后应用远端配置只写配置、不装插件，插件分区照常恢复，插件环境留给你之后自己装；开着时安装成功会提示需要重启 DSH 才生效。（issue [#152](https://github.com/xiajiajun516/dsh-config-manager/issues/152)）
+  Sync settings gain "install/upgrade plugins on restore" (on by default): switching it off writes the config without touching the plugin environment — the plugins section is still restored and you install the plugin environment yourself afterwards — while leaving it on says a DSH restart is still needed once the install succeeds. (issue [#152](https://github.com/xiajiajun516/dsh-config-manager/issues/152))
+- 同步设置新增「失败时整体回滚」（默认开启）：关掉后自动同步里某个分区写入失败不再让整轮白做 —— 只有失败的分区整块记为「未落地」（不推进基线、绝不上行，下次同步自动重试），其余分区照常落地并推送；通道卡上会写「N 个分区未落地 · 查看」，可就地点「立即重试一次」。手动「一键同步」不受这个开关影响，仍是整笔回滚。
+  Sync settings gain "Roll back on failure" (on by default): switching it off stops one failed section from making the whole automatic run a write-off — only the failed sections are recorded as not landed (the baseline does not advance and they are never pushed, and the next sync retries them), while the rest land and push normally; the channel card then shows "N sections not landed · View" with a one-click "Retry once now". A manual one-click sync is unaffected and still rolls the whole run back.
+- 导入分析页里「备份包含可执行文件，本插件不会执行它」的那些文件不再一条条刷屏：只显示一个标题加总数，默认收起，展开后按分区（技能、Agent 预设、全局指令、会话、附件、extras 等）分组，每组只列文件路径；这些条目本身仍是只读的，不参与任何决策。
+  Import analysis no longer floods the page with one row per "the backup contains executable files, this plugin will not run them" entry: it shows a single title with the total, collapsed by default, and expanding it groups the files by section (skills, agent presets, global instructions, sessions, attachments, extras and so on) with only file paths listed per group; these entries stay read-only and take no part in any decision.
+- 界面上的「正在运行」不再因切换页面而消失：导入的「分析 / 咨询 / 解锁」、首页「立即备份」、备份计划的手动运行、外部来源导入，切到别的页面再切回来仍显示为进行中，运行结束才恢复可点。
+  Running operations no longer disappear when you switch pages: import analysis, consult and unlock, the home page's "Back up now", a manual run of a backup schedule, and external-source import still show as in progress after leaving the page and coming back, and only become clickable again once the run ends.
+- **远程同步会随历史对话带上它真正用过的附件**：同步哪条对话，就把它引用到的图片与文件一起带到另一台机器，落地后仍能打开；附件体积只在同步预览里如实标出（单个对象超过 100 MiB、一次超过 500 MiB 各给一条提示），不挡下整次同步；gist 通道装不下附件，遇到时直接说明并拒收，而不是「同步成功却发现图没了」。定时备份与自动同步维持原样，不带附件。（issue [#159](https://github.com/xiajiajun516/dsh-config-manager/issues/159)）
+  **Remote sync now carries the attachments your conversations actually used**: syncing a conversation brings along the images and files it referenced, and they still open on the other machine; attachment size is only called out in the sync preview (a note above 100 MiB for a single object and above 500 MiB for one run) and never blocks the sync, while the gist channel — which cannot hold attachments — says so and refuses instead of "succeeding" with files missing. Scheduled backups and automatic sync stay exactly as they were, without attachments. (issue [#159](https://github.com/xiajiajun516/dsh-config-manager/issues/159))
+
+### 🔧 变更 · Changed
+
+- 备份整包上限从 256 MiB 提高到 2 GiB：一次导出就能覆盖更大的会话与附加文件，导入端（界面、导入执行、agent 的导入计划/执行）按同一套限额接收；超出本机可用内存时会提前说明需要多少内存并建议分卷，而不是让导出跑到一半失败。
+  Whole-backup size limit is raised from 256 MiB to 2 GiB: one export now covers much larger sessions and extra files, and every import path accepts them on the same limits (UI, import execution, and the agent's import plan/apply); when memory would not be enough, it says how much is needed and suggests splitting the export instead of failing halfway.
+- 大包与慢盘下的等待上限从 5 分钟放宽到 15 分钟：导出两侧同值（宿主超时后仍等后台写到盘上再清理，不会留下半个文件）；导入由客户端兜底 15 分钟、宿主不设墙钟（可随时取消），只读的导入检查也给了 15 分钟。分钟级的操作不再被界面提前判死。
+  The waiting limit under large bundles and slow disks is raised from 5 to 15 minutes: export uses the same value on both sides (after a host-side timeout it still waits for the background write to land before cleaning up, so no half file is left behind); import is bounded by the client's 15 minutes while the host deliberately sets no wall clock (it stays cancellable), and the read-only import checks also get 15 minutes. Minute-scale operations are no longer cut off early by the UI.
+- 会话日志重打包的单文件阈值提高到 512 MiB：更大的单条日志也能享受体积减半，仍然超出时照样原样保留、不丢数据。
+  The per-file threshold for session-log repacking is raised to 512 MiB, so larger single logs also get the size reduction; anything still over the limit is kept as-is with no data loss.
+- 大备份导入不再把整包解压进内存：超过 64 MiB 的条目（含会话日志）改为流式解压并落临时文件，导入结束自动删除；单条目 2 GiB 的会话日志包导入峰值从约 8.5 GiB 降到 0.6 GiB 以内。
+  Large imports no longer hold the whole archive and its entries in memory: entries above 64 MiB — session logs included — are streamed to temporary files and removed when the import ends, so a bundle with one 2 GiB session log peaks below 0.6 GiB instead of ~8.5 GiB.
+- 导入大备份明显更快：逐分区比对不再把整包重复解压一遍，条目查找也从逐条线性扫描改成索引，导入期间最长的那次界面卡顿从接近 1 秒降到 0.2 秒左右。
+  Importing a large backup is noticeably faster: per-section comparison no longer re-inflates the whole archive and entry lookup uses an index instead of a linear scan, cutting the longest UI stall during an import from just under a second to around 0.2s.
+- 自动应用的范围不再只有「仅低风险分区 / 含 plugins 与 mcp」两档：改成点开「自动应用分区」逐个分区勾选，每行标着低风险或中风险，没在「同步内容」里放行的分区置灰点不了并说明要先勾它，全选与全不选一键到位；一个都不勾就等于远端改动一律停下等你手动合并，还没设置过白名单时仍按原来的风险等级自动应用。
+  Auto-apply scope is no longer a two-option dropdown ("low-risk sections only" / "include plugins and MCP"): opening "Auto-apply sections" now lets you check sections one by one — each row carries its low or medium risk label, sections not allowed under "Sync content" are greyed out and say to check that section first, and select-all / select-none are one click. Checking nothing means every remote change waits for you to merge by hand, and until you save a whitelist the old risk tier still decides.
+- 导入的「预览与决策」不再把所有冲突平铺成一长列：按所属分区分组，每组可折叠（默认展开），组头带该组条数、有未决项时再标出未决数；每个分区组都带两个一键按钮「本组全部保留当前配置 / 本组全部使用备份配置」，危险组（会改启动行为或带可执行脚本的目标）不再单独特判，「包含可执行文件」仍单独成组排在最后。
+  The import preview-and-decide step no longer flattens every conflict into one long column: items are grouped by their section, each group can be collapsed (expanded by default), each group header carries the group's item count and, while anything is still undecided, the undecided count; every section group now carries two one-click buttons, "Keep all current in group" and "Use backup for all in group", with no special case for the risky group (targets that change boot behavior or carry executable scripts), and "Includes executable files" stays its own group at the end.
+- 导入的确认页不再铺一段会话比对说明（一致 / 包内更新 / 本机更新 / 分叉各多少）：只有真要覆盖本机的新消息，或备份包缺附件时，才用一条告警点名数量。
+  The import confirmation page no longer lays out a session-comparison breakdown (identical / newer in the bundle / newer here / diverged): only when the import would really overwrite newer local messages, or the bundle is missing attachments, does a single warning state how many.
+- 同步设置里的常驻解释文字收掉：「失败时整体回滚」那一段整块说明与「自动应用分区」里的两段白名单说明不再占版面，界面只留能改变决定的部分；手动「一键同步」始终整体回滚这条边界改为悬停在开关标签上可读，自动应用分区弹窗只保留一句范围摘要与每行的状态。
+  Standing explainer paragraphs in sync settings are gone: the block under "Roll back on failure" and the two whitelist paragraphs inside "Auto-apply sections" no longer take up space, so only what changes a decision stays on screen; the "manual sync always rolls back as a whole" boundary is now readable by hovering the switch label, and the auto-apply dialog keeps just one scope summary plus each row's state.
+- 同步设置里的控件按类型排在一起：开关（本地改动即时同步、失败时整体回滚、加密备份、导出密钥）集中成一组，下拉（兜底轮询间隔、双侧都改时）紧跟其后，需要点开弹窗的「自动应用分区」单独一行；「自动同步」与「加密与密钥导出」两段的语义不变，变的只是每段内控件的顺序。
+  Controls in sync settings are now grouped by kind: the switches (instant sync on local changes, roll back on failure, encrypt backup, export keys) sit together, the dropdowns (fallback polling interval, when both sides changed) follow, and "Auto-apply sections" — the one row that opens a dialog — gets its own row; the "Auto sync" and "Encryption and key export" sections keep their meaning, only the order of controls inside each changed.
+
+### 🐛 修复 · Fixed
+
+- 深色主题下导入、导出、恢复、市场这些流程页不再比设置面板更暗一档：页面底色改用 DSH 原生的面板色，卡片靠描边分界，与四个主页面和原生设置页一致。
+  In the dark theme, flow pages (import, export, restore, marketplace and so on) are no longer one shade darker than the settings panel: the page surface now uses DSH's native panel color, cards are separated by their border, and the pages match both the four main pages and native settings screens.
+- 点「自动应用分区」不再先关掉设置弹窗再开一个新的：分区目录、会话逐项勾选与自动应用分区现在共用同一个弹窗，切换只换内容，遮罩与卡片的入场动画不再重播，也就不再闪一下。
+  Opening "Auto-apply sections" no longer closes the settings dialog and opens another one: the section list, per-session picking and auto-apply now share a single dialog, so switching only swaps its content — the overlay and card no longer replay their entrance animation, and the flicker is gone.
+- 备份里大小写写法不同的启动配置文件（例如 `Settings.JSON`）不再被当作普通文件直接覆盖：它落到本机就是同一份启动配置，照常进决策页要求逐项选「保留当前 / 使用备份」。
+  A boot config file whose name differs only in letter case (say `Settings.JSON`) is no longer treated as an ordinary file and overwritten outright: on this machine it lands as the same boot config, so it still goes to the decision page and asks keep-current or use-backup item by item.
+- 导入时没有真正写入的条目不再显示成「已应用」：结果里标为告警，缺口清单只说「未写入，需在决策页逐项选择」，不再声称已按原样写入或需要重启。
+  Entries that were not actually written are no longer shown as applied: the result marks them as warnings and the outstanding list says only that nothing was written and the item still needs a per-item choice on the decision page, instead of claiming a raw write or a pending restart.
+- 迁移前咨询不再把整包读两遍：470 MB 备份上耗时从 39–42 秒降到 29–30 秒，结论与理由逐项不变。
+  Consult before migrating no longer reads the entire bundle twice: on a 470 MB backup it drops from 39–42 s to 29–30 s, with identical verdict and reasons.
+- 导出时如果某条会话日志正被写入（末尾一帧还没写完），不再把半截日志装进备份：先重读几轮拿完整字节，仍拿不到就这一次不带该会话并说明是哪几条 —— 宁可这次不带，也不带半截让别人导入后永久缺一段对话。
+  When a session log is still being appended to (its last frame unfinished), export no longer packs the truncated log: it re-reads a few times to get the complete bytes, and if that still fails it leaves those sessions out of this export and names them — better to carry nothing than to carry half a log and leave a permanent hole on the other machine.
+- 导入检查遇到包里末尾被截断的会话日志时，不再判成「内容一致」或「远端更新」，而是明确标成读不出来。
+  The import check no longer calls a truncated session log identical or ahead: it reports it as unreadable instead.
+- 会话分区只能整边落地时（同一会话在两台机器都追加过），报告写明这次按哪一侧落地、另一侧的多少个会话共多少条消息没有进来，不再显示成「已同步，两边一致」。
+  When a sessions section can only land one whole side (the same conversation was appended on both machines), the report now states which side landed and how many conversations and messages from the other side did not make it, instead of presenting the sync as complete and consistent.
+- Windows 上 DSH 正在使用会话日志导致写入失败时，重试窗口从几十毫秒放宽到约 3.8 秒，失败时明确说「文件被占用，关掉后重试」，不再只抛 operation not permitted 并连带整笔导入回滚。
+  When Windows holds a session log open and the write fails, retries now span about 3.8 seconds instead of tens of milliseconds, and the failure says the file is in use and to retry after closing it, instead of surfacing a bare operation-not-permitted and rolling the whole import back.
+- 导入超大条目时改为先写临时文件再原子替换，中途失败不会留下写坏的目标文件。
+  Very large imported entries are now written to a temporary file and moved into place, so a failure halfway never leaves a corrupted target file.
+- 会话归位或改写成功但列表索引没刷新时，结果里会明确说明「重启 DSH 后才会更新」，不再一声不响。
+  When a session moved or was rewritten successfully but its listing index could not be refreshed, the result now says a DSH restart is needed for it to show up, instead of staying silent.
+- 恢复或同步后能看清「哪些项没生效」：插件安装、升级、卸载失败逐条列在结果里，每条带项名与原因，不再只留一句笼统的告警。（issue [#154](https://github.com/xiajiajun516/dsh-config-manager/issues/154)）
+  After a restore or sync you can see exactly which items did not take effect: failed plugin installs, upgrades and removals are listed one by one with the item and its reason instead of a single generic warning. (issue [#154](https://github.com/xiajiajun516/dsh-config-manager/issues/154))
+- 桌面端 2.0.24-next 的新安装布局上，插件安装、升级与卸载恢复可用：以前认不出这种启动方式，操作会停在「desktop 是桌面端独占管理的保留档案，普通 dsh CLI 拒绝操作它」。（issue [#153](https://github.com/xiajiajun516/dsh-config-manager/issues/153)）
+  Plugin install, upgrade and uninstall work again on the newer desktop layout shipped with 2.0.24-next: that launch layout was not recognized, so the action stopped at "the desktop profile is managed exclusively by the Desktop application and the plain dsh CLI refuses to touch it". (issue [#153](https://github.com/xiajiajun516/dsh-config-manager/issues/153))
+- 上一轮没落地完的分区不再被推回远端：上一轮已应用、但有插件项没生效的分区，这一轮推送会把它扣下；如果远端已经有这些分区的新版本，整轮推送直接停下并点名是哪些分区，不会覆盖别人刚推的那份。（issue [#155](https://github.com/xiajiajun516/dsh-config-manager/issues/155)）
+  Sections left unlanded by the previous round are no longer pushed back: a section that was applied but still has plugin items that did not take effect is held out of the next push, and when the remote already carries a newer version of those sections the whole push stops and names them instead of overwriting what someone else just pushed. (issue [#155](https://github.com/xiajiajun516/dsh-config-manager/issues/155))
+- 某个分区这一轮读不出来、或上一轮还没真正落地时，推送不再把它从远端删掉：新快照里沿用远端最新那份副本，本机基线不动，等修好权限或磁盘后下一轮照常推过去。把同步范围收窄成只推选中的分区时，会明确报出「远端最新快照将不再包含这些分区」，并说明历史快照仍然保留。
+  When a section cannot be read this round, or did not actually land last round, pushing no longer drops it from the remote: the new snapshot keeps the copy from the latest remote snapshot and the local baseline stays where it was, so the next run pushes it as usual once the permission or disk problem is fixed. Narrowing the sync scope to just the selected sections now says outright that the latest remote snapshot will no longer contain those sections, and that historical snapshots still keep them.
+- 覆盖面体检不再因为「这台机器上的文件太多」直接报错：条目再多也能正常打开报告，界面照旧只显示一页并如实标出总条数与剩余条数。
+  The coverage check no longer fails just because this machine has a lot of files: any number of entries now opens the report normally, still paginated, with the true total and how many are left.
+- 打开「历史对话」与「附件」分区不再要等近十秒：文件体积改为有界并发统计，附件引用面在启动后后台预热一次，首次打开由 8.7 秒降到 0.7 秒左右，之后即时。
+  Opening the Sessions and Attachments sections no longer takes the better part of ten seconds: file sizes are now measured with bounded concurrency and the attachment reference index is warmed once in the background after startup, taking the first open from 8.7s to about 0.7s and later opens down to instant.
+- 打开「附加文件」的选择器不再干等几秒：整棵目录的枚举与体积统计改为并行，重复打开时直接复用刚刚算过的结果。
+  Opening the extras picker no longer stalls for seconds: directory enumeration and size accounting now run in parallel, and reopening reuses the result computed moments ago.
+- 导出完成后，报告顶部的「已包含 / 未包含 / 不含密钥 / 已脱敏」标签不再贴着面板左边框，与下方正文左缘对齐。
+  After an export finishes, the "included / excluded / no secrets / redacted" badges at the top of the report no longer stick to the panel's left border — they line up with the body text below.
+- 导入时如果某个本机文件读不出来（被占用或没权限），不再把它当成「本机没有」直接覆盖，而是明确报出错误码并跳过写入。
+  When a local file cannot be read during an import (locked or permission denied), it is no longer treated as missing and overwritten: the item is reported with its error code and nothing is written.
+- 导出超时后不再在临时目录留下含明文的备份文件：清理会等后台任务真正结束再进行，最多等 2 秒。
+  A timed-out export no longer leaves a plaintext backup behind in the temp directory: cleanup waits for the background job to finish (up to 2 seconds) before deleting it.
+- 导入大备份时点「下一步」不再像卡死：这一步现在显示「正在生成导入计划」并锁住按钮、提示大备份可能要几分钟，重复点击也不会再并发发出多份请求。
+  Large backups no longer look frozen after clicking "Next": the step now shows "Building the import plan" with the button locked, warns that a big backup can take minutes, and repeated clicks no longer fire duplicate requests.
+- 导入流程里「操作失败」的提示不再跟着你一路走到确认页：换阶段就清掉，只保留当下这一步真实的失败；刷新页面后接着点「确认导入」也不会再被拦下说「尚未完成分析」。
+  An "operation failed" message from an earlier import step no longer follows you all the way to the confirm page — advancing a step clears it, so only a real failure of the current step shows; clicking "Confirm import" after refreshing the page is no longer rejected with "analysis not finished".
+- 换一份备份重新导入时，界面不再先摆着上一份备份的分区与条目：选好新文件就清空旧结果，上一份的分析与计划不会残留到新流程里。
+  Picking a different backup no longer leaves the previous backup's sections and items on screen: choosing a new file clears the old result, so the previous analysis and plan do not leak into the new run.
+- 迁移前咨询不再把本插件自己导出的大备份误判成「阻止执行」：以前会给出「manifest 缺失」「ZIP 路径越界」这类假理由，把一份完好的备份说成损坏。
+  The pre-migration consult no longer blocks a large backup this plugin exported itself: it used to report a perfectly good backup as damaged, citing misleading reasons such as "manifest missing" or "path escapes the ZIP".
+- 导入检查遇到包里末尾帧被截断的会话日志时，会明确告诉你是哪些会话单元、共几个文件受了影响，以及有多少条日志因超限或帧头读不出而没能检查；不再默认这些日志是完整的就照着比对。
+  The import check now names the conversations whose session logs end with an unfinished frame, how many files are affected, and how many logs could not be checked because they were over the size limit or had an unreadable frame header — it no longer assumes such logs are complete and compares them as if they were.
+- 读回快照时，「清单说有内容、盘上却读成空」现在直接报错并点出是哪个分区：目录被删空、只剩占位文件、读目录被系统拒绝，都不再被当成「这个分区本来就没有内容」而静默跳过。
+  Reading a snapshot now fails loudly and names the section when the manifest declares content but the disk reads empty: a cleared directory, a directory holding only the placeholder file, or a denied directory read is no longer treated as "this section has nothing" and skipped in silence.
+- 快照里出现符号链接时拒绝读取并说明是哪一层（快照根、分区根，或中间目录被换成链接），避免把快照之外的文件当成同步内容读进来。
+  Snapshots containing symbolic links are now refused with the layer named (snapshot root, section root, or an intermediate directory swapped for a link), so files outside the snapshot can no longer be read in as sync content.
+
 ## [0.12.1] - 2026-11-27
 
 > **备份和恢复时可以按对话选附件。启动时会补传离线改动，遇到未完整应用的下载则保留远端副本，供下次重试。**
@@ -58,8 +219,8 @@ This file records release highlights of dsh-config-manager (bilingual: 中文 + 
   **Backups carry only the attachments your conversations actually used, grouped under the conversation that used them and shown by real file name**: the export collects just the images and files referenced by the selected conversations instead of copying the whole store (roughly 30% of this machine's 233 MB is never-referenced leftovers), lists each attachment under its conversation with the original file name (P-01-after.png rather than image/png and a hash), takes the attachments along when you check a conversation, still lets you drop a single file, drops a shared attachment as soon as any one of its conversations is unchecked, and never includes orphans; the import check reports how many referenced attachments did not travel with the bundle. The first expansion scans the session logs (about 7 seconds here) and caches the result locally.
 - **对话行改成可展开：子代理会话与附件各归一组**：以前父对话下面把子代理和附件平铺混在一起，看不出层次；现在每条对话行前有展开/收起控件（默认收起），展开后先看到「子代理会话」组、再看到「附件」组，两组标题都缩进在对话行之下、看得出是从属于这条对话，两组各自还能展开与收起；搜索时自动展开到命中的那一行，不会出现「搜到了却看不见」。两组标题前各有一个勾选框：勾一下等于勾上该组全部条目，只勾了一部分时显示横线；在组里勾任何一条子行都会连带把父对话勾上（从附件组挑一张图，它所属的对话也一起带走），取消子行则不会反向取消父对话。
   **Each conversation row now expands into two labelled groups — subagent sessions and attachments**: previously subagents and attachments were flattened together under the parent conversation with no visible hierarchy; every conversation row now has an expand/collapse control (collapsed by default) that reveals a "subagent sessions" group and an "attachments" group, both indented one level under the conversation so the hierarchy is visible at a glance, each collapsible on its own, and searching auto-expands down to the matching row. Each group header carries its own checkbox that picks or clears everything in that group, showing a dash when only some are picked; checking any child row also checks the parent conversation — picking one image from the attachments group brings its conversation along — while unchecking a child never unchecks the parent.
-- **导入页的选择器和导出页一样按对话看附件**：恢复备份时附件也挂在用到它的那条对话下面，显示真实文件名，可整组勾选、也能单独取消；勾对话就会把它的附件一起带进来，「全选」同样不会再漏；没有任何对话认领的附件会单独列在「附件」分区里（以前它们默认会被导入却看不见，也就取消不掉）。同步功能不带附件（附件与这台机器上聊过什么绑定），跨机恢复后导入体检会如实报出缺了多少张。
-  **The import picker now groups attachments by conversation, just like the export picker**: when restoring a backup, each attachment is listed under the conversation that used it with its real file name, can be picked or cleared as a whole group, and arrives together with its conversation (select-all no longer drops them); attachments no conversation claims are listed on their own so they are neither invisible nor impossible to cancel. Sync deliberately leaves attachments out (they are tied to what you talked about on this machine), so a cross-machine restore reports how many are missing.
+- **导入页的选择器和导出页一样按对话看附件**：恢复备份时附件也挂在用到它的那条对话下面，显示真实文件名，可整组勾选、也能单独取消；勾对话就会把它的附件一起带进来，「全选」同样不会再漏；没有任何对话认领的附件会单独列在「附件」分区里（以前它们默认会被导入却看不见，也就取消不掉）。同步功能当时不带附件（附件与这台机器上聊过什么绑定），跨机恢复后导入体检会如实报出缺了多少张 —— 这条限制自 0.13.0 起已被「同步带上被引用的附件」推翻。
+  **The import picker now groups attachments by conversation, just like the export picker**: when restoring a backup, each attachment is listed under the conversation that used it with its real file name, can be picked or cleared as a whole group, and arrives together with its conversation (select-all no longer drops them); attachments no conversation claims are listed on their own so they are neither invisible nor impossible to cancel. Sync deliberately left attachments out at the time (they are tied to what you talked about on this machine), so a cross-machine restore reports how many are missing — that limit was superseded in 0.13.0, when sync started carrying the referenced attachments.
 - **导入前逐条比对同名对话，先说清「会覆盖掉本机多少条新消息」**：体检把包内每条对话与本机同名对话逐事件比一遍，给出「一致 / 包内更新 / 本机更新 / 已分叉 / 本机没有 / 读不出」六态与各自的条数；会覆盖或分叉的会明确报出「几条对话、几条消息会被替换」，确认页也照此显示，并说明导入是以备份包为准的恢复而非追加合并。
   **Same-named conversations are now compared item by item before import, so you know how many newer local messages will be replaced**: the check compares every bundled conversation against its local counterpart event by event and reports identical / newer-in-bundle / newer-here / diverged / not-on-this-machine / unreadable with counts; anything that would be overwritten is called out with the number of conversations and messages, and the confirmation step repeats it while stating that import restores from the bundle rather than appending.
 - **归档、置顶与工作区显示顺序随备份一起恢复**：导出带上哪些对话在归档、哪些被置顶（保持「最近置顶在前」的顺序）、工作区按什么顺序排列，导入后按原样还原（同一对话既归档又置顶时以归档为准；宿主版本不支持对应能力时只告警，不影响其余导入）。
@@ -130,7 +291,6 @@ This file records release highlights of dsh-config-manager (bilingual: 中文 + 
 > **整个插件换过界面之后，救急台和迁移流程也补齐了**：离线救急台（`dcm web`）重排信息架构、换新色板并给出操作反馈，保留策略有了自己的位置；从别的 agent 迁移失败时能一键拿到转换提示词，命令面板（`⌘K`）直达回滚台账，长清单按批展开。同步这边，插件按名字逐条合并、还在等裁决的分区不再悄悄上行，导入插件配置也不再让插件自己的设置页报「配置已被覆盖」。
 >
 > **Theme**: after the interface overhaul, the rescue console and migration flows caught up — a restructured `dcm web` with a new palette and real feedback, retention in its own section, one-click prompt copy for foreign-import failures, direct rollback-ledger navigation from ⌘K, and incremental long lists. On the sync side, plugins merge entry by entry, sections awaiting decisions are never pushed silently, and an imported plugin config no longer makes its own settings page report an override.
-
 
 ### 🔧 变更 · Changed
 
@@ -1035,7 +1195,6 @@ This file records release highlights of dsh-config-manager (bilingual: 中文 + 
   **User-message images no longer disappear on DSH 0.2.1**: after upgrading DSH, any message you sent that carried an image showed only a grey "image cannot be displayed" line (assistant messages and file cards were fine); such messages now hand their text, images, file cards and references back to DSH's own rendering, matching the native bubble pixel for pixel, while the rewind button stays where it was. (issue #92)
 - **回退对话更少掉进「未分组」**：回退出的新会话会更可靠地挂回原工作区 —— 宿主一时读不到子会话的工作目录时，改用它从父对话继承的目录来判断，并自动重试一次；确实挂不上时，具体原因会写进本机的诊断日志，而不是只留界面上一句话、事后查不出为什么。
   **A rewound conversation is much less likely to land in "Ungrouped"**: the session a rewind creates now files back into its original workspace far more reliably - when the host cannot read the child session's directory it falls back to the directory inherited from the parent conversation and retries, and a real failure is written to a local diagnostic log instead of leaving only a one-line UI hint with no way to find out why.
-
 
 ## [0.1.76] - 2026-10-16
 
@@ -3006,7 +3165,6 @@ This file records release highlights of dsh-config-manager (bilingual: 中文 + 
 - 🔇 **Quieter console**: warn/error by default; `DSH_CONFIG_MANAGER_LOG_LEVEL=info` restores verbose output.
 - 🎨 **All 26 UI-audit items fixed**: wrapping + capped scroll for long reports, one canonical section-name map,
   tab overflow hints, accurate error banners, localized close-button labels.
-
 
 ## [0.1.61] - 2026-09-18
 

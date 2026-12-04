@@ -69,6 +69,9 @@ export interface AtomicWriteOptions {
 export interface AtomicWriteSyncOptions extends Omit<AtomicWriteOptions, 'io'> {
     syncIo?: AtomicIoSync;
 }
+/** 「目标被占用」类 errno：rename 遇到它们值得退避重试，也是上层识别「文件正被别的进程使用」的判据。
+ *  导出给适配器层用（同一份判据只允许一处）。 */
+export declare function isRetryableLockCode(code: string | undefined): boolean;
 /**
  * tmp 名中 base 片段清洗：拒绝含 路径分隔符 / .. / 反斜杠 / 控制字符 / Windows 非法字符 的
  * 目标 basename，防止恶意 base 把 tmp 引出目标目录。返回安全 base。
@@ -86,3 +89,13 @@ export declare function atomicWriteFile(target: string, data: string | Uint8Arra
 export declare function atomicCopyFile(src: string, dst: string, rawOpts?: AtomicWriteOptions): Promise<void>;
 /** 同步版原子写（plugin-cli 等同步路径）。语义与 atomicWriteFile 一致。 */
 export declare function atomicWriteFileSync(target: string, data: string | Uint8Array, rawOpts?: AtomicWriteSyncOptions): void;
+/**
+ * 宿主门面写盘的统一入口：会话日志给更长的有界退避。
+ *
+ * DSH 自身会长期持有会话日志句柄（Windows 上是硬占用，rename 返 EPERM），默认 3×25 ms 的
+ * 退避在真机上几乎必然用尽 —— 而写失败会把整个文件判成 Error，进而在 rollbackOnError=true
+ * 下**回滚整笔导入**。sessions/ 前缀因此给 6 轮 60→1920 ms（合计约 3.8 s）；失败文案仍如实
+ * 说「被占用」，绝不伪装成功。判定只认路径里的 sessions/ 段，不看扩展名（.jsonl.zstd /
+ * .jsonl / .json 都可能是会话日志）。
+ */
+export declare function writeHostFile(target: string, relPath: string, data: Uint8Array): Promise<void>;

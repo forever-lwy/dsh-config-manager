@@ -9,6 +9,10 @@ import type { ApplyResult, ConfigAdapter, ExportOptions, ExportSection, ExportUn
  */
 export { USER_PATCH_FILE };
 /**
+ * 计划项 id 的 npm 安装/升级前缀（`plugin:<pkg>`）：adapter 分派与同步侧 gate 共用这一份字面量。
+ */
+export declare const PLUGIN_NPM_ITEM_PREFIX = "plugin:";
+/**
  * 本地源插件打包钩子（由宿主注入，见 src/index.ts createAdapters）。
  * 返回打包结果（含字节与重写后的 spec）；不注入 = 不做本地源打包（保持旧行为）。
  */
@@ -25,6 +29,15 @@ export declare const PNPM_PROFILE_DIR: (profile: string | undefined) => string;
 export declare const PNPM_WORKSPACE_REL: (profile: string | undefined) => string;
 /** 单个 patch 文件随备份迁移的体积上限（issue #35；patch 是纯文本，超过说明放错了东西）。 */
 export declare const MAX_PATCH_FILE_BYTES: number;
+/**
+ * `declareHostBundle` 声明失败的类别（issue #154 / AUD-S2-4）。
+ *
+ * 这类项**不进 npm 安装通道**，失败原因与「装不上」不同（清单缺失 / 读不出 / 形态坏 / 写失败），
+ * 所以单独一档：应用报告的汇总句按类别分句，三个插件分句之外单列一条，数字才对得上。
+ * 同值在 `src/sync/plugin-removals.ts` 出现（那里只计数、不 import 本文件 —— 分层方向是
+ * sync 依赖 core/schema/utils，实现层之间不互相 import）。
+ */
+export declare const BUNDLE_DECLARE_CATEGORY = "bundle-declare";
 export declare class PluginsAdapter implements ConfigAdapter<PluginsSection> {
     readonly id: 'plugins';
     readonly displayName: string;

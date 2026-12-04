@@ -37,12 +37,14 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Context } from '@deepseek-ai/cordis';
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials';
+import { type ZipSafetyLimits } from './utils/zip.ts';
 import { Importer } from './core/index.ts';
 import { DshProfileLauncher, DshProfileManager, DshProfileRuntimeRegistry } from './profiles/index.ts';
 import { type BootSafetyReport } from './core/boot-safety.ts';
 import { type RecoveryExecutorFns, type RecoveryOrchestrator } from './core/recovery-orchestrator.ts';
 import { RunRegistry } from './core/run-registry.ts';
 import { type MsgFunc } from './core/messages.ts';
+import { WorkspaceProjectFiles } from './core/workspace-project-files.ts';
 import { runDshPlugin } from './core/plugin-cli.ts';
 import { type ConfigAdapter, type CredentialsFacade, type FileSystemFacade, type HostContext, type PatchFileFacade, type PluginInfo, type PluginsFacade, type Portability, type SessionMoveResult, type SessionParentRelation, type SessionRewriteResult, type SessionStoreFacade, type SettingsFacade, type SkillStoreFacade, type WorkspaceFacade } from './core/types.ts';
 import { type SelfUpdateOutcome } from './core/self-update.ts';
@@ -66,6 +68,7 @@ import { GitHubAuthRest } from './market/github-repos.ts';
 import { MyRepoService } from './market/my-repo.ts';
 import { StarCache } from './market/star-cache.ts';
 import { type ConfiguredSecretPatterns } from './security/secret-scanner.ts';
+import { type SectionRiskTier } from './sync/auto-apply-sections.ts';
 import type { SectionId } from './schema/types.ts';
 import { type Logger } from './utils/logger.ts';
 import { type SyncScope } from './sync/sync-scope.ts';
@@ -76,7 +79,7 @@ export declare const name = "config-manager";
 /** Services required before the engine can mount (present in every profile). */
 export declare const inject: string[];
 /** Plugin version, kept in sync with package.json ("version"). */
-export declare const PLUGIN_VERSION = "0.12.1";
+export declare const PLUGIN_VERSION = "0.13.1";
 /**
  * Star 引导弹窗指向的 GitHub 仓库（用户引导点 Star 的目标）。
  * 与 package.json 的 repository 字段保持一致；界面不可改（硬编码，参照
@@ -129,7 +132,7 @@ export interface Config {
 /**
  * 本文件保留的 7 条路由的路径（被源码级守卫按文件窗口钉住，见下方 routesList 注释）。
  *
- * 其余 75 条路由的路径**声明在各自的组文件里**（src/routes/*.ts 的 endpoint({ path, methods })）——
+ * 其余 77 条路由的路径**声明在各自的组文件里**（src/routes/*.ts 的 endpoint({ path, methods })）——
  * 新增一条 API 只需那一条声明，不再有「常量表 + 路由对象」两处要同步。
  */
 export declare const API: {
@@ -534,6 +537,7 @@ export declare class ConfigManagerHostContext implements HostContext {
     readonly settings: SettingsFacade;
     readonly credentials: CredentialsFacade;
     readonly plugins: PluginsFacade;
+    readonly projectFiles: WorkspaceProjectFiles;
     readonly workspace: WorkspaceFacade;
     readonly patchFile: PatchFileFacade;
     readonly fs: FileSystemFacade;
@@ -625,7 +629,7 @@ export type RouteEnvInferred = {
     host: ConfigManagerHostContext;
     itemCached: (url: string, itemId: string) => Promise<boolean>;
     knownSyncSectionIds: Set<SectionId>;
-    makeImporter: () => Importer;
+    makeImporter: (limits?: ZipSafetyLimits) => Importer;
     makeMarketReader: () => GitMarketReader;
     makeRecoveryExecutors: (runId: string) => RecoveryExecutorFns;
     makeSyncEngine: (cfg: SyncConfig, engineOpts?: {
@@ -690,6 +694,8 @@ export type RouteEnvInferred = {
         displayName: string;
         portability: Portability;
         defaultIncluded: boolean;
+        riskTier: SectionRiskTier;
+        autoSyncEligible: boolean;
     }[];
     syncSessions: SyncSessionStore;
     tmpDir: string;
@@ -733,6 +739,7 @@ type SelectionView = {
     encrypt: boolean;
     includeSecrets: boolean;
     deletePlugins: boolean;
+    installPlugins: boolean;
 };
 /**
  * Mount the config-manager engine: host context, adapters, and the

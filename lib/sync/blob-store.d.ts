@@ -19,11 +19,23 @@
  */
 import type { FilesSection, SectionId } from '../schema/types.ts';
 /**
+ * 文件相对路径安全检查：拒绝空/'.'/'..'、绝对路径、Windows 盘符、反斜杠、
+ * 含 '..' 或 '.' 片段（防穿越快照根目录）。
+ *
+ * 为什么定义在这里而不是 layout：`refsToSection` 的读路径也要用它（审计 ADV-5），
+ * 而 layout 依赖本模块，反向 import 会成环。layout 仍原样 `export { isSafeRelPath }`，
+ * 既有调用点与 `layout.test.ts` 的 import 不变。
+ */
+export declare function isSafeRelPath(rel: string): boolean;
+/**
  * 走内容寻址外置的分区。
  *
- * 只放 sessions：它单文件可达数十 MB、且连续两次 push 的绝大多数会话字节完全相同，
- * 去重收益最大。skills / pluginFiles 这类分区的条目小且改动频繁，外置只会增加
- * 往返次数而无实际收益（故**不**放进来自动生效）。
+ * 放 sessions 与 attachments：两者的身份**就是内容本身**（会话日志按字节、附件按 `sha256` 命名），
+ * 单对象可达数十 MB，且连续两次 push 的绝大多数字节完全相同 ⇒ 去重收益最大。
+ * attachments 的键天然是内容哈希（`sha256:<hex>` 去前缀即 blob 键），外置后同一张图片在多次快照间
+ * 只占一份字节；加密快照仍不外置（明文进单一密文载荷，见各通道 externalize 的加密短路）。
+ * skills / pluginFiles 这类分区的条目小且改动频繁，外置只会增加往返次数而无实际收益
+ * （故**不**放进来自动生效）。
  */
 export declare const BLOB_SECTIONS: readonly SectionId[];
 /** 单个外置文件的引用。 */
@@ -60,13 +72,37 @@ export interface BlobSink {
 }
 /** FilesSection → 外置引用形态（逐个写入 sink；内容不变则 sink 内部幂等跳过）。 */
 export declare function sectionToBlobRefs(section: FilesSection, sink: BlobSink): Promise<BlobRefsSection>;
+/** 引用自证失败时报什么错。 */
+export interface BlobRefMismatchInfo {
+    /** 引用里声明的哈希（= blob 键 = 分区内的 contentHash） */
+    hash: string;
+    /** 分区内相对路径 */
+    path: string;
+    /** 取回字节的真实 sha256 */
+    actualHash: string;
+    /** 取回字节的字节数 */
+    sizeBytes: number;
+}
+/** `refsToSection` 的可选项。 */
+export interface RefsToSectionOptions {
+    /**
+     * 引用自证（sha256 / 字节数）不符时的错误工厂；缺省 `sync.blobCorrupt`。
+     *
+     * 为什么要能换：`attachments` 分区的逐文件校验必须在**读回阶段**给出自己的错误码
+     * （`sync.layoutAttachmentHashMismatch`），而这个自证发生在本函数里、早于 layout 的
+     * section 级 `sectionHashes` 检查。错误码要是由调用方给不了，分区专属的错误码就永远到不了
+     * 用户眼前（成了死代码，审计 RT-25 的原始诉求）。缺省值保持既有语义：sessions 等分区仍报
+     * `sync.blobCorrupt`。
+     */
+    mismatchError?: (info: BlobRefMismatchInfo) => Error;
+}
 /**
  * 外置引用形态 → FilesSection（逐个取回字节）。
  *
  * 任一 blob 取不到 → **抛错**：那说明远端仓被清理坏/被手工删过。静默降级成空分区会
  * 让「同步成功但对话没了」重演（issue #45 的老问题形态），必须硬失败。
  */
-export declare function refsToSection(refs: BlobRefsSection, sink: BlobSink): Promise<FilesSection>;
+export declare function refsToSection(refs: BlobRefsSection, sink: BlobSink, opts?: RefsToSectionOptions): Promise<FilesSection>;
 /** 从快照载荷收集「被引用的全部 blob 哈希」（GC 用；只认外置形态）。 */
 export declare function referencedBlobHashes(sectionData: unknown): Set<string>;
 /** GC 默认保护窗口：10 分钟内的新 blob 一律不删（避免与并发 push 竞态）。 */

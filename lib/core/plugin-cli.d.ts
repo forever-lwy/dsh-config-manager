@@ -196,6 +196,7 @@ export declare function pluginInstallTarget(pkg: string, input?: PluginInstallTa
 /** 一次 CLI 调用的启动描述（env 只在需要覆写子进程环境时出现）。 */
 export interface DshCliArgv {
     file: string;
+    /** 完整参数串：桌面载体形态 = `[...nodeArgs, cliPath]`（前置参数在前，入口在后）。 */
     args: string[];
     cwd: string | undefined;
     viaShell: boolean;
@@ -205,9 +206,9 @@ export interface DshCliArgv {
 /**
  * 重放启动当前宿主进程的 dsh CLI：
  *  - **Desktop 保留档案（`--profile desktop`）**：普通 dsh CLI 会硬拒绝（见
- *    `utils/desktop-carrier.ts` 的说明），必须改用桌面端自带的 CLI 载体
- *    `@deepseek-ai/dsh-desktop-host/lib/cli.js`（它以 `manageDesktopProfile: true` 启动
- *    runCli，并用桌面端内置 runtime + 内置 pnpm）。检测不到载体时落回下面的通用路径，
+ *    `utils/desktop-carrier.ts` 的说明），必须改用桌面端自带的 CLI 载体（新布局
+ *    `desktop-cli.js` / 旧布局 `cli.js`）。前置参数由载体给（`nodeArgs`），这里只透传 ——
+ *    两代布局的判断**不许**在消费方重做（两处必然漂移）。检测不到载体时落回下面的通用路径，
  *    失败信息由 classifyDshPluginFailure 的 desktop-profile-reserved 分类给可操作说明；
  *  - process.argv[1] 是 dsh 入口（全局 bin / 源码启动的 bin.ts / bin.js）→ 用
  *    当前 Node 重新执行该入口（execArgv 原样保留，cwd 靠近入口保持相对导入可解析）；

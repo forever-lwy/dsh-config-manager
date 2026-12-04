@@ -1,9 +1,15 @@
+import type { DesktopCarrier } from '../utils/desktop-carrier.ts';
 import { isLaunchableShape, type DshProfileLaunchRecord, type DshProfileLaunchResult, type DshProfileShape, type DshProfileStopOutcome } from './dsh-profile-shared.ts';
 /** DSH CLI 的调用形态：node 直启 bin.js，或 PATH 上的 dsh 包装脚本（.cmd 需要 shell）。 */
 export interface DshCliCommand {
     /** 可执行文件（node.exe 或 dsh.cmd/dsh） */
     command: string;
-    /** 固定前置参数（node 形态 = [bin.js 绝对路径]；包装脚本形态 = []） */
+    /**
+     * 固定前置参数，三种形态：
+     *  ① node 直启 = `[bin.js 绝对路径]`；
+     *  ② PATH 包装脚本 = `[]`；
+     *  ③ 桌面载体 = `[...nodeArgs, cliPath]`（新布局 `['--expose-internals', …/desktop-cli.js]`，旧布局 `[…/cli.js]`）。
+     */
     prefixArgs: string[];
     /** 是否经 shell（Windows 的 .cmd/.bat 在 Node ≥ 22 必须经 shell，否则 EINVAL） */
     shell: boolean;
@@ -92,11 +98,23 @@ export declare function parseLaunchUrl(logText: string, port?: number): string |
 /** 日志尾部（失败时回传给用户，避免「启动失败」四个字之外什么都没有）。 */
 export declare function logTail(logText: string, lines?: number): string;
 /**
+ * `defaultResolveCli` 的可注入探针（测试 / 隔离验证用；缺省全部走真实环境）。
+ * 与同文件的 `resolveDirectCliRunner(versions)` 同一手法：导出纯决策函数、副作用可换。
+ */
+export interface DshCliResolutionProbe {
+    /** 待判断的 argv[1]；缺省 `process.argv[1]`。 */
+    argv1?: string | undefined;
+    /** PATH 查找；缺省 `findOnPath`（传 `() => null` 可屏蔽本机安装的 dsh）。 */
+    findOnPath?: (names: readonly string[]) => string | null;
+    /** 桌面载体探测；缺省 `resolveDesktopCarrier({ argv1 })`（与上面的 `argv1` 同一个值，注入才可复现；传 `() => null` 表示当作没有载体）。 */
+    resolveCarrier?: () => DesktopCarrier | null;
+}
+/**
  * 缺省 CLI 定位：宿主进程就是 dsh 启动的，`process.argv[1]` 即 `.../@deepseek-ai/dsh/lib/bin.js`。
  * 校验同目录两级上的 package.json 名字，避免把任意 bin.js 当成 dsh。
  * 推断不出来（如源码树 tsx 直启 / Electron）时回退 PATH 上的 dsh（.cmd 走 shell）。
  */
-export declare function defaultResolveCli(): DshCliCommand | null;
+export declare function defaultResolveCli(probe?: DshCliResolutionProbe): DshCliCommand | null;
 /**
  * 直启 bin.js 用的运行时：宿主是 Electron 时必须以 `ELECTRON_RUN_AS_NODE=1` 当 node 用
  * （桌面端宿主 `process.execPath` 是 DeepSeek Harness.exe，真机实测可正常跑 CLI）。

@@ -5,7 +5,7 @@
  * HostContext 是 m3 定义、m5 实现的 DSH Service 门面（研究报告 §3.2 的叶子方法最小集），
  * 测试用内存 mock 即可驱动完整导出→导入往返。
  */
-import type { EncryptionInfo, Manifest, SectionId, WorkspaceRecord } from '../schema/types.ts';
+import type { EncryptionInfo, Manifest, ManifestExtrasSkipped, SectionId, WorkspaceRecord } from '../schema/types.ts';
 import type { TombstoneKind } from '../schema/tombstones.ts';
 import type { MutationLockPort } from '../utils/env-lock.ts';
 import type { RecursiveListing } from '../utils/recursive-walk.ts';
@@ -13,6 +13,8 @@ import type { PatchChainRead, PatchWriteOutcome } from './patch-chain.ts';
 import type { Logger } from '../utils/logger.ts';
 import type { MsgFunc } from './messages.ts';
 export interface ExportOptions {
+    /** Host-only collector for the separately encrypted MCP credential payload. */
+    mcpSecrets?: Map<string, string>;
     /** 是否包含真实秘密（必须配合 encryption 提供者；缺省 false = 只导状态） */
     includeSecrets: boolean;
     /** 仅导出指定分区（缺省 = 全部默认包含分区） */
@@ -46,6 +48,18 @@ export interface ExportOptions {
     sessions?: {
         limit?: number;
     };
+    /**
+     * 会话日志重打包（**键缺省 / false = 现有行为**，字节与改造前逐字节相同）。
+     *
+     * 语义：开启后导出侧把每份会话日志的**首帧逐字节原样**保留、其余数据帧合并成 4 MiB 明文块重编码
+     * （zstd L9 + checksum），实测包体积降到约 0.5×；任何无法自证的形态整文件原样搬运并计数（导出
+     * 不中断），收益与降级条数写进该分区的 `warnings`。
+     *
+     * 谁开：只有用户手点的导出（宿主侧）传 `true`。同步快照、定时备份、agent 工具与离线 CLI 一律
+     * 不传 —— 它们的产物要与既有字节口径保持一致（判据见计划 A8）。导入侧对重打包包是透明的：事件
+     * 逐条一致，比对结论仍是 `identical`（展示上按 D6 改判 Skip）。
+     */
+    compressSessions?: boolean;
     /** 导出文件路径（缺省自动生成 dsh-config-<date>.zip） */
     outPath?: string;
     /** 导出备注（P0-④：host 写入 exports/.backup-notes.json，随 self 分区迁移；非敏感） */
@@ -62,6 +76,48 @@ export interface ExportSection<T = unknown> {
     }[];
     counts: Record<string, number>;
     warnings: string[];
+    /**
+     * 单分区字节闸门**整单元**剔除的清单（计划 §4 D4 / RT-53；缺省 = 本趟没有剔除）。
+     *
+     * 为什么要有结构化字段而不是只靠 `warnings`：告警文案把单元名折叠成 "(+ N)"
+     * （`MAX_UNITS_PER_GATE_WARNING`），机器侧（SSE 进度、同步报告）读 warnings 拿不到完整清单，
+     * 用户也就没法知道「到底哪个单元没进包」。
+     *
+     * **单元定义因分区而异**（`unitIdOf` 的口径不同，`paths` 的填法随之不同）：
+     *  - attachments：单元 = **一个对象 id**（`sha256:<hex>`）。同一 id 可能折叠多条 relativePath
+     *    （`v1/file-objects/<sha>` 与 `v1/files/<sha>/<name>`，字节还不同），因此必须填 `paths`
+     *    列出该单元被剔除的**全部**路径 —— 只给 unitId，用户没法定位要清理的文件。
+     *  - sessions：单元 = **一整个 `<projectKey>/<sessionDir>`**（一个会话的全部日志一起走）。按路径
+     *    展开会炸成几百条，因此只填 `unitId`、不填 `paths`。
+     *  - 其余分区按各自 `unitIdOf` 的语义，只填 `unitId`（单元 id 本身就是路径前缀，再抄成员没有新信息）。
+     *
+     * 不变量：**有剔除 ⇒ 该次导出不得是「成功且零告警」** —— `warnings` 里必须同时有
+     * `adapter.fileSectionByteLimit` 那一条（产出点见 `src/adapters/file-collection.ts` 的 `collect()`）。
+     */
+    droppedUnits?: {
+        unitId: string;
+        paths?: string[];
+    }[];
+    /**
+     * 预算超限清单（`manifest.extrasSkipped` 的产出源；当前只有 extras 分区会给）。
+     *
+     * 为什么挂在 section 上而不是让 adapter 直接写 manifest：manifest 由 exporter 组装
+     * （`buildManifest`），adapter 拿不到它；section 是两者之间**已有**的那条数据通道，
+     * 多一条通道就等于多一处「谁说了算」。
+     */
+    extrasSkipped?: ManifestExtrasSkipped[];
+    /**
+     * 包内**元数据**条目（当前只有 extras 的 `symlinks.json` / `excluded.json`）。
+     *
+     * 为什么不塞进 `files`：`files` 的相对路径就是 home 相对路径，用户自己的顶层
+     * `symlinks.json` 与包内载体同名 —— 一旦混在 `files` 里，两者按构造就分不开
+     * （计划 §3b：元数据按**固定相对路径**识别，同名用户文件不得被遮蔽）。分开放之后，
+     * `files` 里出现的每一个名字都仍然是「用户文件」，元数据不参与单元、不参与导入。
+     */
+    metaFiles?: {
+        relativePath: string;
+        data: Uint8Array;
+    }[];
 }
 /**
  * `/export-preview` 的只读摘要（内存中间表示，**不是格式的一部分**）。
@@ -104,6 +160,16 @@ export interface ExportUnit {
     fileCount?: number;
     /** 单元体积（字节；文件类 = 成员文件合计） */
     sizeBytes: number;
+    /**
+     * 超大单元标记（计划 §3o RT16-6）：adapter 侧给出的**可判定**判据，界面据此决定要不要弹确认框。
+     *
+     * 为什么不在 adapter 里弹窗：host 侧不碰界面；而「整棵顶层目录一次点击授权」这件事的确认属于
+     * 视图层（S8/S9）。这里只提供事实（文件数 + 体积），阈值判据留在产生它的 adapter 里。
+     */
+    needsConfirm?: {
+        fileCount: number;
+        sizeBytes: number;
+    };
     /** 原子组：必须与本单元同进同出的其它单元 id（如 pnpm-workspace.yaml ↔ patch 文件） */
     lockedWith?: string[];
     /**
@@ -170,12 +236,31 @@ export interface ExportUnit {
      */
     relatedAreas?: readonly PluginAreaRef[];
 }
+/** 声明来源：这条区域是被「哪个档案里安装的插件」声明出来的（内置来源没有这个字段）。 */
+export interface PluginSourceRef {
+    readonly packageName: string;
+    readonly profile: string;
+}
 /** 插件数据区域引用（pluginData / pluginAssets；只读展示用，不参与勾选契约）。 */
 export interface PluginAreaRef {
     section: 'pluginData' | 'pluginAssets';
+    /** 区域所在的根（缺省按 osHome）：dshHome 区域的单元 id 必须带 `@$` 前缀，否则树里恒判 absent */
+    root?: 'osHome' | 'dshHome';
     /** home 相对 POSIX 路径 —— 就是该分区单元的 id 后缀（\`pluginData:.mnemon/runtime\` 的末段） */
     relPath: string;
     role: 'config' | 'assets';
+    /** 声明方给的显示名（缺省 = 没写）。展示用，绝不参与勾选/导出契约。 */
+    label?: string;
+    /**
+     * 声明方给的稳定身份（`dsh.dataDirs[].id`）。给了它，单元 id 用它而不是路径 —— 目录改名
+     * 不会让用户的勾选悄悄漂走。展示用之外**只**影响单元 id，不进包、不参与冲突判定。
+     */
+    areaId?: string;
+    /**
+     * 这条区域来自哪份「已安装插件」的声明（档案名 + 包名）。**展示用**：数据本身在系统主目录、
+     * 与档案无关，换档案后同一份数据仍在这里；界面必须说清它属于哪个档案，别让用户以为当前档案在用它。
+     */
+    source?: PluginSourceRef;
 }
 export interface ValidationResult {
     valid: boolean;
@@ -199,6 +284,8 @@ export interface SecretScanner {
     scanText?(text: string): SensitiveHit[];
 }
 export interface NamespaceInfo {
+    /** Explicit profile overrides, when distinguished by the host. */
+    user?: unknown;
     value: unknown;
     base?: unknown;
     revision: number;
@@ -624,6 +711,7 @@ export interface SessionFormatProbeResult {
 }
 /** DSH 运行时门面：m3 只依赖此接口；m5 用真实 ctx.settings/credentials/… 实现 */
 export interface HostContext {
+    projectFiles?: import('./workspace-project-files.ts').WorkspaceProjectFiles;
     platform: string;
     arch: string;
     homeDir: string;
@@ -650,7 +738,7 @@ export interface HostContext {
      * **系统 home 的绝对路径**（宿主解析；缺省 = 进程 `homedir()`）。
      *
      * 为什么需要：一部分第三方插件把数据放在 **$DSH_HOME 之外**（`~/.dsh-wallpaper-engine/`、
-     * `~/.mnemon/`、`~/.fastctx/` …），而 `fs` 被**限制在 $DSH_HOME 内**（越界即抛
+     * `~/.mnemon/`、`~/.dsh/.dsh-any-background-data/` …），而 `fs` 被**限制在 $DSH_HOME 内**（越界即抛
      * `host.fsPathEscape`）。`pluginData` / `pluginAssets` 两个分区的 ref 因此以**系统 home 为根**
      * （见 `core/backup.ts` 的 `OS_HOME_FILE_SECTIONS`）。
      *
@@ -776,6 +864,9 @@ export interface PathIssue {
     section?: SectionId;
 }
 export interface SnapshotTarget {
+    workspacePath?: string;
+    /** Mapped registry path for restoring records whose id differs between devices. */
+    recordPath?: string;
     adapter: SectionId;
     ref: string;
     /**
@@ -847,10 +938,15 @@ export interface PlanItem {
         target: number;
     };
     /**
-     * P3：本项对应的会话单元**与本机同名会话的逐条比对结论**（只读展示，不改变 kind/conflict）。
+     * P3：本项对应的会话单元**与本机同名会话的逐条比对结论**（展示字段；唯一会动 kind 的场合见下）。
      *
      * 为什么必须下沉到计划项：用户勾选/取消的是计划项，而「这一条会把本机多出来的 40 条消息
      * 覆盖掉」这句话只有挂在这一项上才指认得清。缺失 = 未比对（本机没有同名会话 / 未跑比对）。
+     *
+     * 唯一例外（D6）：导出侧重打包过的会话日志「字节不同、事件逐条一致」，文件哈希判等必然判
+     * 冲突；此时 `verdict === 'identical'` 且两侧都没有单边领先的事件条数 → 该项被改判 `Skip`
+     * （不写入任何内容），description 换成 `import.sessionIdentical`。判定只在
+     * `session-verdict-plan.ts` 一处，且不碰 `Error` 项与其它分区。
      */
     sessionVerdict?: SessionVerdictFlag;
     conflict?: ConflictDecision;
@@ -865,6 +961,15 @@ export interface ApplyResult {
     message?: string;
     needsRestart?: boolean;
     warning?: boolean;
+    /**
+     * 失败类别（issue #154 的结构化归因；**可选，缺省 = 适配器没给出类别，引擎不猜**）。
+     *
+     * 只有真正「尝试了但没生效」的分支才该带它，例如插件通道的
+     * `'plugin-install'` / `'plugin-update'`；其它 warning（目标不可达、需人工映射）
+     * 没有稳定类别，保持省略。引擎把它原样带到 `ExecutedItem.category` →
+     * `ImportIneffectiveItem.category`，供上层按类别分句，而不是让用户数同质告警。
+     */
+    category?: string;
 }
 /**
  * 同名会话的比对结论。
@@ -1062,6 +1167,8 @@ export interface ExecutedItem {
     /** 用户主动跳过（导入中点击「跳过当前插件」）：status 为 skipped 且此标记为 true。
      * 结果页据此区分「用户跳过」与「引擎跳过」，并提供重试入口。 */
     skippedByUser?: boolean;
+    /** 失败类别（透传自 `ApplyResult.category`；缺省 = 该项所属适配器没给出类别） */
+    category?: string;
 }
 /**
  * 本次导入「没有生效」的计划项（`status: 'warning'`：非致命失败，未触发回滚也不计入失败）。
@@ -1083,6 +1190,22 @@ export interface ImportIneffectiveItem {
     adapter: string;
     /** 如实原因（已含可复制的手动修复提示） */
     message?: string;
+    /**
+     * 失败类别（issue #154）：插件通道用 `'plugin-install'` / `'plugin-update'` /
+     * `'plugin-remove'`；缺省 = 适配器没给出类别（不猜、不按 itemId 前缀推导）。
+     *
+     * 上层据此把「N 条同质告警」折成「N 个安装失败、N 个更新失败」，
+     * 并让「部分应用不得回推」有稳定判据（谁没落地、落的是哪一类）。
+     */
+    category?: string;
+    /**
+     * 该项**真正所属的分区 id**（issue #154）：插件项恒为 `'plugins'`。
+     *
+     * 必须与 `adapter` 分开：`adapter` 是展示字符串（插件项取到的是 `'plugin'`），
+     * 不能当分区 id 用（`plugin` 不是 `SectionId`）。这里取「当前正在执行的那个适配器」
+     * 的 `id`，不从 `itemId` 前缀猜。
+     */
+    sectionId?: SectionId;
 }
 export interface ImportResult {
     ok: boolean;
@@ -1137,6 +1260,15 @@ export interface ImportResult {
         }[];
         unchecked: string[];
     };
+    /**
+     * 本轮 executed 的 `itemId` → 分区 id（含 `<adapter>:finalize` / `:finalizeImport` 这类收尾项）。
+     * 缺省 = 老结果无此信息（调用方按「映射不到」的保守侧处理）。
+     *
+     * 为什么必须由 analyzer 透出：收尾项不在 `plan.items` 里，只按计划建表必然把它们判成
+     * 「无法归属」⇒ 整轮 applied 全记未落地；按 itemId 前缀反推分区会误判（`plugins:install:xxx`）。
+     * 字段只增不改：旧调用方忽略即可。
+     */
+    executedSectionIds?: ReadonlyMap<string, SectionId>;
 }
 export interface ImportContext {
     manifest: Manifest;
@@ -1154,6 +1286,34 @@ export interface ImportContext {
     /** 消息翻译器（analyzer 注入；适配器用它生成计划项描述/校验/结果消息） */
     msg: MsgFunc;
     /**
+     * 超大文件条目的**落盘旁路表**：ZIP 内相对路径 → 已解压到临时目录的文件。
+     *
+     * 只由 analyzer 在「文件后端 + 条目 > EXTERNAL_ENTRY_THRESHOLD」时注入；sync / export
+     * 永不经过它。适配器**必须**先声明 `supportsExternalEntries` 才能拿到它；拿到后
+     * `files[].data` 是空字节（内容在盘上），只能用 `path` 做流式比对 / `copyFile` 落盘。
+     * 临时文件的生命周期 = 一次 `analyzeImport` / `createImportPlan` / `executeImportPlan` 调用，
+     * 调用结束（含失败）由 analyzer 整体删除。
+     */
+    externalEntries?: ReadonlyMap<string, {
+        path: string;
+        size: number;
+    }>;
+    /**
+     * 会话日志扫描摘要（跨适配器共享；**只放摘要，绝不缓存原始行文本**）。
+     *
+     * 键 = 分区内相对路径（`sessions` 分区 `files[].relativePath` 的 POSIX 形态，不带
+     * `sessions/` 前缀）；值 = 该日志的事件条数 + 被引用的 attachmentId 集合。
+     *
+     * 生产者只有 sessions（比对/统计那一趟解码顺手写入），消费者只读：命中时省掉一次
+     * 同日志解码，**未命中必须自己解**（没有共享数据 ≠ 这条日志没有引用）。
+     * 值里没有 mediaType/name 这类逐引用的元数据，所以需要真名/MIME 的消费者仍要自己解 ——
+     * 摘要是「省重复解码」的通道，不是「替代解析」的通道。
+     */
+    sharedLogScan?: Map<string, {
+        events: number;
+        attachmentIds: Set<string>;
+    }>;
+    /**
      * 执行日志回调（executeImportPlan 注入；适配器在发出子进程命令等动作时调用）。
      * 行文本只允许非敏感内容（命令/操作摘要），绝不写入密钥/密码/补录值；
      * Dry Run / 分析阶段未注入（undefined），调用方可空调用。
@@ -1168,6 +1328,9 @@ export interface ImportContext {
 }
 export type SnapshotEntryKind = 'settingsNamespace' | 'credential' | 'patchLine' | 'file' | 'workspaceRecord';
 export interface SnapshotEntry {
+    workspacePath?: string;
+    /** Mapped registry path for restoring records whose id differs between devices. */
+    recordPath?: string;
     kind: SnapshotEntryKind;
     adapter: SectionId;
     ref: string;
@@ -1414,6 +1577,14 @@ export interface ConfigAdapter<TSection = unknown> {
      * （`corrupt session log … header id and cwd identify …`，issue #45 ④ 实测）。
      */
     readonly fileCollection?: boolean;
+    /**
+     * 可选：本适配器**理解** `ImportContext.externalEntries`（超大条目已落盘、`files[].data` 为空）。
+     *
+     * 为什么是显式开关而不是约定：analyzer 无法知道适配器会不会把空 `data` 当内容写出去
+     * （那等于静默丢文件）。因此只有打开它的适配器才会收到旁路表；包里有超大条目、而对应
+     * 适配器没打开 ⇒ analyzer **硬失败**（`import.externalEntryUnsupported`），绝不静默降级。
+     */
+    readonly supportsExternalEntries?: boolean;
     /** 读取当前 DSH 该类别配置 → 导出数据（无秘密值）。
      *  实现方应尊重 `options.includeItems?.[this.id]`（条目级选择，见 adapters/units.ts）。 */
     export(ctx: HostContext, options: ExportOptions): Promise<ExportSection<TSection>>;
@@ -1489,7 +1660,12 @@ export interface ConfigAdapter<TSection = unknown> {
      * 为什么放在适配器而不是 analyzer：解日志要 zstd 帧与首帧能力，那属于会话字节工具
      * （AGENTS.md 分层纪律：core 不 import 会话字节工具）。纯比对算法在 core/session-compare.ts。
      */
-    compareSessions?(ctx: HostContext, data: TSection): Promise<SessionCompareSummary | null>;
+    compareSessions?(ctx: HostContext, data: TSection, 
+    /** P3：导入旁路表（大日志落在临时文件里）；缺省 = 全部读内存（老路径） */
+    externalEntries?: ReadonlyMap<string, {
+        path: string;
+        size: number;
+    }>): Promise<SessionCompareSummary | null>;
     /** 分析导入数据与目标 DSH 的差异 → 计划项（纯计算，零写入） */
     analyzeImport(data: TSection, ctx: ImportContext): Promise<PlanItem[]>;
     /**

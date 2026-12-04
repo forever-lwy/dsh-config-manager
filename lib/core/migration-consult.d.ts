@@ -37,16 +37,35 @@ export interface MigratabilityResult {
     sections: SectionId[];
     errors: string[];
 }
+/**
+ * 文件类分区条目的**摘要**（内容不再驻留）。
+ *
+ * 为什么改摘要：咨询只评分、不写盘，`sectionFiles` 除本模块外没有消费方（评分只读 `sections`）；
+ * 旧实现把整条 entry 读成 `Uint8Array` 攒进 Map，470 MB 的包等于咨询期再驻留 470 MB。
+ * 敏感命中样例不在这里 —— 它们带路径与行号，进 `sensitiveHits`。
+ */
+export interface ConsultSectionFileSummary {
+    /** 解压后字节数（读取时顺带量出，用于展示规模） */
+    bytes: number;
+}
 /** 归一化后的源数据（宿主按源类型读取填充；核心只做评分） */
 export interface ConsultSourceData {
     source: ConsultSourceRef;
     manifest: Manifest | null;
     manifestIssues: ManifestIssue[];
     sections: Map<SectionId, unknown>;
-    sectionFiles: Map<string, Uint8Array>;
+    sectionFiles: Map<string, ConsultSectionFileSummary>;
     checksums: Record<string, string> | null;
     checksumIssues: string[];
+    /** **真正的** Zip Slip（条目名越界）；解析/读取失败**不**进这里，见 `zipParseFailure` */
     zipSlipIssues: string[];
+    /**
+     * ZIP 解析/读取失败原因（null = 读成功）。
+     *
+     * 与 `zipSlipIssues` 分开的理由：两者曾共用一个槽位，于是「压缩数据总量超过上限」被渲染成
+     * 「ZIP 路径越界」，用户拿到的原因全是假的。这类失败必须报「无法读取备份包：<原因>」。
+     */
+    zipParseFailure: string | null;
     encrypted: boolean;
     containsSecrets: boolean;
     sourceDsh: string;

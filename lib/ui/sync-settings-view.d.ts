@@ -77,6 +77,11 @@ export interface SyncChannelSettings {
      * 会执行 `dsh plugin remove`。勾上 = 用户显式授权手动合并与自动同步都删。
      */
     deletePlugins: boolean;
+    /**
+     * 恢复时安装/升级插件（issue #152，缺省 **true**）：开 = 按导入计划尽力 `dsh plugin install / update`；
+     * 关 = 只写配置、不碰插件环境。与 `deletePlugins` 方向刻意相反（那条缺省关：破坏性动作要显式授权）。
+     */
+    installPlugins: boolean;
     encryptPassword: string;
     encryptPasswordConfirm: string;
     /** 本机凭据库里是否已有密码（只回布尔，值永不回浏览器） */
@@ -145,6 +150,8 @@ export interface SyncSelectionRequestBody {
     encrypt: boolean;
     includeSecrets: boolean;
     deletePlugins: boolean;
+    /** issue #152：缺字段 = 开（旧客户端不传时行为与改造前一致） */
+    installPlugins: boolean;
     encryptPassword?: string;
     decryptPassword?: string;
     clearEncryptPassword?: boolean;
@@ -158,6 +165,7 @@ export interface SyncSelectionPatch {
     encrypt?: boolean;
     includeSecrets?: boolean;
     deletePlugins?: boolean;
+    installPlugins?: boolean;
     encryptPassword?: string;
     decryptPassword?: string;
     clearEncryptPassword?: boolean;
@@ -171,6 +179,7 @@ export interface SyncChannelSettingsPatch {
     encrypt?: boolean;
     includeSecrets?: boolean;
     deletePlugins?: boolean;
+    installPlugins?: boolean;
     encryptPassword?: string;
     encryptPasswordConfirm?: string;
     encryptPasswordSaved?: boolean;
@@ -186,6 +195,7 @@ export interface SyncChannelBackfill {
     encrypt: boolean;
     includeSecrets: boolean;
     deletePlugins: boolean;
+    installPlugins: boolean;
     encryptPasswordSaved: boolean;
     decryptPasswordSaved: boolean;
     autosyncEnabled: boolean;
@@ -198,6 +208,7 @@ export interface SyncSelectionLike {
     encrypt?: boolean;
     includeSecrets?: boolean;
     deletePlugins?: boolean;
+    installPlugins?: boolean;
 }
 /** 按通道的自动同步状态（/sync/status 的 autosyncByChannel[ch]）。 */
 export interface SyncAutosyncLike {

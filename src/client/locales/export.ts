@@ -59,8 +59,6 @@ export const zh = {
   // —— 「插件与扩展」组内嵌的插件树（插件 → 清单条目 / 数据目录 / 大文件）——
   'picker.pluginRoot': '插件',
   'picker.pluginLeafPlugin': '插件清单条目',
-  'picker.pluginLeafConfig': '数据目录（配置）',
-  'picker.pluginLeafAssets': '大文件（壁纸 / 数据库）',
   'picker.pluginAreaUnread': '未读取',
   'picker.pluginAreaAbsent': '无内容',
   'picker.bucketPlugins': '插件分区的其他条目（补丁行 / pnpm-workspace.yaml）',
@@ -93,6 +91,14 @@ export const zh = {
   'import.consult.unavailable': '暂时无法生成咨询报告（不影响继续导入）。',
   'import.picker.title': '选择要导入的内容',
   'import.picker.hint': '不勾选的条目不会被导入、也不会进快照；随时可以回到这一步修改。',
+
+  // —— 整棵顶层目录（extras 的 needsConfirm；计划 §3j / RT16-6）——
+  // 一次勾选 = 授权一整棵树，必须在勾选前（徽章）与提交前（弹窗）两处都说清规模。
+  'export.needsConfirm.badge': '整棵目录 · {files} 个文件 / {size}',
+  'export.needsConfirm.title': '确认导出这一整棵目录',
+  'export.needsConfirm.message': '这一步会把整个顶层目录的内容全部写进备份包，不会逐文件询问。\n\n本次合计：{count} 个目录、{files} 个文件、约 {size}。\n\n{list}',
+  'export.needsConfirm.unitLine': '· {label}（{files} 个文件 / {size}）',
+  'export.needsConfirm.confirm': '确认导出',
 } as const;
 
 export const en: Record<keyof typeof zh, string> = {
@@ -147,8 +153,6 @@ export const en: Record<keyof typeof zh, string> = {
   // —— Plugin tree embedded in the Extensions group (plugin → list entry / data dirs / large files) ——
   'picker.pluginRoot': 'Plugins',
   'picker.pluginLeafPlugin': 'Plugin list entry',
-  'picker.pluginLeafConfig': 'Data dir (config)',
-  'picker.pluginLeafAssets': 'Large files (wallpapers / databases)',
   'picker.pluginAreaUnread': 'Not read yet',
   'picker.pluginAreaAbsent': 'No content',
   'picker.bucketPlugins': 'Other entries of the plugins section (patch lines / pnpm-workspace.yaml)',
@@ -179,4 +183,10 @@ export const en: Record<keyof typeof zh, string> = {
   'import.consult.unavailable': 'The consultation report is unavailable right now (importing can still continue).',
   'import.picker.title': 'Choose what to import',
   'import.picker.hint': 'Unchecked items are neither imported nor snapshotted; you can come back to this step anytime.',
+
+  'export.needsConfirm.badge': 'Whole directory · {files} files / {size}',
+  'export.needsConfirm.title': 'Export this whole directory?',
+  'export.needsConfirm.message': 'This writes the entire top-level directory into the backup — there is no per-file prompt.\n\nTotal: {count} directories, {files} files, about {size}.\n\n{list}',
+  'export.needsConfirm.unitLine': '· {label} ({files} files / {size})',
+  'export.needsConfirm.confirm': 'Export',
 };

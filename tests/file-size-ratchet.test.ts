@@ -24,6 +24,11 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 /** 路径 → 行数上限（当前实测值，只许下调）。 */
 const CEILINGS: Record<string, number> = {
+
+  // 1368 → 1402（2026-11-29，审计 AU-2）：带根 ref 的快照/回滚必须走「按根换门面」的解析，
+  // `fileTargetFor` 改用新的 resolveFileTargetWithFs（含 import 展开成多行、一行 try 内的两次取值）；
+  // 是真缺陷（@$/… 的 ref 原先会读到系统 home 下同名路径、快照等于没备）的修复本体，不是新功能。
+  // 降回 1400 的拆解口径：`fileTargetFor` / `fileFp` 可整体下沉到 core/file-target.ts（留后续票）。
   'src/core/rollback-point.ts': 5980,
   // 4389 → 4135（2026-11-04）：调度/心跳/缓存清理下沉到 src/core/host-schedulers/，
   // parseSyncBody 家族下沉 route-support.ts；理由与残留见 tech-debt #23。
@@ -39,7 +44,13 @@ const CEILINGS: Record<string, number> = {
   'src/index.ts': 3796,
   // 2213 → 2209（2026-11-14，同步缺陷 P2）：待裁决的纯状态写入下沉到 src/sync/pending-merge.ts，
   // 引擎只留 3 行委托（recordPendingMerge / pendingMergeFor / writeMergeBaseline）。
-  'src/sync/sync-engine.ts': 2209,
+  // 2209 → 2237（2026-11-25，issue #155 / D-4）：未落地分区不得回推 —— 纯逻辑全部下沉到
+  // src/sync/unlanded.ts，引擎只留接线：推进/清除判定两处调用、skipped:'all-unlanded' 两个新分支
+  // （push 与 previewPush 各一处）+ 两处类型/文档注释；拆解计划见 tech-debt #26。
+  // 2233 → 2237（2026-11-28，需求 2 / 分区级部分落地）：相对 HEAD 只 +4 —— rollbackOnError 归一化 1 行、
+  // settleApplyOutcome 接线（替掉原 settleLandedSections 调用）1 行、早返回条件带 settled.partial 与
+  // unlandedSections 透出 1 行、失败分支守卫改用归一化值 1 行；判定/结算/报告字段全在 src/sync/partial-apply.ts。
+  'src/sync/sync-engine.ts': 2237,
   // 2166 → 2221（2026-11-04）：恢复面板「写盘进行中」瞬态切片 + begin/endRecoveryWrite
   // （不落盘，PersistedRecoveryState 显式 Omit 'write'），是 tech-debt #7 的修法本体。
   // 2221 → 2226（2026-11-09，issue 131）：git 子目录前缀 gitSubdir 进 sync 切片 ——
@@ -49,10 +60,33 @@ const CEILINGS: Record<string, number> = {
   // 是真缺陷的修复本体，不是新功能；拆解计划见 tech-debt #25。
   // 2245 → 2144（2026-11-21，P1-P4）：落盘前的值级脱敏（默认拒绝 + 引用/深度缓存）下沉到
   // src/client/run-store-redact.ts，导出面不变。
-  'src/client/run-store.ts': 2144,
+  // 2144 → 2149（2026-11-30，一键同步手动 apply 可取消整体回滚）：`SyncStoreSlice` 新增
+  // `rollbackOnError` 布尔偏好 —— 类型 1 行 + defaultSyncState 1 行 + toSyncStoreSlice 1 行
+  // + toPersistedState 白名单 1 行 + 旧载荷兜底 1 行（`!== false` ⇒ 缺字段回落 true，升级不改
+  // 失败语义），**无新逻辑**；同轮已压缩本文件 5 行既有注释抵消一部分。拆解计划同 tech-debt #24
+  // （sync 表单切片整体下沉），不另立条目。
+  'src/client/run-store.ts': 2149,
   // 1481 → 1440（2026-11-21，P1-P4）：分析期会话体检（格式探针 / 逐条比对 / 计划项标记）
   // 下沉到 src/core/session-analyze.ts，纯函数 + 显式入参。
-  'src/core/analyzer.ts': 1440,
+  // 1440 → 1489（2026-11-26，P2 导入内存）：整包不驻留 + 超大条目落盘旁路。+49 行全部是本轮
+  // 修法本体：文件后端分支与峰值复核（loadBundle）、条目落盘与旁路表/分区集合（extractSections）、
+  // analyzeBundle 拆成「临时目录生命周期 + 带旁路的一次分析」（外层 finally 清理 + 适配器守卫）。
+  // 没有可外移的纯逻辑：临时目录生命周期必须贴住「一次 analyzeBundle 调用」，
+  // 旁路表必须与 files[] 同一轮循环产出（外移就得把 archive/临时目录再传两层）。
+  // 1489 → 1500（2026-11-26，P3 会话日志旁路）：executeImportPlan 自己持有旁路临时目录
+  // （原先进 analyzeBundle 就被 finally 删掉，apply 阶段会读到不存在的文件），净 +11 行。
+  // 增量是「一次调用本身的生命周期」，没有可外移的纯逻辑；缩进变化不计行数。
+  // 1500 → 1501：同一工作区里另一路在途改动（issue #154 的分区归属投影）被共享树的
+  // checkpoint 提交一并带进本文件（b6b16021），如实计入上限而不是把别人的改动算作我的。
+  // 1501 → 1503（P3 指纹流式）：`fileFp` 对真实磁盘上的大文件改走分块 sha256（否则
+  // 每条 2 GiB 会话日志会整读一份缓冲，apply 前后各一次）；测试门面仍走门面读。
+  // 上限取**提交版**行数 1505（HEAD + 我的 fileFp 增量）：同工作区里另一个在途重构把
+  // `needsRestart` 内联省掉两行，树内因此显示 1503；按提交版留额度，别让别人的省行
+  // 变成我的「余量」。
+  // analyzer.ts 不再登记（2026-11-27，T3 方案 B）：完整性扫描从 loadBundle 迁进
+  // analyzeBundleWith 并与分区提取合并成一次 inflate（新模组 core/analyzer-integrity.ts），
+  // 1505 → 1368 行，已低于 1400 阈值 —— 按 F-02 的口径出表；要它重新受棘轮约束，
+  // 得等它再涨回 1400 以上并同轮登记新上限。
   'src/client/sync/SyncPanel.tsx': 1590,
   // src/cli/actions.ts 不再登记：2026-11-13 审计修复把只读事实层与写入门下沉到
   // src/cli/control-state.ts / src/cli/write-gates.ts，本文件 1610 → 1355 行，已低于 1400 阈值。
@@ -71,6 +105,17 @@ function lineCount(path: string): number {
   if (text.length > 0 && !text.endsWith('\n')) lines += 1;
   return lines;
 }
+
+/**
+ * 退场名单：曾受棘轮约束、因拆分降到 1400 行以下而移出 CEILINGS 的文件。
+ * 它们不再需要天花板，但**必须继续证明自己没长回去** —— 否则「移出」就成了
+ * 一次性的免死金牌，棘轮的实际保护面被悄悄缩小。
+ * 任一项 >= 1400 时，把它按当前行数重新登记进 CEILINGS（而不是删掉这条断言）。
+ */
+const DEMOTED: Record<string, number> = {
+  'src/core/analyzer.ts': 1400,
+  'src/cli/actions.ts': 1400,     // 2026-11-13 审计修复：1610 → 1357
+};
 
 test('F-01 巨型文件不得超过登记上限（棘轮只许下调）', () => {
   const offenders: string[] = [];
@@ -93,5 +138,23 @@ test('F-02 棘轮表本身有效（无重复路径、行数已到阈值才算）
   for (const rel of paths) {
     const lines = lineCount(join(repoRoot, rel));
     assert.ok(lines >= 1400, `${rel} 只有 ${lines} 行，已低于登记阈值，请从表中移除`);
+  }
+});
+
+test('F-03 退场名单仍须证明自己没长回去（移出天花板 ≠ 免死金牌）', () => {
+  const demoted = Object.keys(DEMOTED);
+  assert.equal(new Set(demoted).size, demoted.length, '退场名单有重复路径');
+  // 同一文件不许既在天花板表又在这张表：两处判定会互相打架（F-01 与 F-03 结论相反）。
+  const overlap = demoted.filter((rel) => rel in CEILINGS);
+  assert.deepEqual(overlap, [], `以下文件同时出现在 CEILINGS 与 DEMOTED：${overlap.join(', ')}`);
+  for (const rel of demoted) {
+    const abs = join(repoRoot, rel);
+    assert.ok(existsSync(abs), `退场名单登记的文件已不存在：${rel}（删了就把这条一起删掉）`);
+    const floor = DEMOTED[rel]!;
+    const lines = lineCount(abs);
+    assert.ok(
+      lines < floor,
+      `${rel} 已长回 ${lines} 行（>= ${floor}），请重新登记进 CEILINGS 并按当前行数设上限`,
+    );
   }
 });

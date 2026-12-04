@@ -156,6 +156,19 @@ export const zh = {
   'syncflow.noSnapshots': '远端暂无快照',
   // ⑥ 设备身份：只有快照确实带 deviceName 时才追加
   'syncflow.snapshotDevice': '由 {device} 推送',
+  // 差异确认弹窗改成与导入向导一致的分步向导（2026-11-30）：步骤条标签 + 咨询屏
+  'syncflow.stage.decide': '逐项确认',
+  'syncflow.stage.consult': '迁移前检查',
+  'syncflow.stage.confirm': '确认',
+  'syncflow.stage.execute': '执行',
+  'syncflow.stage.result': '完成',
+  'syncflow.stepper.label': '第 {current}/{total} 步：{label}',
+  'syncflow.consultTitle': '迁移前检查',
+  'syncflow.consultHint': '只读体检：不影响本次合并，仅供参考',
+  'syncflow.consultUnavailable': '迁移前检查暂不可用（可继续合并）',
+  // 失败是否整体回滚（与导入向导同一个开关；缺省开 = 既有行为）
+  'syncflow.rollbackOnError': '任一项失败时整体回滚',
+  'syncflow.rollbackOnErrorHint': '关掉后，已成功写入的分区会保留，失败项见结果里的明细',
   'syncflow.confirmImport': '确认导入',
   'syncflow.cancel': '取消',
   'syncflow.adoptRemote': '采用远端',
@@ -193,12 +206,17 @@ export const zh = {
   // issue #140：内容没变时缺省不新建快照；勾选 = 强制新建（与 agent 的 force 同义）
   'syncflow.pushForce': '内容未变化也新建快照（强制推送）',
   'syncflow.pushFirstBaseline': '远端暂无快照：本次将创建首个同步基线',
+  // ADV2-B-2：远端状态读不出时引擎删掉 remoteSnapshotCount（缺键 = 未知，不是 0）——
+  // 未知必须与「确知为空/首次推送」分开说，否则「不知道」被渲染成上面那句断言
+  'syncflow.pushRemoteCountUnknown': '远端快照数未知',
   'syncflow.remoteEmptyGuide': '远端还没有任何快照：这是首次同步，先点「推送到远端」把本机配置推上去（推送会创建第一个快照），之后才能拉取。',
   // 同步模式（默认快速导出 / 高级自定义导出）
   'mode.title': '同步分区',
   'mode.selectedCount': '已勾选 {n} / {total}',
   'mode.deletePlugins': '跟随远端删除插件',
   'mode.deletePluginsHint': '远端快照里已经没有、本机也没改过的插件会被卸载（判断依据是共同祖先里还有它 —— 那只可能是别处删掉了）。卸载只发生在插件分区真正被应用的那一轮；失败逐项提示、其余同步照常完成。desktop 保留档案与宿主自己不会被删。',
+  'mode.installPlugins': '恢复时安装/升级插件',
+  'mode.installPluginsHint': '开着 = 应用远端配置时按导入计划尽力安装缺失插件、升级版本不符的插件（失败逐项提示，其余同步照常完成）。关掉后只写配置、不装插件：插件分区照常恢复，但插件环境需要你之后自己装。',
   'mode.atLeastOne': '请至少勾选一个同步分区',
   'mode.sectionPortable': '可移植 · 默认同步',
   'mode.sectionRecommended': '推荐',
@@ -287,6 +305,37 @@ export const zh = {
   // 这句话在关掉自动同步后也要说清「有什么在等」，并给出开始时间。
   'autosync.pendingMerge': '待裁决 {n} 个分区（自 {time}）',
   'autosync.lastMessage': '本轮消息',
+  // 自动应用分区白名单（2026-11-28）：原来的「按风险等级两档」下拉换成只读摘要 + 选择器。
+  // 白名单一旦存在即权威：只应用「这里勾中」且「同步内容已放行」的分区；`[]` = 一个都不自动。
+  // （旧键 autosync.autoApplyTier / autoApplyTierHint / tierLow / tierMedium 保留不动 —— 已无渲染点。）
+  'autosync.autoApplyScope': '自动应用分区',
+  'autosync.autoApplyScopeHint': '白名单一旦设置即权威：只自动应用这里勾中、且已在「同步内容」里放行的分区。一个都不勾 = 远端改动一律停下等你手动合并；凭据、插件数据、sessions 等分区永远不会出现在这里。',
+  'autosync.autoApplySummary': '{n} / {total} 个分区',
+  'autosync.autoApplyPickerTitle': '自动应用分区',
+  'autosync.autoApplySelectAll': '全选',
+  'autosync.autoApplySelectNone': '全不选',
+  'autosync.autoApplyDone': '完成',
+  'autosync.autoApplyCancel': '取消',
+  'autosync.autoApplyRiskLow': '低风险',
+  'autosync.autoApplyRiskMedium': '中风险',
+  'autosync.autoApplyDisabledHint': '先在「同步内容」勾选该分区',
+  'autosync.autoApplyStaleNote': '已选，但当前不会生效（未在「同步内容」中启用）',
+  'autosync.autoApplyEmpty': '没有可自动应用的分区：先在「同步内容」里勾选分区。',
+  // 审计 AC2-2：白名单里有、但当前不在候选面（旧宿主不给 riskTier / high / manual-only）—— 只读披露，不给勾选框
+  'autosync.autoApplyHiddenPicked': '白名单里还有 {n} 个分区当前不会自动应用（宿主未提供风险等级、该分区不允许自动，或它已不在本机分区清单）：{sections}',
+  'autosync.autoApplyNoRiskTier': '当前宿主未提供分区风险等级，无法逐分区选择；升级宿主后可用。',
+  'autosync.rollbackOnError': '失败时整体回滚',
+  'autosync.rollbackOnErrorHint': '开启：本轮任何写入失败都整体回滚，一个分区都不落地。关闭：失败分区整块记为未落地（不推进基线、绝不上行），其余分区正常落地并上行，下次同步再试失败分区。仅对自动同步生效；手动「一键同步」始终整体回滚。',
+  // 未落地分区：只在通道入口卡出现（计划 §4.7 定的一处入口）
+  'channel.unlanded': '本机有 {n} 个分区未落地 · {action}',
+  'channel.unlandedOpen': '查看',
+  'channel.unlandedClose': '收起',
+  'channel.unlandedDetail': '未落地分区：{sections}。这些分区的写入未能全部确认（已写入的部分留在本机，但本机不会上推这个分区）；下次同步会重试。',
+  'channel.unlandedRetry': '立即同步一次',
+  // AC-1：未落地展开区的「本轮原因」（宿主 lastRunMessage；是整轮原因，不是每个分区的专属原因）
+  'channel.unlandedReason': '本轮原因：{reason}',
+  'toast.autosyncRunFailed': '自动同步失败',
+  'toast.autosyncRunUnavailable': '自动同步不可用：宿主未装配调度器（重启 DSH 或升级后再试）',
   // 同步历史（含自动同步记录）
   'history.title': '同步历史',
   'history.refresh': '刷新',
@@ -318,6 +367,15 @@ export const zh = {
   'history.autosyncReasonWarning': '部分内容未落地（详情见本轮告警）',
   'history.autosyncReasonUnchanged': '远端无新快照，无需合并',
   'history.autosyncReasonAllConflicted': '有分区仍在等冲突裁决，本轮未上传（裁决后会照常推送）',
+  // issue 152：与上面两条都不同 —— 上一轮这些分区没完整落地，本机状态已知不完整，必须先重新合并
+  'history.autosyncReasonAllUnlanded': '上一轮这些分区没落地，本机状态不完整，本轮未上传（重新合并至干净落地后恢复推送）',
+  // 审计 AC2-5：宿主已写 skipReason:'unlanded'（本轮有分区没落地就扣下不上行），此前落到「未知」
+  'history.autosyncReasonUnlanded': '本轮有分区没落地：已扣下未上传，下次同步重试这些分区',
+  // issue #158：不能落成 'unlanded'（那句说的是「其它照推了、这批下次重试」）—— 这里整轮零上传，
+  // 成因是「远端已有这些分区的新版本、本轮沿不到那份明文」，必须重新合并至干净落地才能推。
+  'history.autosyncReasonUnlandedDropped': '本轮未推送：未落地分区在远端已有新版本，上传会抹掉远端那份（未改动远端与基线；重新合并至干净落地后再推）',
+  'history.autosyncReasonDisabled': '自动同步未开启',
+  'history.autosyncReasonRunning': '上一轮还在跑，稍后重试',
   'history.autosyncConflicted': '跳过冲突分区：{sections}',
   'history.autosyncApplied': '应用分区：{sections}',
   'history.autosyncError': '错误：{error}',
@@ -353,6 +411,10 @@ export const zh = {
   'toast.pushSkipped': '内容未变化，已跳过',
   // issue 146：目标分区全被未裁决冲突扣下 ⇒ 一个分区都没推
   'toast.pushAllConflicted': '未推送任何分区：还有分区待冲突裁决',
+  // issue 152：目标分区全被「上一轮未完整落地」扣下 ⇒ 同样一个分区都没推，但成因与上一条不同
+  'toast.pushAllUnlanded': '未推送任何分区：上一轮这些分区没落地',
+  // issue #158：整轮被未落地守卫拒绝（不是冲突、也不是通道故障）—— 回执必须点明「重合并后才能推」
+  'toast.pushUnlandedDropped': '未推送：未落地分区在远端已有新版本，上传会抹掉远端那份',
   'toast.syncStartFailed': '从远端合并失败',
   'toast.autosyncUpdateFailed': '自动同步设置更新失败',
   'toast.autosyncUpdated': '自动同步设置已更新',
@@ -373,9 +435,20 @@ export const zh = {
   'common.loading': '加载中…',
   'common.infoHint': '查看说明',
   'common.cancel': '取消',
+  // 差异确认弹窗的分步导航（与导入向导同词）
+  'common.back': '上一步',
+  'common.next': '下一步',
   'syncflow.importPartialToast': '部分成功：{n} 项未生效，请查看结果明细',
   'syncflow.importPartial': '部分成功：{n} 项未生效（其余已写入，未整体回滚）',
   'syncflow.ineffectiveItems': '未生效项',
+  // 关掉整体回滚后的结果：先把「哪些分区留住了」说清，再逐个点出失败项（此前只显示「导入失败」）
+  'syncflow.importFailedItems': '失败项',
+  'syncflow.importKeptLanded': '已保留 {ok} 个已写入分区：{n} 项未落地（见下方失败项与未生效项）',
+  // ADV-3：一键同步结果里的「未写入项」（apply-items 路径；宿主 `skipped` 的两形在客户端归一）。
+  // 两个数都真：{n} = 未写入全集（含凭据同值 / 保留本机 / 会话裁决等 skip），{m} = 其中的 npm 插件项。
+  // 只有 {m} 能为「插件未安装」这一归因作证，所以按 m>0 / m===0 分两条键；n===0 时整行不渲染。
+  'syncflow.applySkipped': '{n} 项未写入',
+  'syncflow.applySkippedPlugins': '{n} 项未写入（其中 {m} 个插件未安装）',
   'syncflow.compat.excellent': '兼容性：优秀',
   'syncflow.compat.good': '兼容性：良好（备份来自更旧的 DSH）',
   'syncflow.compat.partial': '兼容性：部分兼容（跨平台 / 分区缺失 / 版本超前，需人工确认）',
@@ -463,6 +536,16 @@ export const zh = {
   'merge.reason.section': '整个分区冲突',
   'merge.conflictCount': '{n} 处冲突',
   'merge.autoMergedCount': '已自动并入 {n} 处改动',
+  // 伴随分区（内容寻址分区）的确认面：非冲突不出独立行，信息挂 sessions 行副行（计划 D7）。
+  // writeSelected / writeUnion 是**两句分开报数**：M 只在 >0 时出现，N + M 才是这次写入的对象数。
+  'merge.companion.write': '随所选会话一起写入',
+  'merge.companion.writeSelected': '随所选会话写入 {n} 个',
+  'merge.companion.writeUnion': '并集带入对端 {m} 个（不被本机会话引用）',
+  'merge.companion.writeDropped': '本机剔除 {d} 个',
+  'merge.companion.writeSize': '体积 {size}',
+  'merge.companion.idle': '本轮无需写入',
+  'merge.companion.absent': '本轮未参与',
+  'merge.companion.pending': '附件待裁决',
   'merge.col.local': '本地',
   'merge.col.remote': '远端',
   'merge.col.ancestor': '基准',
@@ -514,6 +597,10 @@ export const zh = {
   'mode.securityHint': '这一段管两件事：加密备份把同步快照上密码，导出密钥把本机真实凭据一起放进加密快照。两者都需要加密开启；密码与凭据都存本机凭据库，不进同步文件、日志或备份。',
   'mode.passwordHint': '两个框填一致才会保存；失焦即落库，之后留空表示沿用已保存的密码。取消勾选「加密备份」会删掉已存密码。',
   'mode.pluginsGroupHint': '这一段的设置只作用于「插件」分区：远端已删、本机没改过的插件会被卸载，失败逐项提示、其余同步照常完成。',
+  // ADV-15 / ADV-16（计划 §11.3）：沿用远端副本的行，与「这次不进远端最新快照」的分区（提示，不是错误）
+  'syncflow.pushPreserved': '沿用远端',
+  'syncflow.pushDroppedRemote': '这些分区这次不会出现在远端最新快照里：{sections}。历史快照仍然保留它们；要把它们继续带在新快照里，请重新勾选后再推送。',
+  'syncflow.listSeparator': '、',
 } as const;
 
 export const en: Record<keyof typeof zh, string> = {
@@ -556,7 +643,7 @@ export const en: Record<keyof typeof zh, string> = {
   'channel.autosyncFailed': 'Auto sync failed',
   'channel.autosyncPartial': 'Auto sync partial',
   'channel.autosyncSkipped': 'Auto sync skipped',
-  'channel.pendingMerge': '{n} {n, plural, section|sections} awaiting decision',
+  'channel.pendingMerge': 'Sections awaiting decision: {n}',
   'channel.resolveConflict': 'Resolve conflicts',
   'channel.openAutosync': 'Inspect auto sync',
   // 2026-11-14 sync page structure: only configured channels get their own card; the rest live behind "Add channel"
@@ -653,30 +740,43 @@ export const en: Record<keyof typeof zh, string> = {
   'syncflow.latestSnapshot': 'Latest snapshot',
   'syncflow.noSnapshots': 'No remote snapshots',
   'syncflow.snapshotDevice': 'Pushed by {device}',
+  // 差异确认弹窗改成与导入向导一致的分步向导（2026-11-30）：步骤条标签 + 咨询屏
+  'syncflow.stage.decide': 'Per item',
+  'syncflow.stage.consult': 'Pre-merge check',
+  'syncflow.stage.confirm': 'Confirm',
+  'syncflow.stage.execute': 'Applying',
+  'syncflow.stage.result': 'Done',
+  'syncflow.stepper.label': 'Step {current} of {total}: {label}',
+  'syncflow.consultTitle': 'Pre-merge check',
+  'syncflow.consultHint': 'Read-only health check: it does not affect this merge',
+  'syncflow.consultUnavailable': 'Pre-merge check unavailable (you can continue)',
+  // 失败是否整体回滚（与导入向导同一个开关；缺省开 = 既有行为）
+  'syncflow.rollbackOnError': 'Roll back everything if any item fails',
+  'syncflow.rollbackOnErrorHint': 'When off, sections already written are kept; failed items are listed in the result',
   'syncflow.confirmImport': 'Confirm import',
   'syncflow.cancel': 'Cancel',
   'syncflow.adoptRemote': 'Adopt remote',
   'syncflow.adoptHint': 'Check = import item; uncheck = skip',
   'syncflow.needsReviewBadge': 'Needs decision',
   'syncflow.empty': 'Remote snapshot matches local (no changes)',
-  'syncflow.listScope': '{review} {review, plural, item|items} listed for your decision · the other {auto} adopted by default',
+  'syncflow.listScope': 'Listed for your decision: {review} · adopted by default: {auto}',
   'syncflow.keepLocalAll': 'Keep all current',
   'syncflow.useRemoteAll': 'Use all backup',
-  'syncflow.bulkHint': 'Bulk applies to {n} {n, plural, item|items} above',
+  'syncflow.bulkHint': 'Bulk actions apply to all rows above ({n})',
   'syncflow.bulkErrorNote': 'error items need individual handling',
   'syncflow.conflictUseLocal': 'Keep current',
   'syncflow.conflictUseRemote': 'Use backup',
   'syncflow.conflictUnresolved': 'Conflict item {itemId} has no resolution yet (keep current / use backup)',
   'syncflow.diff': 'Diff',
-  'syncflow.importDone': 'Imported {n} {n, plural, section|sections}',
+  'syncflow.importDone': 'Imported sections: {n}',
   'syncflow.importFailed': 'Import failed (rolled back)',
   'syncflow.importedSections': 'Written',
   'syncflow.importWarnings': 'Import warnings',
   'syncflow.rollback': 'Rollback',
   'syncflow.rollbackDone': 'Rolled back',
   // Honesty (2026-10): a partial rollback is never reported as "rolled back"
-  'syncflow.rollbackPartialToast': 'Rollback incomplete: {n} {n, plural, item|items} could not be restored',
-  'syncflow.rollbackIncomplete': 'Rollback incomplete: {n} {n, plural, item|items} could not be restored automatically (the configuration may be left partially changed)',
+  'syncflow.rollbackPartialToast': 'Rollback incomplete: items not restored: {n}',
+  'syncflow.rollbackIncomplete': 'Rollback incomplete: items not restored automatically: {n} (the configuration may be left partially changed)',
   'syncflow.rollbackFailedItems': 'Items not rolled back (need manual handling)',
   'syncflow.importRollbackIncomplete': 'Import failed and the overall rollback did not complete: some changes could not be restored (see the warnings below)',
   'syncflow.needsRestart': 'Some changes require a DSH restart to take effect',
@@ -689,12 +789,17 @@ export const en: Record<keyof typeof zh, string> = {
   'syncflow.pushConfirm': 'Push',
   'syncflow.pushForce': 'Create a new snapshot even when content is unchanged (force push)',
   'syncflow.pushFirstBaseline': 'No remote snapshots yet: this push creates the first sync baseline',
+  // ADV2-B-2: the engine deletes remoteSnapshotCount when the remote state is unreadable (missing key =
+  // unknown, not zero) — "unknown" must never be rendered as the first-baseline sentence above
+  'syncflow.pushRemoteCountUnknown': 'remote snapshot count unknown',
   'syncflow.remoteEmptyGuide': 'No remote snapshots yet: this is the first sync — click "Push to remote" to upload your local config (that push creates the first snapshot); pulling only works afterwards.',
   // Sync mode (default quick export / advanced custom export)
   'mode.title': 'Sync Sections',
   'mode.selectedCount': '{n} / {total} selected',
   'mode.deletePlugins': 'Delete plugins to follow the remote',
   'mode.deletePluginsHint': 'Plugins that are gone from the remote snapshot and unmodified locally get uninstalled (the evidence is the common ancestor still listing them — only another device could have removed them). Removal runs only in the round where the plugins section is actually applied; failures are reported per item and the rest of the sync still completes. The reserved desktop profile and the host itself are never removed.',
+  'mode.installPlugins': 'Install/upgrade plugins on restore',
+  'mode.installPluginsHint': 'On: applying the remote config also installs missing plugins and upgrades version-mismatched ones as far as the import plan allows (failures are reported per item and the rest of the sync still completes). Off: only the config is written and no plugin is installed — the plugins section is still restored, but you install the plugin environment yourself afterwards.',
   'mode.atLeastOne': 'Select at least one section to sync',
   'mode.sectionPortable': 'Portable · synced by default',
   'mode.sectionRecommended': 'Recommended',
@@ -706,7 +811,7 @@ export const en: Record<keyof typeof zh, string> = {
   'mode.sessionsLimit': 'How many recent sessions to sync',
   'mode.sessionsLimitHint': 'Session content is sensitive, so only the latest 5 are included by default (0 = select the section but carry no sessions); the unit is a session directory, so all logs of one session travel together.',
   'mode.sessionsPick': 'Pick specific conversations',
-  'mode.sessionsPickCount': '{n} {n, plural, conversation|conversations} picked',
+  'mode.sessionsPickCount': 'Picked conversations: {n}',
   'mode.sessionsPickTitle': 'Pick conversations to sync',
   'mode.sessionsPickHint': 'Only the picked conversations are synced (this wins over the count above). Picking none returns to the "latest N" mode.',
   'mode.sessionsPickReset': 'Use "latest N" instead',
@@ -776,10 +881,35 @@ export const en: Record<keyof typeof zh, string> = {
   'autosync.partial': 'Partial',
   // issue #79: surface the skip reason in the status line (previously info-level log only)
   'autosync.skipReasonLabel': 'Skip reason',
-  'autosync.skipReasonConflictCount': '{reason} ({n} more {n, plural, section|sections} on the remote need confirmation — handle them on the sync page)',
+  'autosync.skipReasonConflictCount': '{reason} ({n} more on the remote need confirmation — handle them on the sync page)',
   // P2: persisted pending-merge state (not one round's conclusion)
-  'autosync.pendingMerge': '{n} {n, plural, section|sections} need your decision (since {time})',
+  'autosync.pendingMerge': 'Sections needing your decision: {n} (since {time})',
   'autosync.lastMessage': 'Last message',
+  'autosync.autoApplyScope': 'Auto-apply sections',
+  'autosync.autoApplyScopeHint': 'The whitelist is authoritative once set: only sections checked here and already allowed under "Sync content" are applied automatically. Checking none means every remote change waits for you to merge it by hand; credential, plugin-data and session sections never appear here.',
+  'autosync.autoApplySummary': '{n} / {total} sections',
+  'autosync.autoApplyPickerTitle': 'Auto-apply sections',
+  'autosync.autoApplySelectAll': 'Select all',
+  'autosync.autoApplySelectNone': 'Select none',
+  'autosync.autoApplyDone': 'Done',
+  'autosync.autoApplyCancel': 'Cancel',
+  'autosync.autoApplyRiskLow': 'Low risk',
+  'autosync.autoApplyRiskMedium': 'Medium risk',
+  'autosync.autoApplyDisabledHint': 'Check this section under "Sync content" first',
+  'autosync.autoApplyStaleNote': 'Selected, but not effective now (not enabled under sync content)',
+  'autosync.autoApplyEmpty': 'No section can be auto-applied: check sections under "Sync content" first.',
+  'autosync.autoApplyHiddenPicked': 'In the whitelist but not auto-applied right now: {n} · {sections} (the host reports no risk tier for them, they may not auto-apply, or they are no longer in this machine’s section list)',
+  'autosync.autoApplyNoRiskTier': 'This host reports no section risk tiers, so sections cannot be picked one by one; upgrade the host to use this.',
+  'autosync.rollbackOnError': 'Roll back on failure',
+  'autosync.rollbackOnErrorHint': 'On: any write failure rolls the whole run back and no section lands. Off: the failed sections are recorded as not landed (the baseline does not advance and they are never pushed), the rest land and push normally, and the failed sections are retried on the next sync. Auto sync only; manual sync always rolls back as a whole.',
+  'channel.unlanded': 'Not landed on this machine: {n} · {action}',
+  'channel.unlandedOpen': 'View',
+  'channel.unlandedClose': 'Hide',
+  'channel.unlandedDetail': 'Sections not landed: {sections}. Their writes could not be fully confirmed (whatever was written stays on this machine, but this section is not pushed); the next sync will retry.',
+  'channel.unlandedRetry': 'Sync now',
+  'channel.unlandedReason': 'Reason this round: {reason}',
+  'toast.autosyncRunFailed': 'Auto sync failed',
+  'toast.autosyncRunUnavailable': 'Auto sync unavailable: the host has no scheduler (restart DSH or upgrade, then retry)',
   'history.title': 'Sync History',
   'history.refresh': 'Refresh',
   'history.empty': 'No sync history yet',
@@ -809,6 +939,11 @@ export const en: Record<keyof typeof zh, string> = {
   'history.autosyncReasonWarning': 'Some content did not land (see this run’s warnings)',
   'history.autosyncReasonUnchanged': 'No new remote snapshot to merge',
   'history.autosyncReasonAllConflicted': 'Sections are still waiting for conflict resolution, so nothing was uploaded this run',
+  'history.autosyncReasonAllUnlanded': 'These sections did not land last run, so the local state is incomplete and nothing was uploaded this run (pushes resume after a clean merge)',
+  'history.autosyncReasonUnlanded': 'Sections did not land this run: they were held back and are never pushed; the next sync retries them',
+  'history.autosyncReasonUnlandedDropped': 'Nothing pushed this run: the sections that did not land already have a newer version on the remote, so uploading would erase the remote copy (remote and baseline untouched; re-merge until they land cleanly, then push)',
+  'history.autosyncReasonDisabled': 'Auto sync is off',
+  'history.autosyncReasonRunning': 'A run is already in progress',
   'history.autosyncConflicted': 'Skipped conflict sections: {sections}',
   'history.autosyncApplied': 'Applied sections: {sections}',
   'history.autosyncError': 'Error: {error}',
@@ -840,14 +975,16 @@ export const en: Record<keyof typeof zh, string> = {
   'toast.pushDone': 'Push completed',
   'toast.pushSkipped': 'No content changes — skipped',
   'toast.pushAllConflicted': 'Nothing pushed: sections still await conflict resolution',
+  'toast.pushAllUnlanded': 'Nothing pushed: these sections did not land last run',
+  'toast.pushUnlandedDropped': 'Nothing pushed: the sections that did not land already have a newer version on the remote, so uploading would erase it',
   'toast.syncStartFailed': 'Merge from remote failed',
   'toast.autosyncUpdateFailed': 'Failed to update auto-sync settings',
   'toast.autosyncUpdated': 'Auto-sync settings updated',
   'toast.snapshotsLoadFailed': 'Failed to load remote snapshots',
   'toast.snapshotsRefreshed': 'Remote snapshot list refreshed',
   // issue #59: remote snapshots that exist but cannot be read (skipping is defensive, never silent)
-  'toast.snapshotsUnreadable': '{n} remote {n, plural, snapshot|snapshots} could not be read (list is incomplete) — see the note below',
-  'snapshots.unreadableHint': '{n} remote {n, plural, snapshot|snapshots} cannot be parsed and are missing from this list: {files}',
+  'toast.snapshotsUnreadable': 'Remote snapshots not readable: {n} (list is incomplete) — see the note below',
+  'snapshots.unreadableHint': 'Missing from this list (cannot be parsed): {n} · {files}',
   // Page-level load failure (M-16: inline error state; loadError had no render point before)
   'load.failed': 'Failed to load sync status',
   'common.close': 'Close',
@@ -858,9 +995,24 @@ export const en: Record<keyof typeof zh, string> = {
   'common.loading': 'Loading…',
   'common.infoHint': 'Show description',
   'common.cancel': 'Cancel',
-  'syncflow.importPartialToast': 'Partly successful: {n} {n, plural, item did|items did} not take effect — check the result details',
-  'syncflow.importPartial': 'Partly successful: {n} {n, plural, item did|items did} not take effect (the rest were written; nothing rolled back)',
+  // 差异确认弹窗的分步导航（与导入向导同词）
+  'common.back': 'Back',
+  'common.next': 'Next',
+  'syncflow.importPartialToast': 'Partly successful: not applied: {n} — check the result details',
+  'syncflow.importPartial': 'Partly successful: not applied: {n} (the rest were written; nothing rolled back)',
   'syncflow.ineffectiveItems': 'Items that did not take effect',
+  // 关掉整体回滚后的结果：先把「哪些分区留住了」说清，再逐个点出失败项（此前只显示「导入失败」）
+  'syncflow.importFailedItems': 'Failed items',
+  'syncflow.importKeptLanded': 'Written sections kept: {ok}. Not applied: {n} (see failed / ineffective items below).',
+  // ADV-3: not-written items in the one-click sync result (apply-items path; the host `skipped` shape is
+  // normalized client-side). Both numbers are provable: {n} = every skip (credential-equal / kept-local /
+  // session-verdict …), {m} = the npm plugin ones. Only m>0 justifies "plugins not installed", hence two keys.
+  // 不用 `{n, plural, item|items}`：sync 命名空间由宿主 `ctx.locale.bind()` 解析，宿主 `translate()` 只替换
+  // `{name}`（README：registry does not add plural rules）⇒ plural 段会原样露出。
+  'syncflow.applySkipped': '{n} not written',
+  // `plugin installs skipped: {m}` 是**不带数**的复数形式：宿主不解析 plural 段，`{m} plugins` 在 m=1 时
+  // 会写成「1 plugins」。让名词留在冒号前、数字只当标签，句子对 1/2/N 都成立。
+  'syncflow.applySkippedPlugins': '{n} not written (plugin installs skipped: {m})',
   'syncflow.compat.excellent': 'Compatibility: excellent',
   'syncflow.compat.good': 'Compatibility: good (backup from an older DSH)',
   'syncflow.compat.partial': 'Compatibility: partial (cross-platform / missing sections / newer version — review)',
@@ -946,8 +1098,16 @@ export const en: Record<keyof typeof zh, string> = {
   'merge.reason.format': 'This content format does not support auto-merge',
   'merge.reason.array': 'Arrays cannot be merged position by position',
   'merge.reason.section': 'The whole section conflicts',
-  'merge.conflictCount': '{n} {n, plural, conflict|conflicts}',
-  'merge.autoMergedCount': '{n} {n, plural, change|changes} merged automatically',
+  'merge.conflictCount': 'Conflicts: {n}',
+  'merge.autoMergedCount': 'Changes merged automatically: {n}',
+  'merge.companion.write': 'Written together with the selected sessions',
+  'merge.companion.writeSelected': 'Written with the selected sessions: {n}',
+  'merge.companion.writeUnion': 'Remote union brings in {m} not referenced by local sessions',
+  'merge.companion.writeDropped': 'Dropped locally: {d}',
+  'merge.companion.writeSize': 'Size {size}',
+  'merge.companion.idle': 'Nothing to write this round',
+  'merge.companion.absent': 'Not involved this round',
+  'merge.companion.pending': 'Attachments need a decision',
   'merge.col.local': 'Local',
   'merge.col.remote': 'Remote',
   'merge.col.ancestor': 'Ancestor',
@@ -963,8 +1123,8 @@ export const en: Record<keyof typeof zh, string> = {
   'merge.bulk.hint': '"Use auto-merge for all" only affects sections that really have an auto-merged result; "Leave conflicts for next sync" moves every section that needs your decision out of this run (nothing is written, the baseline does not advance) — they come back on the next sync.',
   'merge.bulk.title': 'Bulk',
   'merge.apply': 'Apply merge',
-  'merge.apply.summary': '{decided} of {needs} {needs, plural, section|sections} decided',
-  'merge.apply.willApply': '{n} {n, plural, section|sections} will be applied now',
+  'merge.apply.summary': 'Decided {decided} of {needs}',
+  'merge.apply.willApply': 'Will be applied now: {n}',
   'merge.result.title': 'Merge result',
   'merge.result.applied': 'Applied sections',
   'merge.result.skipped': 'Skipped',
@@ -972,7 +1132,7 @@ export const en: Record<keyof typeof zh, string> = {
   'merge.result.restoreId': 'Restore point',
   'merge.result.rolledBack': 'Rolled back in full',
   'merge.result.rollbackIncomplete': 'Rollback was incomplete: some items were not restored (see warnings)',
-  'merge.result.pending': '{n} {n, plural, section|sections} still need a decision (skip is not resolved, so they will come back on the next sync)',
+  'merge.result.pending': 'Still need a decision: {n} (skip is not resolved, so they will come back on the next sync)',
   'merge.result.rollback': 'Roll back',
   'merge.result.rolledBackTo': 'Rolled back to {id}',
   'merge.result.failed': '{n} failed',
@@ -998,6 +1158,10 @@ export const en: Record<keyof typeof zh, string> = {
   'mode.securityHint': 'This section covers two things: encrypted backups seal the snapshot with a password, and "export secrets" puts the real credential values into that encrypted snapshot. Both require encryption; the password and credentials stay in the local credential store and never enter sync files, logs or backups.',
   'mode.passwordHint': 'Saved only when both fields match; saving happens on blur, and an empty field later means reuse what is saved. Turning encryption off deletes the saved password.',
   'mode.pluginsGroupHint': 'These settings apply only to the "plugins" section: plugins deleted on the remote and untouched locally get uninstalled; failures are listed per item and the rest of the sync still completes.',
+  // ADV-15 / ADV-16: the row that reuses the remote copy, and the sections that will not reach the latest snapshot
+  'syncflow.pushPreserved': 'Reused from remote',
+  'syncflow.pushDroppedRemote': 'These sections will not be in the latest remote snapshot this time: {sections}. Historical snapshots still keep them; to carry them forward, select them again and push.',
+  'syncflow.listSeparator': ', ',
 };
 
 /** 字典键联合（注册处 compile-time 校验） */

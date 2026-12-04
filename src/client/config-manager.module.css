@@ -544,6 +544,11 @@ body {
   flex-direction: column;
 }
 
+/* 底色 = **面板色**（`--cm-surface-2` = `--dsw-alias-bg-layer-2`），与 `.shellNav` 同一条坑：
+   暗色下 layer-1 = #232324 而宿主设置面板 = #2c2c2e，铺 layer-1 会让整块内容区比周围深一档
+   （2026-11-28 用户反馈「很多页面有更深的背景色」）。卡片与面板同色、靠 `border-l1` 分界，
+   与宿主原生 `settings-card-fill`（= layer-2）+ 卡描边同口径。
+   必须是**不透明**色：底下的页面不卸载（见 TaskShell 头注释），透明会露出下层页面。 */
 .taskPanel {
   position: absolute;
   inset: 0;
@@ -551,7 +556,7 @@ body {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--dsw-alias-bg-layer-1);
+  background: var(--cm-surface-2);
   animation: taskPanelIn var(--cm-motion-base) var(--cm-motion-ease-out);
 }
 
@@ -4711,6 +4716,16 @@ body {
   margin-bottom: 10px;
 }
 
+/* 弹窗内的步骤条容器（一键同步差异确认，2026-11-30）：`.dialogCard` 自身没有内边距，步骤条又是
+   `Modal.Body` 的**兄弟**（要跟着卡片顶部固定、不随正文内滚走），所以要自己补左右内边距，
+   口径与 `.dialogHeader` 的 `12px 16px 0` 对齐 —— 步骤条圆点与标题行首字同一竖线。
+   **必须排在 `.wizardStepperRow` 之后**：两者特异性相同（0,1,0），靠顺序覆盖 margin-bottom
+   （整页里步骤条与正文之间要 10px，弹窗里由 `.dialogBody` 的 padding-top 接住）。 */
+.wizardStepperBar {
+  padding: 12px 16px 0;
+  margin-bottom: 0;
+}
+
 /* 配置更改明细（ConflictList 的 .conflictDetail）与路径映射块都已经自带
    边框与内边距，这里补一点与上方描述之间的呼吸。 */
 .conflictDetail {
@@ -4739,6 +4754,106 @@ body {
 
 .conflictBulk > * {
   flex: none;
+}
+
+/* —— 决策页分组（T3，2026-11-28）——
+   为什么分组成块而不是给平铺列表加分隔线：一次导入几十条冲突时，用户真正要判断的是「这个
+   分区整体怎么办」，而平铺流把分区信息压成一个 Chip，读一屏也建立不起分区边界。分组后组头
+   = 分区名 + 计数 + 折叠开关；可执行面单独成组并固定最后（定序见 `src/ui/conflict-groups.ts`）。
+   折叠体 padding 挂在内层 `.conflictGroupBody`：Collapse 的 0fr 收缩靠 `.collapseInner` 裁剪，
+   padding 若落在 Collapse 元素上，收起态仍会留一条 12px 空带。 */
+.conflictGroup {
+  border: 1px solid var(--cm-line-1);
+  border-radius: var(--cm-r-3);
+  background: var(--cm-surface-1);
+  overflow: hidden;
+}
+
+/* 危险组（可执行面）用与冲突卡片同族的 warn 描边：它是需要人逐项看的那一组。 */
+.conflictGroupDanger {
+  border-color: color-mix(in srgb, var(--cm-warn) 35%, transparent);
+}
+
+.conflictGroupHead {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+/* 标题即开关：整行可点（命中面 = 组头文字区）；组内批量按钮留在同一行右侧，不参与折叠。 */
+.conflictGroupToggle {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--cm-text-1);
+  font-size: var(--cm-fs-base);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.conflictGroupToggle:hover {
+  color: var(--cm-accent);
+}
+
+.conflictGroupTitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 计数与标题同行：折叠后这是该组唯一可见的量化信息。 */
+.conflictGroupCount {
+  flex: none;
+  color: var(--cm-text-3);
+  font-size: var(--cm-fs-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 组内未决数（0 时不渲染）：用 warn 色把「这组还有事没做完」从计数里分出来。 */
+.conflictGroupPending {
+  flex: none;
+  color: var(--cm-warn-label);
+  font-size: var(--cm-fs-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+.conflictGroupBulk {
+  display: flex;
+  flex: none;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.conflictGroupBody {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 12px 12px;
+}
+
+/* 启动关键徽章：与「错误」并列但不抢红色（错误 = 待决策；它 = 该决策的后果）。 */
+.conflictBoot {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid color-mix(in srgb, var(--cm-warn) 45%, transparent);
+  border-radius: var(--cm-r-pill);
+  color: var(--cm-warn-label);
+  font-size: var(--cm-fs-meta);
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
 }
 
 .conflictItem {
@@ -5149,6 +5264,16 @@ body {
   background: var(--dsw-alias-bg-layer-2);
   overflow: hidden;
   margin-bottom: 10px;
+}
+
+/* 导出摘要徽章行（「已包含 n / 未包含 n / 不含密钥 / n 项已脱敏」）：
+   徽章行是卡片的**直接子级**，而 `.reportView` 自身不带内边距（内边距由正文
+   `.reportBody` 与页脚 `.reportFooter` 各自补），于是徽章胶囊贴着卡片左边框
+   （inset 仅 1px，即边框本身；与 `.consultScroll` 评分维度行的已修点同因）。
+   左右补 12px，与正文 / 页脚的左缘对齐；上下仍由 `.statRow` 自己的 margin 控制。
+   只命中直接子级 —— 导入分支的徽章行在 `.reportBody` 之内，已有内边距，不得重复叠加。 */
+.reportView > .statRow {
+  padding: 0 12px;
 }
 
 .reportList {
@@ -5788,6 +5913,78 @@ body {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   margin: 0;
+}
+
+/* —— 分析页「备份包含可执行文件」清单（T2）——
+   为什么整块限高内滚：实测 114 个条目的备份会把这一块撑成三屏，把下方的路径映射/密钥/冲突
+   全挤到首屏之外。标题行本身承载那句安全说明，所以**折叠态**下用户仍然看得到
+   「本插件不会执行它」——安全文案不允许只活在折叠体里（DESIGN §7 KEEP 类）。 */
+.executablesBlock {
+  border: 1px solid var(--cm-line-1);
+  border-radius: var(--cm-r-3);
+  background: var(--cm-surface-1);
+}
+
+/* 标题即开关：整行可点，命中面比单独一个 chevron 大得多（清单本体是长路径，不是导航）。 */
+.executablesHead {
+  display: flex;
+  align-items: center;
+  gap: var(--cm-sp-2);
+  width: 100%;
+  padding: var(--cm-sp-2) var(--cm-sp-3);
+  border: 0;
+  background: none;
+  color: var(--cm-text-2);
+  font-size: var(--cm-fs-meta);
+  text-align: left;
+  cursor: pointer;
+}
+
+.executablesHead:hover {
+  color: var(--cm-text-1);
+}
+
+.executablesTitle {
+  font-weight: 600;
+}
+
+/* 总数与标题同行：折叠时唯一可见的量化信息（展开后各组另有小计数）。 */
+.executablesCount {
+  color: var(--cm-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.executablesScroll {
+  overflow: auto;
+  max-height: 220px;
+  padding: 0 var(--cm-sp-3) var(--cm-sp-3);
+}
+
+.executablesGroup {
+  margin-top: var(--cm-sp-3);
+}
+
+.executablesGroup:first-child {
+  margin-top: 0;
+}
+
+.executablesGroupHead {
+  display: flex;
+  align-items: baseline;
+  gap: var(--cm-sp-2);
+  color: var(--cm-text-3);
+  font-size: var(--cm-fs-meta);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+/* 组内只列路径（等宽在 .mono 上），长路径折行而不是横向撑出滚动条 ——
+   这一块的横向滚动条会和纵向滚动条互相挤占，长 node_modules 路径实测必然触发。 */
+.executablesPath {
+  padding-left: var(--cm-sp-3);
+  color: var(--cm-text-2);
+  font-size: var(--cm-fs-table);
+  overflow-wrap: anywhere;
 }
 
 /* ================================================================ §10-13 过渡页样式（逐页重建时替换/细化） */
@@ -8677,4 +8874,145 @@ button.profileRowMain:hover {
   display: flex;
   justify-content: flex-end;
   padding-top: 8px;
+}
+
+/* ================================================================ §? 覆盖面体检卡（S8）
+ *
+ * 形态判据（计划 §3j / DESIGN.md:418-425）：**整卡不折叠**。卡头常驻标题、三桶计数、
+ * partial 标记与主操作；卡体直接展开，明细表交给 .tableScroll 限高内滚。
+ * 不套 Collapse 的另一个理由写在 DESIGN.md:424-425：折叠容器是 flex 项、自动最小尺寸
+ * = 内容高度，会把内滚明细从高度链里摘出去。 */
+.coverageCard {
+  /* 表格的 min-width 不许把卡撑宽（面板是窄列） */
+  min-width: 0;
+}
+
+/* 卡头：宽窗一行（标题 · 计数 · 徽章 · 刷新）；窄窗允许换行 —— 换行也不折叠 */
+.coverageHead {
+  flex-wrap: wrap;
+  row-gap: var(--cm-sp-2);
+}
+
+.coverageCounts {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--cm-sp-4);
+}
+
+.coverageCount {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--cm-sp-2);
+}
+
+.coverageCountLabel {
+  font-size: var(--cm-fs-meta);
+  color: var(--cm-text-3);
+}
+
+.coverageCountValue {
+  font-size: var(--cm-fs-meta);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--cm-text-1);
+}
+
+/* 「未知」不是数字：降一档字重与色阶，避免被当成 0 扫过去（视图模型 known:false 的口径） */
+.coverageCountValue[data-unknown] {
+  font-weight: 600;
+  color: var(--cm-text-3);
+}
+
+/* 合计行（条目 · 字节 · 运行时归属）：沿用 .cellMeta 的元信息口径，这里只补换行 */
+.coverageTotals {
+  flex-wrap: wrap;
+  row-gap: var(--cm-sp-1);
+  margin-bottom: var(--cm-sp-3);
+}
+
+.coverageDot {
+  color: var(--cm-text-3);
+}
+
+.coverageNotices {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cm-sp-1);
+  margin-bottom: var(--cm-sp-3);
+}
+
+.coverageSkipBlock {
+  margin-bottom: var(--cm-sp-4);
+}
+
+/* 跳过原因：只列出现过的码（按条数降序），窄卡里铺成自适应列，不做第二个长列表 */
+.coverageSkipList {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: var(--cm-sp-2) var(--cm-sp-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.coverageSkipRow {
+  display: flex;
+  align-items: baseline;
+  gap: var(--cm-sp-2);
+  min-width: 0;
+  font-size: var(--cm-fs-meta);
+  color: var(--cm-text-2);
+}
+
+.coverageSkipName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.coverageSkipCount {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--cm-text-1);
+}
+
+/* 分页行：range 文案（aria-live 播报）+ 上一页 / 下一页（按钮节点稳定，焦点留在原按钮） */
+.coveragePageRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cm-sp-2);
+  margin-bottom: var(--cm-sp-2);
+}
+
+/* 条目表：窄窗横向滚动（不把列压成竖排字），路径列允许任意断行 */
+.coverageTable {
+  min-width: 360px;
+}
+
+.coveragePath {
+  word-break: break-all;
+}
+
+/* 单元格内的「跳过原因 + 部分覆盖 / 内容未校验」徽章成一行 */
+.coverageCellRow {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cm-sp-2);
+}
+
+/* 窄窗（≤420px）：三桶计数单列堆叠，明细表保持横向滚动（计划 §3j :298） */
+@media (max-width: 420px) {
+  .coverageHead {
+    align-items: flex-start;
+  }
+
+  .coverageCounts {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--cm-sp-1);
+  }
 }

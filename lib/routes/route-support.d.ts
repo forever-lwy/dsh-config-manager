@@ -33,11 +33,33 @@ export declare function safeCredentialRef(ref: string): any;
 export declare const credentialRef: typeof safeCredentialRef;
 /** Controlled staging roots guard. */
 export declare function isControlledPath(target: string, roots: string[]): boolean;
-/** 导出/导入执行超时（ms）。正常导出秒级完成；此上限只兜底「宿主卡死」场景，
- * 让客户端拿到明确错误而不是永远停在进度条。 */
+/**
+ * 导出/导入执行超时（ms）。正常导出秒级完成，本上限只兜底「宿主卡死」场景，
+ * 让客户端拿到明确错误而不是永远停在进度条。
+ *
+ * 2026-11 整包上限 256 MiB → 2 GiB 后改为 15 分钟：真机 2 GiB 包导出 67–83 秒、导入
+ * 70–92 秒、300 MiB 约 9 秒（见 docs/evidence/sessions-import-export.md），15 分钟留
+ * ≈10 倍余量，同时仍是「卡死」的可判定上限。**必须**与客户端
+ * `src/client/common/http.ts` 的 `LONG_REQUEST_TIMEOUT_MS` 保持同一值（tests/route-timeout-parity.test.ts 钉住），
+ * 否则客户端先弃等、宿主还在写盘（ADV-2 时序）。
+ */
 export declare const ROUTE_TIMEOUT_MS: number;
+/**
+ * 只读导入（/analyze、/plan）的宿主墙钟。导入**执行**不设宿主超时：它由 runId + /runs/cancel
+ * 驱动，加 withTimeout 只会重演 ADV-2 竞态（超时后引擎仍在写盘）。
+ */
+export declare function withImportReadTimeout<T>(pending: Promise<T>, msg: MsgFunc): Promise<T>;
 /** 带超时的 Promise：超时以明确错误拒绝（promise 自身由调用方负责，此处只计时）。 */
 export declare function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T>;
+/**
+ * 等后台任务落地再删临时明文文件（配合 `withTimeout` 使用）。
+ *
+ * 为什么必须等：超时只放弃等待、后台导出还在跑，它内部的「写 tmp → rename」会在
+ * 我们先删之后把文件**重新落回**（实测超时后 3 s 复活一个 304,508 B 的含明文包，
+ * 串行超时还会累积到 tmp 保留期）。
+ * 为什么要兜底：后台永远挂死时，不能把「超时」变成「永久等待」——`graceMs` 到点照删。
+ */
+export declare function settleThenRemove(pending: Promise<unknown>, filePath: string, graceMs?: number): Promise<void>;
 /** Decrypt an encrypted backup's credentials (in-memory only; undefined when not applicable). */
 export declare function tryDecryptCredentials(zipPath: string, password: string | undefined): Promise<Map<string, string> | undefined>;
 /** 解密错误 → 用户可读文本：BAD_PASSWORD 只报「密码错误」（不泄内部细节），其余原文 */
@@ -200,6 +222,16 @@ export interface AutosyncStatusResponse {
     autoApplyTier: AutosyncAutoApplyTier;
     /** 双侧都改时的策略（缺省 local：保留本机并推上去） */
     conflictPolicy: AutosyncConflictPolicy;
+    /**
+     * 自动应用分区白名单（逐条点名）。
+     *
+     * 缺省 undefined = 仍按 `autoApplyTier` 的等级分流（旧行为）；`[]` = 一个都不自动应用。
+     */
+    autoApplySections?: SectionId[];
+    /** 自动应用失败是否整体回滚（缺省 true = 既有行为） */
+    rollbackOnError?: boolean;
+    /** 尚未落地到本机的分区（`sync-state.json` 的 unlandedSections；读不到 = []） */
+    unlandedSections?: SectionId[];
     lastRunAt?: string;
     lastCheckStatus?: 'upToDate' | AutosyncRunStatus;
     lastSyncAt?: string;

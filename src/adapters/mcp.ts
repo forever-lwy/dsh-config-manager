@@ -11,6 +11,9 @@
  * 此前只读 home 层，而 DSH 自己的 MCP 配置工具把 server 写进 profile 层，于是备份里
  * servers 恒为空数组。现在两层都读，每行记住自己来自哪个文件，写回时落回原层。
  */
+import { collectArmoryTokens, planArmoryTokens, writeArmoryToken } from '../core/armory-tokens.ts';
+import { armoryServerOptions, readMcpPatchValues, writeMcpPatchValues, type ArmoryServerOptions } from '../core/mcp-patch-values.ts';
+import { privateMcpValues, protectMcpFields, restoreMcpFields } from '../security/mcp-values.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { msgOf, zhMsg } from '../core/messages.ts';
 import type { MsgFunc } from '../core/messages.ts';
@@ -35,6 +38,8 @@ import type { ConnectorExportEntry, McpConnectorExport } from '../core/mcp-conne
 /** 导出记录：McpServerEntry 之外附加来源 patch 行 id 与所在层（导入写回定位用） */
 export interface McpExportEntry extends McpServerEntry {
   sourceLineId: string;
+  taggedFields?: string[];
+  options?: ArmoryServerOptions;
   /**
    * 来源 patch 层（相对 homeDir 的 POSIX 路径；见 core/patch-layers.ts）。
    * 缺省 = 用户层（旧备份包没有该字段 → 按旧行为写回 home 层）。
@@ -45,6 +50,7 @@ export interface McpExportEntry extends McpServerEntry {
 export interface McpExportSection {
   version: 1;
   servers: McpExportEntry[];
+  armoryTokens?: string[];
   /**
    * MCP 连接器（\`dsh-mcp-connector\` 插件）的连接，第二个数据源。
    *
@@ -65,12 +71,15 @@ export function extractMcpServers(lines: { lineId: string; raw: unknown; file?: 
     for (const entry of entriesOf(line.raw)) {
       const config = entry.config;
       if (config === null || typeof config !== 'object') continue;
-      const c = config as Record<string, unknown>;
+      const { fields: c, taggedFields } = readMcpPatchValues(config as Record<string, unknown>);
       const serverName = c['serverName'];
       if (typeof serverName !== 'string' || serverName === '') continue;
       // transport 优先（写回时一定有）；老行没有该字段才回落「有 url = 远程」的猜测
       const type = mcpTransportOf(c) ?? (typeof c['url'] === 'string' && c['url'] !== '' ? 'streamable-http' : 'stdio');
+      const options = armoryServerOptions(c, entry.disabled);
       servers.push({
+        ...(options ? { options } : {}),
+        ...(taggedFields.length ? { taggedFields } : {}),
         serverName,
         type,
         command: typeof c['command'] === 'string' ? c['command'] : undefined,
@@ -127,16 +136,16 @@ function isMcpEntry(entry: unknown): boolean {
 }
 
 /** patch 行 → 可枚举的 entry 列表（兼容单行与 insert 块） */
-function entriesOf(raw: unknown): { id?: unknown; name?: unknown; config?: unknown }[] {
+function entriesOf(raw: unknown): { id?: unknown; name?: unknown; disabled?: unknown; config?: unknown }[] {
   if (raw === null || typeof raw !== 'object') return [];
   const obj = raw as Record<string, unknown>;
   if (Array.isArray(obj['insert'])) {
     return obj['insert']
       .filter((e): e is Record<string, unknown> => e !== null && typeof e === 'object')
-      .map((e) => e as { id?: unknown; name?: unknown; config?: unknown });
+      .map((e) => e as { id?: unknown; name?: unknown; disabled?: unknown; config?: unknown });
   }
   if (obj['id'] !== undefined || obj['name'] !== undefined) {
-    return [obj as { id?: unknown; name?: unknown; config?: unknown }];
+    return [obj as { id?: unknown; name?: unknown; disabled?: unknown; config?: unknown }];
   }
   return [];
 }
@@ -155,8 +164,17 @@ const MCP_BUNDLE_NAME = '@deepseek-ai/dsh-mcp-client';
  * `config.transport` 必须显式写：读侧靠它判定 server 类型，只在「没有 transport 的旧行」
  * 上才回落 url 猜测（issue #133：此前写回丢了这个字段，stdio/http 只能靠 url 有没有值猜）。
  */
-export function buildMcpPatchLine(lineId: string, server: McpServerEntry): Record<string, unknown> {
-  return { id: lineId, name: MCP_BUNDLE_NAME, config: mcpPatchConfig(server) };
+type WritableServer = McpServerEntry & Pick<McpExportEntry, 'taggedFields' | 'options'>;
+
+export function buildMcpPatchLine(lineId: string, server: WritableServer): Record<string, unknown> {
+  return { id: lineId, name: MCP_BUNDLE_NAME, ...(server.options?.disabled ? { disabled: true } : {}), config: mcpPatchConfig(server) };
+}
+
+function restoredServer(server: McpExportEntry, existing: McpExportEntry | undefined, credentials?: Map<string,string>) {
+  const restored = restoreMcpFields(server, existing && { ...existing }, ['global', server.serverName], privateMcpValues(credentials));
+  // Older snapshots omit Armory's runtime options; a credential update must preserve them.
+  if (existing?.options) restored.options = { ...existing.options, ...restored.options };
+  return restored;
 }
 
 /**
@@ -166,7 +184,7 @@ export function buildMcpPatchLine(lineId: string, server: McpServerEntry): Recor
  * 用户的 MCP 配置决定，`007` / `~` 这类名字会被 DSH 的 4.x 读端改判、空键会让整份文件解析失败。
  * 守卫必须与真正写盘的形状同源，否则查的和写的不是同一份东西。
  */
-function mcpPatchConfig(server: McpServerEntry): Record<string, unknown> {
+function mcpPatchConfig(server: WritableServer): Record<string, unknown> {
   const config: Record<string, unknown> = { serverName: server.serverName, transport: server.type };
   if (server.type === 'streamable-http') {
     config['url'] = server.url;
@@ -177,7 +195,9 @@ function mcpPatchConfig(server: McpServerEntry): Record<string, unknown> {
     if (server.env !== undefined) config['env'] = server.env;
     if (server.cwd !== undefined) config['cwd'] = server.cwd;
   }
-  return config;
+  const options = armoryServerOptions({ ...server.options }, undefined);
+  if (options) Object.assign(config, options);
+  return writeMcpPatchValues(config, server.taggedFields);
 }
 
 /** 连接器计划项的 id 前缀（导入时按前缀分派到 applyConnectorItem） */
@@ -214,11 +234,6 @@ export function mcpConnectorUnitId(key: string): string {
 /** 单元体积 = 该条目在包里的 UTF-8 字节数（与 /export-preview 对 JSON 分区的口径一致） */
 function unitBytes(value: unknown): number {
   return new TextEncoder().encode(JSON.stringify(value) ?? '').byteLength
-}
-
-/** 只读的 stdio 描述（命令 + 参数），不打印任何 env / header 值 */
-function stdioDetail(entry: { command?: string; args?: string[] }): string {
-  return [entry.command ?? '', ...(entry.args ?? [])].filter((s) => s !== '').join(' ').slice(0, 200)
 }
 
 /**
@@ -270,7 +285,10 @@ export class McpAdapter implements ConfigAdapter<McpExportSection> {
     } catch (err) {
       warnings.push(msgOf(ctx)('adapter.mcpConnectorReadFailed', { reason: err instanceof Error ? err.message : String(err) }));
     }
-    const data: McpExportSection = { version: 1, servers: pickedServers };
+    const armoryTokens = await collectArmoryTokens(ctx, options, pickedServers.flatMap(s => s.url ? [s.url] : []));
+    const data: McpExportSection = { version: 1, servers: pickedServers.map(s =>
+      protectMcpFields(s, ['global', s.serverName], options.includeSecrets ? options.mcpSecrets : undefined)),
+      ...(armoryTokens.length ? { armoryTokens } : {}) };
     if (connectors !== undefined) data.connectors = connectors;
     return {
       sectionId: 'mcp',
@@ -302,7 +320,7 @@ export class McpAdapter implements ConfigAdapter<McpExportSection> {
       units.push({
         id,
         label: server.serverName,
-        detail: server.type === 'stdio' ? stdioDetail(server) : (server.url ?? ''),
+        detail: server.type === 'stdio' ? [server.command, ...(server.args ?? [])].filter(Boolean).join(' ').slice(0, 200) : server.url,
         sizeBytes: unitBytes(server),
       });
     }
@@ -342,18 +360,10 @@ export class McpAdapter implements ConfigAdapter<McpExportSection> {
     for (const server of data.servers) {
       const id = `mcp:${server.serverName}`;
       const existing = targetServers.find((s) => s.serverName === server.serverName);
-      const comparable = { ...server } as Record<string, unknown>;
-      delete comparable.sourceLineId;
-      delete comparable.sourceFile;
-      // 与目标一致 ⇒ 不会写盘，键名风险不归我们管（先判 Skip 以免误报）。
-      if (existing) {
-        const existingComparable = { ...existing } as Record<string, unknown>;
-        delete existingComparable.sourceLineId;
-        delete existingComparable.sourceFile;
-        if (isDeepStrictEqual(existingComparable, comparable)) {
-          items.push({ id, kind: 'Skip', adapter: 'mcp', description: msg('adapter.mcpSame', { serverName: server.serverName }), severity: 'info' });
-          continue;
-        }
+      const restored = restoredServer(server, existing, ctx.decryptedCredentials);
+      if (existing && isDeepStrictEqual(buildMcpPatchLine('', existing), buildMcpPatchLine('', restored))) {
+        items.push({ id, kind: 'Skip', adapter: 'mcp', description: msg('adapter.mcpSame', { serverName: server.serverName }), severity: 'info' });
+        continue;
       }
       // issue #137：env / headers 的键名完全由用户配置决定，写出去的键名会被 DSH 的 4.x 读端改判
       // （空键更会让整份文件解析失败）。命中即降级成本项「预判阻断」：本项不写、不整笔回滚。
@@ -373,26 +383,22 @@ export class McpAdapter implements ConfigAdapter<McpExportSection> {
         items.push({
           id, kind: 'Create', adapter: 'mcp',
           description: msg('adapter.mcpCreate', { serverName: server.serverName }),
-          detail: `${server.type === 'stdio' ? `${server.command} ${(server.args ?? []).join(' ')}` : server.url}`,
+          detail: server.type,
           severity: 'info',
           // 目标层随计划项一起走：导入前快照要按**这一层**记原行，回滚才能写回原文件
           target: { adapter: 'mcp', ref: lineId, file: resolveWriteLayer(server.sourceFile, ctx.target.profile) },
         });
       } else {
-        // 已在上方判过「一致 ⇒ Skip」，到这里只可能是真差异；existingComparable 仍要给 detail 用
-        const existingComparable = { ...existing } as Record<string, unknown>;
-        delete existingComparable.sourceLineId;
-        delete existingComparable.sourceFile;
         items.push({
           id, kind: 'Conflict', adapter: 'mcp',
           description: msg('adapter.mcpDiff', { serverName: server.serverName }),
-          detail: `current=${JSON.stringify(existingComparable)} imported=${JSON.stringify(comparable)}`.slice(0, 200),
+          detail: server.type,
           severity: 'warning',
           target: { adapter: 'mcp', ref: existing.sourceLineId, file: existing.sourceFile },
         });
       }
     }
-    items.push(...await this.analyzeConnectors(data, ctx));
+    items.push(...await this.analyzeConnectors(data, ctx), ...await planArmoryTokens(ctx, data.armoryTokens ?? []));
     return items;
   }
 
@@ -477,6 +483,10 @@ export class McpAdapter implements ConfigAdapter<McpExportSection> {
   }
 
   async applyItem(item: PlanItem, ctx: ImportContext): Promise<ApplyResult> {
+    if (item.id.startsWith('armory-token:')) {
+      await writeArmoryToken(ctx, item.id.slice('armory-token:'.length));
+      return { ok: true };
+    }
     if (item.id.startsWith(MCP_CONNECTOR_ITEM_PREFIX)) return this.applyConnectorItem(item, ctx);
     const msg = ctx.msg;
     const serverName = item.id.replace(/^mcp:/, '');
@@ -485,7 +495,10 @@ export class McpAdapter implements ConfigAdapter<McpExportSection> {
     if (!server) return { ok: false, message: msg('adapter.mcpMissing', { serverName }) };
     const ref = item.target?.ref;
     if (!ref) return { ok: false, message: msg('adapter.missingTargetRef') };
-    const raw = buildMcpPatchLine(ref, server);
+    const existing = extractMcpServers((await readEffectivePatchLines(ctx.target.patchFile, ctx.target.profile)).lines)
+      .find(s => s.serverName === serverName);
+    const restored = restoredServer(server, existing, ctx.decryptedCredentials);
+    const raw = buildMcpPatchLine(ref, restored);
     // issue #71：Create 落「来源层的同语义层」（来源是 profile 层 → 目标机当前 profile 层），
     // Update 落「该行当前所在层」—— 两种情况都不把行搬到另一层去（否则同一 lineId 两层各一份）
     const file = item.kind === 'Create'
@@ -539,6 +552,9 @@ export class McpAdapter implements ConfigAdapter<McpExportSection> {
 
   async validate(data: McpExportSection, msg: MsgFunc = zhMsg): Promise<ValidationResult> {
     return validateJsonSection<McpExportSection>('mcp', data, msg, (section, issues) => {
+      if (section.armoryTokens !== undefined && (!Array.isArray(section.armoryTokens) || !section.armoryTokens.every(id => typeof id === 'string' && /^[0-9a-f]{32}$/.test(id)))) {
+        issues.push({ path: 'armoryTokens', message: msg('adapter.validate.array', { subject: 'armoryTokens' }), severity: 'error' });
+      }
       if (!Array.isArray(section.servers)) {
         issues.push({ path: 'servers', message: msg('adapter.validate.array', { subject: 'servers' }), severity: 'error' });
       } else {

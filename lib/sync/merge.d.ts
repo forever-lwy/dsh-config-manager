@@ -74,5 +74,34 @@ export interface MergePlan {
     /** 每分区的合并结果；仅含 local/remote/ancestor 三者任一出现的分区。 */
     sections: MergeSectionResult[];
 }
+/**
+ * `SyncEngine.merge()` 的返回形态（ADV2-B-1）。
+ *
+ * `ok` 只在**失败**时出现（成功时对象形状与 `MergePlan & {warnings?}` 逐字相同，既有断言不受影响）：
+ * 读不到 sync-state（损坏/截断/schema 不认识）⇒ `{ ok:false, errorCode:'state-read-failed', sections: [] }`，
+ * 且**一次远端调用都没发生**（`transport.list` 之前就返回）。调用方必须显式看 `ok === false`，
+ * 不许把空 `sections` 当成「远端没有分区」继续走。
+ */
+export type MergePlanReport = MergePlan & {
+    ok?: boolean;
+    errorCode?: string;
+    message?: string;
+    warnings?: string[];
+};
+/**
+ * FilesSection 精细合并的可选项。
+ */
+export interface GranularFilesMergeOptions {
+    /**
+     * 禁止三方合并（内容寻址分区 attachments 用，计划 D6）：同一 relativePath 的两份不同字节
+     * **直接判冲突**，绝不调 `mergeBytesThreeWay`。
+     *
+     * 为什么不是「先尝试合并、失败再冲突」：attachments 的 relativePath 里嵌着 sha256，同一路径
+     * 出现**两份不同字节**本身就说明其中一份已损坏（或有人在远端手改过）。行级三方合并只会把
+     * 「损坏」缝合成一份看起来正常的新字节，而附件是不可重建的原始素材（图片/PDF/录音），
+     * 静默缝合比硬失败危险得多。故为真时连尝试都不做，`autoMergeAttempted` 如实报 false。
+     */
+    noThreeWay?: boolean;
+}
 /** 主入口：三方合并。纯函数，无副作用。 */
 export declare function merge(local: Partial<Record<SectionId, SectionData>>, remote: Partial<Record<SectionId, SectionData>>, ancestor?: Partial<Record<SectionId, SectionData>>, hooks?: GranularMergeHooks): MergePlan;

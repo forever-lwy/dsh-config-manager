@@ -1,7 +1,34 @@
 import type { SectionData, SectionId } from '../schema/types.ts';
 import type { MergeConflictReason, MergeSectionResult } from './merge.ts';
+/**
+ * 伴随分区的对象计数（计划 D7 / A16-③ 的宿主侧生产者）。
+ *
+ * 字段与客户端 `src/client/sync/sync-api.ts` 的 `MergePreviewCompanionCounts` **逐字一致**
+ * （`selected` / `union` / `dropped?` / `sizeBytes?`）：客户端已声明为前向可选字段，
+ * 宿主这里补齐生产者，界面才能把「随所选会话 N 个」与「并集带入对端 M 个」分开报。
+ *
+ * 每个数都只用**已有中间量**（merge() 的三方输入 + merge 结果 + 本机导出的闸门剔除清单），
+ * 绝不为它再导一次 sessions/attachments（那会把「一次 push/merge 只导一次 sessions」的探针打歪）。
+ */
+export interface MergePreviewCompanionCountsView {
+    /** 随所选会话写入的对象数（本机会话白名单内的引用，且不是「两侧已有同字节」的对象） */
+    selected: number;
+    /** 并集带入的对端对象数（不被本机会话引用） */
+    union: number;
+    /** 被本机单分区字节闸门整单元剔除的对象数（0 = 确定没有剔除） */
+    dropped: number;
+    /** 本机白名单载荷的字节数（0 = 本趟没有载荷） */
+    sizeBytes: number;
+}
+/** 产伴随计数所需的 merge() 三方输入（引擎的 `lastMergeInputs`，只读借用，不复制）。 */
+export interface MergePreviewCompanionInputs {
+    local: Partial<Record<SectionId, SectionData>>;
+    remote: Partial<Record<SectionId, SectionData>>;
+    /** 按分区统计的闸门剔除条目数（`SectionExporter.localSections()` 的 `dropped`） */
+    dropped?: Partial<Record<SectionId, number>>;
+}
 /** plan 的单个分区结果 → 预览视图（三侧都只回传可读文本，绝不回传原始值）。 */
-export declare function mergePreviewSectionView(result: MergeSectionResult): MergePreviewSectionView;
+export declare function mergePreviewSectionView(result: MergeSectionResult, inputs?: MergePreviewCompanionInputs | null): MergePreviewSectionView;
 /**
  * issue #91：走只读 `preview()` 拿到的产物，能否直接与该分区**基线 hash**（push 时按 export() 产物记录）比对。
  *
@@ -37,6 +64,11 @@ export interface MergePreviewSectionView {
     autoMerged?: number;
     conflictCount: number;
     conflicts: MergePreviewConflictView[];
+    /**
+     * 伴随分区的对象计数（仅 `CONTENT_ADDRESSED_SECTIONS` 才有；冲突或缺载荷时缺省 = 未知）。
+     * 字段见 `MergePreviewCompanionCountsView`，与客户端 `MergePreviewCompanionCounts` 逐字一致。
+     */
+    companionCounts?: MergePreviewCompanionCountsView;
 }
 /** previewMerge 结果（只读、零写入）。 */
 export interface MergePreview {
@@ -55,6 +87,8 @@ export interface MergePreview {
         skipped: number;
     };
     message?: string;
+    /** ADV2-B-1：`state-read-failed` = 读不到 sync-state.json（零远端调用）；成功路径不出现该键。 */
+    errorCode?: string;
     reason?: 'remote-empty';
     /**
      * 本轮合并**将卸载**的插件（issue #132）：确认页必须单列出来，用户据此可以整轮取消。

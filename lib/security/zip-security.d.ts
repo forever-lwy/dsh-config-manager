@@ -1,8 +1,12 @@
 import { ZipArchive, type ZipSafetyLimits } from '../utils/zip.ts';
 export { isPathSafe } from '../utils/paths.ts';
-/** 可执行文件扩展名黑名单（§19.6：只警告，本插件不执行任何脚本） */
+/**
+ * 可执行文件扩展名黑名单 —— **唯一来源是 `core/executable-entries.ts`**
+ * （分析侧的清单与这里的解压侧判定必须同口径：改一处即两处生效，不会出现
+ * 「报告里没有、解压时却拦下」的漂移）。本导出保留为派生集合，只为不破坏既有 import。
+ */
 export declare const EXECUTABLE_EXTENSIONS: Set<string>;
-/** 条目名是否疑似可执行文件（按扩展名） */
+/** 条目名是否疑似可执行文件（按扩展名；判定实现委托给单一来源模块） */
 export declare function isExecutableName(name: string): boolean;
 /**
  * 兼容别名 —— **强化检查已并入 core `parseZip`（默认解析器）**，本导出仅为兼容既有调用方

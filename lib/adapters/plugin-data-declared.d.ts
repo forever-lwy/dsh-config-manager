@@ -9,4 +9,11 @@ export declare const MAX_DECLARED_PACKAGES = 300;
  */
 export declare function declaredProfileName(profile: string | undefined): string;
 /** 扫描本机已安装插件自述的数据目录声明（零副作用；读不到的一律跳过）。 */
+/**
+ * 读本 profile 的 `dependencies` 键（C 的包白名单）。
+ *
+ * 与 `scanDeclaredDataSources` 同一份读取口径：只读本 profile 装的 manifest、读不到就是空；
+ * 上限与声明扫描同一个 `maxPackages`（异常 manifest 不放大读取成本）。
+ */
+export declare function readProfileDependencies(ctx: HostContext, maxPackages?: number): Promise<string[]>;
 export declare function scanDeclaredDataSources(ctx: HostContext, maxPackages?: number): Promise<PluginDataSource[]>;

@@ -4,12 +4,19 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PluginsAdapter } from './plugins.ts';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { BUNDLE_DECLARE_CATEGORY, PluginsAdapter } from './plugins.ts';
+import { projectApplyReport } from '../sync/plugin-removals.ts';
+import { engineMsg, setEngineLocale } from '../core/engine-locale.ts';
 import { McpAdapter } from './mcp.ts';
-import { makeContext, makeImportContext } from './test-helpers.ts';
+import { makeContext, makeImportContext, MemSnapshotStore } from './test-helpers.ts';
 import { PLUGIN_PROFILE_MANIFEST_REF } from '../core/backup.ts';
+import { Importer } from '../core/importer.ts';
+import { buildSnapshotZip } from '../sync/snapshot-zip.ts';
 import type { PluginsSection } from '../schema/types.ts';
 import type { PlanItem } from '../core/types.ts';
+import type { SyncSnapshot } from '../sync/transport.ts';
 
 test('issue #35：patch 文件随分区迁移；目标缺失的 patchedDependencies 声明导入时剔除', async () => {
   const ws = [
@@ -377,6 +384,89 @@ test('plugins: 安装失败 → 非致命 warning（§34.17，不触发整体回
   assert.match(r.message ?? '', /ERESOLVE/);
   assert.match(r.message ?? '', /dsh plugin --profile web add broken-pkg/, '失败报告必须给可复制的手动安装命令');
   assert.ok(!dst.plugins.installed.has('broken-pkg'), '安装失败不得假装已写入');
+});
+
+/**
+ * issue #154：未生效项必须能分辨「配置已恢复、插件环境没恢复」——
+ * 于是失败结果自带 `category`，报告侧再补**真分区** `sectionId`（插件项的 `adapter` 是展示串
+ * `'plugin'`，真分区是 `'plugins'`；绝不由 itemId 前缀猜）。
+ */
+test('plugins: ineffective-category —— 安装/升级失败进未生效项且带真分区（issue #154）', async () => {
+  const src = makeContext('win32', 'C:\\Users\\alice');
+  src.plugins.installed.set('broken-pkg', { name: 'broken-pkg', version: '3.0.0', enabled: true });
+  src.plugins.installed.set('pkg-b', { name: 'pkg-b', version: '2.0.0', enabled: true });
+  const exporter = new PluginsAdapter();
+  const exported = await exporter.export(src, { includeSecrets: false });
+  const sections = new Map([['plugins', exported.data]]);
+
+  const dst = makeContext('linux', '/home/bob', 'web');
+  dst.plugins.installed.set('pkg-b', { name: 'pkg-b', version: '1.5.0', enabled: true });
+  dst.plugins.failInstall = true; // 模拟 npm ERESOLVE / 网络不可达
+  const dstCtx = makeImportContext(dst, sections);
+
+  // ① 适配器层：失败结果自己带类别（analyzer 只透传，不替它猜）
+  const items = await exporter.analyzeImport(exported.data, dstCtx);
+  const installItem = items.find((i) => i.id === 'plugin:broken-pkg');
+  assert.equal(installItem?.kind, 'Install');
+  const installResult = await exporter.applyItem(installItem!, dstCtx);
+  assert.equal(installResult.warning, true, '前提：安装失败是非致命 warning');
+  assert.equal(installResult.category, 'plugin-install', '安装失败 → plugin-install');
+
+  const conflict = items.find((i) => i.id === 'plugin:pkg-b');
+  assert.equal(conflict?.kind, 'Conflict');
+  const updateItem: PlanItem = { ...conflict!, kind: 'Update', conflict: { itemId: conflict!.id, resolution: 'useImported' } };
+  const updateResult = await exporter.applyItem(updateItem, dstCtx);
+  assert.equal(updateResult.warning, true, '前提：升级失败同样是非致命 warning');
+  assert.equal(updateResult.category, 'plugin-update', '升级失败 → plugin-update');
+
+  // ② Importer 层：真正落成 ImportIneffectiveItem 时，类别透传、分区取自**执行中的适配器**
+  const snapshot: SyncSnapshot = {
+    id: 'issue-154-snapshot',
+    createdAt: '2026-11-25T00:00:00.000Z',
+    manifest: {
+      schemaVersion: 1,
+      dshVersion: '1.2.3',
+      platform: 'win32',
+      sectionIds: ['plugins'],
+      containsSecrets: false,
+    },
+    sections: { plugins: exported.data },
+  };
+  const zipPath = await buildSnapshotZip({
+    snapshot,
+    portableIds: new Set(['plugins']),
+    exporterVersion: 'test',
+    stillEncryptedMessage: 'snapshot still encrypted',
+  });
+  try {
+    const importer = new Importer({ ctx: dst, adapters: [new PluginsAdapter()], snapshotStore: new MemSnapshotStore() });
+    await importer.analyzeImport(zipPath);
+    const plan = await importer.createImportPlan(zipPath, {
+      strategy: 'merge',
+      // 分区级裁决把版本冲突翻成 Update —— 与合并落地路径（planMergeApply 第二趟）同形
+      resolutions: { 'plugin:pkg-b': 'useImported' },
+      pathMappings: [],
+    });
+    const result = await importer.executeImportPlan(zipPath, plan, {
+      confirm: true,
+      rollbackOnError: true,
+      secretInputs: undefined,
+      decryptedCredentials: undefined,
+      snapshotBinding: undefined,
+    });
+    assert.equal(result.ok, true, '插件失败不得让整轮导入失败: ' + result.warnings.join(' | '));
+    const ineffective = result.ineffective ?? [];
+    assert.equal(ineffective.length, 2, '两项失败必须各进一条未生效项: ' + JSON.stringify(ineffective));
+    const installFailure = ineffective.find((i) => i.itemId === 'plugin:broken-pkg');
+    assert.equal(installFailure?.category, 'plugin-install');
+    assert.equal(installFailure?.sectionId, 'plugins', '真分区是 plugins，不是展示串 plugin');
+    assert.equal(installFailure?.adapter, 'plugin', 'adapter 仍是展示用前缀（两者语义不同，不得混用）');
+    const updateFailure = ineffective.find((i) => i.itemId === 'plugin:pkg-b');
+    assert.equal(updateFailure?.category, 'plugin-update');
+    assert.equal(updateFailure?.sectionId, 'plugins');
+  } finally {
+    await fs.rm(path.dirname(zipPath), { recursive: true, force: true });
+  }
 });
 
 test('plugins: 版本冲突 useImported → Update 走安装通道，失败同样为 warning', async () => {
@@ -835,6 +925,52 @@ test('issue #95：目标清单缺失 / JSON 坏 / 形态不符 → 只告警，�
   assert.match(itemsC[0]?.description ?? '', /形态/);
 });
 
+test('plugins: bundle-declare-category —— 宿主层声明失败单独成档，汇总句按它补一句（issue #154 / AUD-S2-4）', async () => {
+  const adapter = new PluginsAdapter();
+  const data: PluginsSection = {
+    version: 1,
+    plugins: [{ name: 'host-layer', version: '', isBundle: true, inBundles: ['host-layer'], enabled: true, bundlesOnly: true }],
+    patch: [],
+  };
+  // ① 清单缺失 → 失败结果必须带类别（四处失败分支共用同一个常量）
+  const dst = makeContext('linux', '/home/bob', 'web');
+  const sections = new Map([['plugins', data]]);
+  const items = await adapter.analyzeImport(data, makeImportContext(dst, sections));
+  const applied = await adapter.applyItem(items[0]!, makeImportContext(dst, sections));
+  assert.equal(applied.ok, false);
+  assert.equal(applied.warning, true);
+  assert.equal(applied.category, BUNDLE_DECLARE_CATEGORY, '声明失败必须带 bundle-declare 类别');
+  // 清单读不出（JSON 坏）走另一条分支，类别一致
+  const bad = makeContext('linux', '/home/carol', 'web');
+  await bad.fs.writeFile('profiles/web/package.json', new TextEncoder().encode('{'));
+  const itemsBad = await adapter.analyzeImport(data, makeImportContext(bad, sections));
+  const appliedBad = await adapter.applyItem(itemsBad[0]!, makeImportContext(bad, sections));
+  assert.equal(appliedBad.ok, false);
+  assert.equal(appliedBad.category, BUNDLE_DECLARE_CATEGORY);
+
+  // ② 汇总句：三个插件分句之外按实际条数补「另有 N 个 bundle 声明未生效」；为 0 时该分句不出现
+  setEngineLocale('zh');
+  const withBundle = projectApplyReport({
+    items: [],
+    ineffective: [
+      { itemId: 'plugin:a', adapter: 'plugin', category: 'plugin-install', sectionId: 'plugins' },
+      { itemId: 'plugin:host-layer', adapter: 'plugin', category: BUNDLE_DECLARE_CATEGORY, sectionId: 'plugins' },
+    ],
+    msg: engineMsg,
+  });
+  assert.equal(withBundle.ineffective.length, 2, '未生效项必须两项都在（类别只影响汇总句，不影响逐项）');
+  assert.equal(withBundle.warnings.length, 1);
+  assert.match(withBundle.warnings[0]!, /1 个安装失败/);
+  assert.match(withBundle.warnings[0]!, /另有 1 个 bundle 声明未生效/, '第四档必须单独成句，句子里的数字才能与未生效项对上');
+  const withoutBundle = projectApplyReport({
+    items: [],
+    ineffective: [{ itemId: 'plugin:a', adapter: 'plugin', category: 'plugin-install', sectionId: 'plugins' }],
+    msg: engineMsg,
+  });
+  assert.equal(withoutBundle.warnings.length, 1);
+  assert.doesNotMatch(withoutBundle.warnings[0]!, /bundle 声明/, '为 0 时该分句整句不出现');
+});
+
 /* ---------------- ④ 可移植性净化：机器相关 pnpm 路径不随快照搬家 ---------------- */
 
 const MACHINE_WS = [
@@ -1143,8 +1279,8 @@ test('explicit row confirmation does not clear a declared redacted secret', asyn
   const applied = await new PluginsAdapter().applyItem(confirmed, makeImportContext(dst, new Map([['plugins', data]])));
 
   assert.equal(applied.ok, true);
-  assert.equal(applied.warning, true, '写空是显式行为，报告仍要可见');
-  assert.ok(applied.message?.includes('raw.config.apiKey'), `告警应带字段路径: ${applied.message}`);
+  assert.equal(applied.warning, true, '被脱敏的密钥仍保留本机值，报告须注明');
+  assert.ok(applied.message?.includes('raw.config.apiKey'), `确认事实仍要进报告: ${applied.message}`);
   assert.equal(
     (dst.patchFile.lines.get('line-a')?.raw as { config: { apiKey: string } }).config.apiKey,
     'sk-LOCAL-PLAINTEXT-136',
@@ -1373,4 +1509,74 @@ test('#144 链有读不出来的层 ⇒ 计划里有 patch-chain:partial 告警�
   const partial = items.find((i) => i.id === 'patch-chain:partial')
   assert.equal(partial?.kind, 'Warning')
   assert.ok(String(partial?.description).includes('missing-bundle'), '要说清哪层读不出来')
+})
+
+
+/* ---------------- B-01 回归：三类 patch 备注按「是否真写全」分档 ---------------- */
+
+/**
+ * `ok:true + warning:true` 在分析器里的含义是「目标未按备份写入，或只写了一部分」
+ * （`src/core/analyzer.ts` 的 `applyOne`）。三类备注的落盘事实并不相同：
+ *  - `downgraded`：门面把 insert 改写成顶层覆盖行 → **已写成功**，只是形状变了；
+ *  - `cleared`：逐项确认后清掉密钥字段 → **已写成功**（用户要的就是这个结果）；
+ *  - `kept`：密钥字段保留本机明文 → **只写了一部分**，这一行没按备份写全。
+ *
+ * 上一轮把三类并成 `warning:true`，于是「已应用」被同步页 Badge、结果页 problems、
+ * 市场复核 okCount 统统算成「未生效」。这里逐档钉死，防止下一次「多报一句」把语义并回去。
+ */
+test('B-01 downgraded（已改写成覆盖行）⇒ ok:true，不带 warning', async () => {
+  const dst = makeContext('linux', '/home/bob', 'web')
+  dst.patchFile.lines.set('line-a', {
+    lineId: 'line-a',
+    raw: { id: 'line-a', config: { baseURL: 'https://old.example' } },
+  })
+  // 门面发现该 id 已被别的层提供：本次写入只能降级成覆盖行
+  dst.patchFile.downgrade = ['line-a']
+  const data = redactedSection('line-a', { id: 'line-a', config: { baseURL: 'https://new.example' } })
+  const applied = await new PluginsAdapter().applyItem(patchItem('line-a'), makeImportContext(dst, new Map([['plugins', data]])))
+
+  assert.equal(applied.ok, true)
+  assert.notEqual(applied.warning, true, '降级只是形状变了：写成功就不许报「未生效」')
+  assert.equal(applied.needsRestart, true)
+  assert.match(String(applied.message), /覆盖行/, `备注仍必须报出来: ${applied.message}`)
+  assert.equal(dst.patchFile.actions.at(-1)?.lineId, 'line-a', '前提：这次确实写了本机 patch 层')
+})
+
+test('B-01 cleared（逐项确认旧载荷中未脱敏的普通字段）⇒ ok:true，不带 warning', async () => {
+  const localSecret = 'sk-LOCAL-CLEARED'
+  const dst = makeContext('linux', '/home/bob', 'web')
+  dst.patchFile.lines.set('line-a', {
+    lineId: 'line-a',
+    raw: { id: 'line-a', config: { caption: localSecret } },
+  })
+  const data = redactedSection('line-a', { id: 'line-a', config: { caption: '' } })
+  const applied = await new PluginsAdapter().applyItem(
+    // 逐项确认（decidedBy:'item'）才允许清空普通字段
+    patchItem('line-a', { conflict: { itemId: 'patch:line-a', resolution: 'useImported', decidedBy: 'item' } }),
+    makeImportContext(dst, new Map([['plugins', data]])),
+  )
+
+  assert.equal(applied.ok, true)
+  assert.notEqual(applied.warning, true, '清空是用户逐项确认的结果：写成功就不许报「未生效」')
+  assert.match(String(applied.message), /已按备份写入/, `备注仍必须报出来: ${applied.message}`)
+  assert.match(String(applied.message), /raw\.config\.caption/)
+  assert.ok(!String(applied.message).includes(localSecret), '备注不得带本机密钥值')
+})
+
+test('B-01 kept（密钥字段保留本机明文）⇒ ok:true 且 warning:true（只写了一部分）', async () => {
+  const localSecret = 'sk-LOCAL-KEPT'
+  const dst = makeContext('linux', '/home/bob', 'web')
+  dst.patchFile.lines.set('line-a', {
+    lineId: 'line-a',
+    raw: { id: 'line-a', config: { apiKey: localSecret } },
+  })
+  const data = redactedSection('line-a', { id: 'line-a', config: { apiKey: '' } }, ['raw.config.apiKey'])
+  // 未逐项确认 ⇒ 守卫保留本机明文：这一行没按备份写全，必须仍算「未生效」
+  const applied = await new PluginsAdapter().applyItem(patchItem('line-a'), makeImportContext(dst, new Map([['plugins', data]])))
+
+  assert.equal(applied.ok, true)
+  assert.equal(applied.warning, true, '保留本机明文 = 只写了一部分，必须仍是 warning')
+  assert.equal(applied.needsRestart, true)
+  assert.match(String(applied.message), /保留本机原有内容/, `必须报出保留事实: ${applied.message}`)
+  assert.ok(!String(applied.message).includes(localSecret), '告警不得带本机密钥值')
 })

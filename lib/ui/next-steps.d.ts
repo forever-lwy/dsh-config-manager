@@ -46,6 +46,15 @@ export interface ImportNextSteps {
     }[];
     /** 是否有任何需要收尾的动作（无 → UI 可显示「全部完成」） */
     hasNextSteps: boolean;
+    /**
+     * 「全部完成，无需额外处理」这句话是否允许出现（计划 §3j：**有缺口就不许说**）。
+     *
+     * 收尾清单只认识 Install / MCP / 凭据 / 未解决这四类；extras 的危险目标、目标机已存在、
+     * 敏感剔除、profile 内文件、预算缺口都不在它的视野里 —— 那些由结果页的缺口面板逐条列出。
+     * 两处判据同源（`outstandingGapsView`）：缺口面板非空 ⇒ 这里必为 false，反之亦然。
+     * 宿主回报了 warnings 也不能说「零告警」。
+     */
+    doneAllowed: boolean;
 }
 /** 与 analyzer.createImportPlan 的 needsRestart 判定同一事实源（避免两处规则漂移）。
  *  plan.needsRestart 由「存在 Install 项 或 mcp 非 skip/warning 变更」推出；这里

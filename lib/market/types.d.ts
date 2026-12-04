@@ -29,6 +29,7 @@ export declare const MAX_MARKET_ZIP_BYTES: number;
  * 市场条目禁止携带的分区（产品决策 2026-08-19，guide docs/contracts/market-index-v1.md）：
  *  - sessions：历史会话，含个人交互记录/上下文；
  *  - pluginFiles：任意文件直通（目录放啥带啥），无内容过滤，最易泄漏 token/密钥文件；
+ *  - extras：附加文件（home 顶层未被其它分区归属的条目）同样是任意文件直通，且没有内容过滤；
  *  - self：本地环境专属（sync 通道 URL / WebDAV 地址 / 市场配置 / UI 偏好），无分享价值且泄漏环境信息。
  * 发布（prepare）与下载（validateMarketItem）两端强制拒绝。
  */

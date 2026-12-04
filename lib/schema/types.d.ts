@@ -11,7 +11,7 @@ export type Platform = 'win32' | 'darwin' | 'linux' | 'freebsd' | 'openbsd' | 'a
  * 明确不实现的分区（keybindings/workflows/commands）不在此列；
  * rules 已由 agentInstructions（~/.dsh/AGENTS.md，dsh-agent-instructions 全局指令）承接。
  */
-export type SectionId = 'settings' | 'ui' | 'providers' | 'plugins' | 'mcp' | 'prompts' | 'skills' | 'agentPresets' | 'agentInstructions' | 'workspaces' | 'pluginFiles' | 'credentialsStatus' | 'secrets' | 'sessions' | 'self' | 'pluginData' | 'pluginAssets' | 'attachments';
+export type SectionId = 'settings' | 'ui' | 'providers' | 'plugins' | 'mcp' | 'prompts' | 'skills' | 'agentPresets' | 'agentInstructions' | 'workspaces' | 'pluginFiles' | 'credentialsStatus' | 'secrets' | 'sessions' | 'self' | 'pluginData' | 'pluginAssets' | 'attachments' | 'extras';
 /** 加密备份的算法参数（非秘密：salt/iv/authTag 仅用于解密与完整性校验） */
 export interface EncryptionInfo {
     algorithm: 'aes-256-gcm';
@@ -65,6 +65,15 @@ export interface ManifestForeignOrigin {
     /** 需要用户在目标机补录的凭据引用名（只有名字，**没有任何值**） */
     credentialRefs?: string[];
 }
+/**
+ * `manifest.extrasSkipped` 的单项：**路径 + 体积 + 原因（机器码）**，不含任何内容。
+ * 附加文件分区（extras）导出时被体积/条目预算挡下的条目落在这里，供缺口清单与结果页计数。
+ */
+export interface ManifestExtrasSkipped {
+    path: string;
+    bytes: number;
+    reason: string;
+}
 /** 每个导出 ZIP 根部的 manifest.json */
 export interface Manifest {
     schemaVersion: number;
@@ -94,6 +103,13 @@ export interface Manifest {
      * 宽容读取：缺省 = 旧包（合法）；存在但形状/字段类型不对 = 仅 warning（绝不因此拒绝导入）。
      */
     foreign?: ManifestForeignOrigin;
+    /**
+     * **附加文件（extras）被预算挡下的条目**（可选；旧包没有该字段）。
+     *
+     * 宽容读取：缺省 = 旧包（合法）；存在但形状/字段类型不对 = 仅 warning（绝不因此拒绝导入）。
+     * 只有路径、体积与机器码原因，**不含任何内容**。
+     */
+    extrasSkipped?: ManifestExtrasSkipped[];
     sections: Record<SectionId, boolean>;
     security: {
         containsSecrets: boolean;
@@ -278,7 +294,14 @@ export interface PromptsSection {
     version: 1;
     prompts: PromptEntry[];
 }
+export interface WorkspaceProjectFile {
+    path: string;
+    mcp?: Record<string, unknown>;
+    base64?: string;
+    executable?: boolean;
+}
 export interface WorkspaceRecord {
+    projectFiles?: WorkspaceProjectFile[];
     id: string;
     path: string;
     title?: string;

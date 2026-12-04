@@ -37,7 +37,14 @@ export declare function readAncestorSnapshot(dir: string, fsx?: SnapshotFs): Pro
  * 目录里有 manifest.json ⇒ 仍被 listAncestors / pruneAncestors 当成普通祖先副本，保留策略不变。
  */
 export declare function writeEncryptedAncestor(localSnapshotsDir: string, snapshot: SyncSnapshot, fsx?: SnapshotFs): Promise<void>;
-/** 把合并后的快照写入本地祖先副本目录（覆盖同名 id）。 */
+/**
+ * 把合并后的快照写入本地祖先副本目录（覆盖同名 id）。
+ *
+ * 不传 blobs 选项 ⇒ 祖先副本**永不做内容寻址外置**（散文件布局，或加密时走 writeEncryptedAncestor）。
+ * 另有一道上游保证：`baseline-record.recordBaseline` 会先把 `attachments` 从祖先分区表里剥掉
+ * （计划 D6，单一取值点），因此祖先目录里既不会出现 `attachments/**` 散文件，也不会出现
+ * `attachments.blobs.json` —— 附件对三方合并没有祖先语义，留着只是把最大分区复制一份。
+ */
 export declare function writeAncestor(localSnapshotsDir: string, snapshot: SyncSnapshot, fsx?: SnapshotFs): Promise<void>;
 /** 列出 localSnapshotsDir 下全部祖先快照目录的 (id, createdAt) 对，按 createdAt 升序。 */
 export declare function listAncestors(localSnapshotsDir: string, fsx?: SnapshotFs): Promise<Array<{

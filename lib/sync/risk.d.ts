@@ -55,6 +55,16 @@ export interface ClassifyOptions {
      * high 在类型层面就被排除 —— 那不是「配置项」，是安全边界。
      */
     maxAutoTier?: 'low' | 'medium';
+    /**
+     * 「自动应用分区白名单」（用户在界面上逐条勾选的，缺省 undefined = 不看白名单）。
+     *
+     * 给了就**只看这份名单**：名单内的分区自动应用（medium 也放行），名单外的一律进 review；
+     * `maxAutoTier` 在这种情况下不再参与判断 —— 逐条勾选是比「等级阈值」更强的用户意图。
+     * 未注册分区仍在前面「先过注册表」那道被拦成 review，白名单放不行它。
+     *
+     * 缺省 undefined 时行为与引入本字段前**逐字一致**（只看 maxAutoTier）。
+     */
+    autoApplySections?: readonly SectionId[];
 }
 /** 该风险等级是否在允许自动落盘的阈值之内。 */
 export declare function tierWithinAutoApply(tier: RiskTier, maxAutoTier: 'low' | 'medium'): boolean;
@@ -67,6 +77,9 @@ export interface SyncApplyPlan {
 /**
  * 按风险等级 + firstSync 标志将 MergePlan 分流到三组。
  * 纯函数：相同输入 → 相同输出；不读 fs、不发网络。
+ *
+ * 判定顺序（前者优先，命中即 continue）：skip → conflict → firstSync →
+ * **autoApplySections 白名单**（给了就压过等级阈值）→ maxAutoTier 等级阈值。
  */
 export declare function classifyMergePlan(plan: MergePlan, opts: ClassifyOptions): SyncApplyPlan;
 /**

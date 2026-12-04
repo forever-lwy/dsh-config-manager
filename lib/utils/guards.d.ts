@@ -10,3 +10,5 @@
 export declare function isRecord(value: unknown): value is Record<string, unknown>;
 /** ENOENT 判定（「文件/目录不存在」的唯一口径；其余错误必须原样上抛）。 */
 export declare function isENOENT(err: unknown): boolean;
+/** 取 errno 码（`EACCES` / `EPERM` / `EBUSY` / `EIO` …）：只在它确实是字符串时给出，否则 undefined。 */
+export declare function errnoCodeOf(err: unknown): string | undefined;

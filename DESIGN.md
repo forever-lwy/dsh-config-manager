@@ -441,10 +441,12 @@ v3 收敛记录：9.5 / 10 / 10.5 → 11；14 → 13；30 随死类删除；11.5
   且形变让「状态变了」这件事被看见。**不满足判据的一律不套形变** —— 静态图标套形变是**纯亏**：
   要多打一份 vanilla `lucide` 数据，却永远不触发形变（§9 反模式 #13）。
 
-  **当前全部落点（两对图标；折叠展开/收起 8 处 + 复制 2 处）**：
+  **当前全部落点（两对图标；折叠展开/收起 10 处 + 复制 2 处）**：
   ① **折叠展开/收起 chevron**（同一对 chevron-right ↔ chevron-down）：`ContentPicker` 分区行 + 分组行、
   `RestorePlanView` 分组头（无动作分组，默认折叠）+ 行内差异展开、`ArtifactRow` 产物行、
-  `SyncChannelEntryCard` 通道卡、`ChatEntryView` 聊天内回退入口，以及 `FoldToggle`（`common/ui.tsx`；
+  `SyncChannelEntryCard` 通道卡、`ChatEntryView` 聊天内回退入口、`ConflictList` 决策分组头
+  （分组名 + 计数 + 组内批量留在标题行，行体进 `Collapse`）、`ExecutableEntriesBlock` 只读清单头
+  （导入预览页「包含可执行文件」清单，标题 + 计数留在 head 按钮、行体进 `Collapse`），以及 `FoldToggle`（`common/ui.tsx`；
   调用点 = 磁盘占用 / 会话体检 / 救援模式 / 工作区 + 会话回滚）。实测 θ 恒为 90°、lnSigma = 0。
   `RestorePlanView` 两处此前是**手写文本符号 ▸/▾**（§9 反模式 #9 的最后残留），已一并收归形变层。
   ② **复制 → 已复制**（2 处：`OverviewPanel` 的备份目录行与活动行，经 `common/CopyButton.tsx`）：
@@ -554,6 +556,10 @@ v3 收敛记录：9.5 / 10 / 10.5 → 11；14 → 13；30 随死类删除；11.5
   （`exportCountsText`，未知键原样回退）。首行状态「备份已创建」用 `.reportHeadline` 保留
   （比区块标题高一级；结构化不能凭空丢掉这条状态）。`renderExportReport` 保留给非 UI 场合
   （文本报告 / `run-store` 记录），两者不是替代关系。
+- **导出报告的顶部徽章行不贴框**（2026-11-24）：`.reportView` 自身不带内边距（内边距由 `.reportBody` /
+  `.reportFooter` 各自补 8/12），徽章行若是卡片的**直接子级**就会贴着左边框（inset 仅 1px，即边框本身；
+  与 `.consultScroll` 评分维度行同一个成因）。`.reportView > .statRow` 补左右 12px，与正文 / 页脚左缘对齐；
+  导入分支的徽章行位于 `.reportBody` 内，子选择器保证不重复叠加。
 - **报告 / 错误文本块**（`ReportView`/`ErrorBanner`/`ErrorList`）：纯文本用 `<pre>` 呈现时
   **必须**同时给 `white-space: pre-wrap` + `overflow-wrap: anywhere`，并置于
   `.reportScroll`（限高 380px，与 `planScroll` 同规则）之内；报告卡内的该容器由
@@ -836,6 +842,15 @@ v3 收敛记录：9.5 / 10 / 10.5 → 11；14 → 13；30 随死类删除；11.5
     实测暗色下 `--dsw-alias-bg-base`=#151517 而面板底色=#2c2c2e，铺底色会在导航条两侧
     形成一条比面板更暗的通栏色块（亮色下两者同为 #fff 才看不出来）。页签分组感由
     `.navStrip` 自身的 `bg-layer-2` 底色 + 描边承担。
+  - **面板级表面只能铺面板色（`.taskPanel` 是 `.shellNav` 的同一条坑，2026-11-28 用户反馈）**：
+    宿主设置面板底色 = `--dsw-alias-bg-layer-2`（暗色 #2c2c2e；亮色 = #fff），而 layer-1 暗色是
+    #232324（**深一档**）、bg-base 是 #151517。流程面板覆盖整个 `.shellContent`，铺 layer-1 就变成
+    一条比面板更深的通栏暗带 —— 用户看到的正是「深色模式下很多页面有更深的背景色」。现取
+    `--cm-surface-2`（面板色）：卡片与页面同色、靠 `border-l1` 分界，与宿主原生
+    `settings-card-fill`（= layer-2）+ 卡描边同一口径，也与四个主页面的现状一致。
+    该底色**必须不透明**（底下的页面不卸载，透明会露出下层页面）。
+    **深色「井」不清除**：`.logScroll/.diffScroll/.reportScroll` 等 `bg-base` 滚动区是**卡内局部**，
+    宿主自己也这么做（`TaskManagerPage` / `ToolRow` / `FilesBody`），与页面级表面是两件事。
 - Dialog：`.dialogMask/.dialogCard(.dialogWide)/.dialogHeaderRow/.dialogHeader/.dialogBody(.dialogBodyScroll)
   / .dialogFooter`，遮罩点击/Esc/取消三途径关闭，busy 禁闭，focus trap，焦点还原。
   - **标题行缩进（UI-10）**：`.dialogHeader` 原本是**独立块级标题行**（自带 `padding: 12px 16px 0`），
@@ -1169,7 +1184,8 @@ flex-direction:column }` 让内部 input 拉满。市场筛选用 `.marketFilter
 - **冲突解决**（ConflictList）：选边卡片模式——每项一张卡（`Chip` 适配器 + 等宽描述），
   两个并排 `.choiceCard` 选边（radio 语义，选中高亮），**可见文案取字典**
   `import.conflicts.keepCurrent` / `useImported`（zh「保留当前 / 使用备份」、en「Keep current / Use backup」）；
-  批量决策在顶部。
+  批量决策在顶部。每个分区组头右侧同一行另有本组两枚 ghost 按钮（整组保留当前 / 整组使用备份），
+  标题超宽省略、按钮不换行，且按钮是折叠开关的兄弟节点（点它不折叠；危险组不再特判）。
   安全：不做值级 diff。冲突明细里的 `current=…` / `imported=…` 是**宿主拼装的标记 + 配置值**
   （settings / providers 已在适配器侧按 `redactSecrets` 掩码，但 MCP 的 `env` / `headers` 等由
   `extractMcpServers` 原样给出）—— 标记本身**从不作为文案显示**，因此**不得**把这一行读成
@@ -1196,6 +1212,19 @@ flex-direction:column }` 让内部 input 拉满。市场筛选用 `.marketFilter
     此前整条挤在一个 flex 行里，描述被压成窄列、勾选框被撑高的冲突块顶到垂直居中。
   - 判定与数字全部来自 `src/client/sync/sync-view.ts` 的纯函数（`reviewItems` / `isListedItem` /
     `confirmListSummary` / `hasBulkDecidable`），组件只装配。
+  - **改成分步向导（2026-11-30，与导入页同一套）**：弹窗内 5 步 —— 逐项确认 → 迁移前检查 →
+    确认 → 执行 → 完成，步骤条复用 `Stepper`（`.wizardStepperRow`）并叠 `.wizardStepperBar` 补
+    卡片内边距（`.dialogCard` 无 padding，步骤条是 `Modal.Body` 的兄弟、固定在顶部不随正文滚走）。
+    步骤输入 = `ui/sync-confirm-stepper.ts` 的 `syncConfirmStepperModel({ stage, phase })`：前三步由
+    用户在屏上的 `stage` 决定，`applying` → 执行、`done`/`failed` → 完成（`phase` 接管），`cancelling`
+    停在用户所在屏不推进。**迁移前检查从页面底部卡片挪成独立一屏**（`ConsultCard` 原样复用，报告
+    拿不到时给一句「可继续合并」，不挡路）；**执行结果不再另开屏**，落在「确认」屏的结果区
+    （执行中刷新仍能看到失败明细与回滚入口）。
+  - **整体回滚开关落在确认屏**：`syncflow.rollbackOnError`（缺省开）—— 与导入向导 `ConfirmStage`
+    的同一个 `Checkbox` 语义；关掉后服务端按分区部分落地，结果卡改说「已保留 N 个已写入分区」而
+    不是「已整体回滚」。**失败项逐条列名**（`syncflow.importFailedItems` + `.warnList`，`itemId`
+    经 `sectionName` 翻成分区名，`message` 渲染前过 `redact()`）：此前只有一句「导入失败」，
+    用户无法判断是哪个配置项坏了、要不要关掉回滚重试。
 - **路径映射**（`PathMappingForm`）：每条 issue 一块 `.pathRow`，**纵向**堆叠 ——
   「原路径」块（标题 + 等宽路径 + kind）在上、「新路径」块（标题 + input）在下，各自整宽。
   两个块内的标题用块级元素（`.fieldLabel` 无 display 时是行内元素，会与 input 挤同一行）；
@@ -1245,6 +1274,18 @@ flex-direction:column }` 让内部 input 拉满。市场筛选用 `.marketFilter
     成功/跳过/警告/失败）并提供 `.logFilterButton`「只看问题」（警告+失败+进行中）。
     组件在 `import/ImportLogPanel.tsx`；两条脱敏登记点随之指向该文件
     （`plan-text-redaction.test.ts` 的 `import-log-*`）。
+  - **兼容性页·可执行文件清单（T2，2026-11）**：分析包内可执行条目（`.exe/.bat/.cmd/.sh/.ps1/
+    .dll/.so/.dylib/.bin/.jar`）不再逐条进 `analysis.warnings`（114 个条目的备份会把这一页撑成
+    三屏，且同一句话逐条重复）。改为结构化 `executableEntries`（`core/executable-entries.ts`：
+    扩展名与分区归属的单一来源，`zip-security` 的解压拦截同源）+ 一个**默认折叠**的块
+    （`import/ExecutableEntriesBlock.tsx`）：标题行 = 那句安全说明 + `（N 个）`，整行是 button
+    （`aria-expanded`/`aria-controls`，命中面大于单个 chevron）；展开后按分区 applyOrder 分组
+    （`sectionLabeler`，未归属组用独立字典键），组头带小计数，组内**只列路径**（`.mono` +
+    `redact()`，脱敏登记点 `import-executable-entries`）。样式只用既有档位：
+    `.executablesBlock`（1px `--cm-line-1` 框 + `--cm-r-3` + `--cm-surface-1`）、
+    `.executablesHead`、`.executablesScroll`（**限高内滚 220px**，与 `*Scroll` 同族，禁止撑长整页）、
+    `.executablesGroup(-Head)`、`.executablesPath`（`overflow-wrap: anywhere`，长 node_modules
+    路径不撑横向滚动条）。**安全文案留在标题行、不搬进折叠体**（§7 KEEP 类不允许藏在收起态之后）。
   - **结果页布局纪律（用户报告「导入完成后没有完成按钮」）**：结果正文（报告卡 + 收尾清单）
     独占一个滚动区 `.resultScroll`（`flex: 1 1 auto; min-height: 0; overflow-y: auto`），
     收尾操作栏 `.resultFooter`（`flex: none`）固定在底部。**不得**把报告卡与操作按钮放在同一个
@@ -1398,7 +1439,7 @@ flex-direction:column }` 让内部 input 拉满。市场筛选用 `.marketFilter
 | 活动（RunsCenter） | `.runsCenter` `.runsCardStack` `.runsProgressRow` `.runsProgressStatus` `.runsLockDesc` `.runsLogLine` | 卡片内元素零外边距；进度条与状态字同排；锁卡说明降级；日志尾部单行省略、末行主色 |
 | 迁移历史 | `.historyTightCard` `.historyControlRow` `.historyControlRowEnd` `.historySearch` `.historySearchInput` `.historyGroup` | 策略/过滤两卡压成两行；搜索框外壳化（描边在框上，focus-within 整框变色），不再内嵌滚动盒 |
 | 同步 | `.channelCompactRow` `.confirmMessage` `.addChannelCard` `.addChannelLabel` `.addChannelHint` `.channelPickList` `.channelPickRow` `.channelPickLabel` `.channelPickDesc` | 未配置通道单行矮态（覆盖 `.cardTitleRow` 的 baseline+8px）；2026-11-14 起页面只渲染已配置的通道卡，其余收进末尾的虚线「添加通道」卡（`AddChannelCard`：整宽 button + 选通道弹窗，行内两段文字），`.channelCompactRow` 只作为未配置通道的兜底形态保留 |
-| 同步·设置弹窗（D-39，2026-11-14 二次收口） | `.settingsTabs` `.settingsTab` `.settingsTabOn` `.settingsPage` `.settingsGroup` `.settingsGroupHead` `.settingsGroupTitle` `.settingsRow` `.settingsRowMain` `.settingsRowLabel` `.settingsRowControl` `.settingsSelect` `.settingsInput` `.settingsNote` `.settingsGroupFoot` | 两页签「同步内容 / 设置」（2026-11-14 第三轮：页签「自动同步与密码」改名「设置」，两页的 ⓘ **全部移除** —— 界面只留设置本身；2026-11-14 第六轮起全站 ⓘ 下线，本弹窗的说明文字改挂各标签的 `title`；第七轮补齐：四个段名与设置页每一行标签都带 `title`，说明回到悬停可读）：页签条 44 高（padding 4 + 项高 34）、项 13px、选中项白底 + 1px 描边（白底必须落在灰条上，否则选中态只剩字重差异，远看分不出当前页）。策略页按 D-39 行式重排成四段（自动同步 / 加密与密钥导出 / 解密密码 / 插件·跟随远端删除）：段头是 11px/500/0.04em 小标题，**右角不挂控件**（2026-11-14 第五轮：`.settingsGroupAction` 已删，「加密备份」原是贴在段头右侧，用户要求它单独一行 ⇒ 段名与控件名不共行；自动同步的总开关仍在段头，因为它就是段名的开关，没有第二行可放）；段内每行「左标签 / 右控件」高 34、行间 0.5px 细线、最后一行无线；行内控件宽度统一 240（`.input` 自带高 28，行里不带 `.field` ⇒ 不会被 `.field > .input` 的 100% 覆盖）。原 `.dialogSection`/`.dialogSectionDivide`/`.syncSubBlock`/`.subBlockHead`/`.toggleRow` 已随结构删除；`.snapshotPickerRow` 快照行按用户要求仍留在通道卡内 |
+| 同步·设置弹窗（D-39，2026-11-14 二次收口） | `.settingsTabs` `.settingsTab` `.settingsTabOn` `.settingsPage` `.settingsGroup` `.settingsGroupHead` `.settingsGroupTitle` `.settingsRow` `.settingsRowMain` `.settingsRowLabel` `.settingsRowControl` `.settingsSelect` `.settingsInput` `.settingsNote` `.settingsGroupFoot` | 两页签「同步内容 / 设置」（2026-11-14 第三轮：页签「自动同步与密码」改名「设置」，两页的 ⓘ **全部移除** —— 界面只留设置本身；2026-11-14 第六轮起全站 ⓘ 下线，本弹窗的说明文字改挂各标签的 `title`；第七轮补齐：四个段名与设置页每一行标签都带 `title`，说明回到悬停可读）：页签条 44 高（padding 4 + 项高 34）、项 13px、选中项白底 + 1px 描边（白底必须落在灰条上，否则选中态只剩字重差异，远看分不出当前页）。策略页按 D-39 行式重排成四段（自动同步 / 加密与密钥导出 / 解密密码 / 插件·跟随远端删除）：段头是 11px/500/0.04em 小标题，**右角不挂控件**（2026-11-14 第五轮：`.settingsGroupAction` 已删，「加密备份」原是贴在段头右侧，用户要求它单独一行 ⇒ 段名与控件名不共行；自动同步的总开关仍在段头，因为它就是段名的开关，没有第二行可放）；段内每行「左标签 / 右控件」高 34、行间 0.5px 细线、最后一行无线；行内控件宽度统一 240（`.input` 自带高 28，行里不带 `.field` ⇒ 不会被 `.field > .input` 的 100% 覆盖）。原 `.dialogSection`/`.dialogSectionDivide`/`.syncSubBlock`/`.subBlockHead`/`.toggleRow` 已随结构删除；`.snapshotPickerRow` 快照行按用户要求仍留在通道卡内。2026-11-28 第九轮：本弹窗的三个视图（分区目录 / 会话逐项勾选 / 自动应用分区）共用**同一个** Modal —— 切视图只换 Header 标题与 Body/Footer 内容，根元素恒为 `<Modal>`，子视图组件不得自渲染 Modal（否则 Radix 整棵重挂、遮罩与卡片入场动画重播 = 「先关掉设置弹窗再开一个」的闪现）；同轮删掉「失败时整体回滚」下的整段常驻说明与「自动应用分区」里的两段白名单说明，边界改挂标签 `title`。2026-11-28 第十轮（用户要求「同类控件放到一起」）：段结构不变，只在段内按控件类型排序 —— 自动同步段：开关（本地改动即时同步 / 失败时整体回滚）→ 下拉（兜底轮询间隔 / 双侧都改时）→ 按钮（自动应用分区）；加密与密钥导出段：两个开关（加密备份 / 导出密钥）相邻，密码输入与随它出现的提示排在其后（「取消勾选会删密码」留在密码块末尾：夹在两个开关之间会把它们拆开）|
 | 导入 | `.dropZone` `.dropZoneIcon` `.conflictBulk` | 选文件拖放区（虚线 `line-2` + `r-3`）；冲突项批量操作纵向成组 |
 | 市场 | `.marketView` `.marketListCard(Fill)` `.marketItem(List/Head/Main/Desc/Meta)` `.marketSearchBox` `.marketSearchInput` `.marketFilterMeta` `.marketRepoRow` `.marketLoginCard` `.marketLoginRow` `.marketUploadCard` `.marketMyListCard` `.marketMyListHead` `.marketMyItem*` `.myconfigsView` | 页签为作用域内独立胶囊（不动共享 `.modeTabs`）；筛选卡定高吃满剩余高度；条目「名称/说明/元信息」三段；我的配置限高内滚 |
 | 产物库·快照弹窗（D-02/D-05/D-06/D-07） | `.restorePlanCard` `.restorePlanStatBadge` `.inspectItem` `.inspectDot` `.inspectAdapter` `.inspectDesc` `.inspectItemsScroll` `.inspectSubGroup` `.inspectBadge` `.reportItem` `.reportItemPath` `.reportGroupTitle` `.confirmNote` `.confirmNoteIcon` | 分组卡片化（组头 30px 铺顶边、行 30px 表行 + 细分隔线）；摘要徽章 4px 方角细描边；条目「圆点 + 等宽 accent adapter + 描述」三段；「路径 + 原因」两段报告行；删除确认的基线注意句独立成 warn tint 盒 |

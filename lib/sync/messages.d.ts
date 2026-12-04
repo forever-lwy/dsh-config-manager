@@ -19,8 +19,15 @@ export declare const zh: {
     readonly 'sync.layoutBlobRefsInvalid': '外置引用文件形状非法: {file}';
     readonly 'sync.layoutBlobRefsNoSink': '快照的 {section} 分区是内容寻址外置形态，但当前通道未提供 blob 仓';
     readonly 'sync.layoutFileSectionDirMissing': '快照缺少文件分区目录 {prefix}（{section}）';
+    readonly 'sync.layoutFileSectionHashMismatch': '快照声明文件分区 {prefix}（{section}）有内容，但读成空分区或读回内容与声明的 sectionHashes 不符（疑似远端目录或外置引用被删）';
+    readonly 'sync.layoutAttachmentHashMismatch': '{section} 分区读回时逐文件 contentHash 校验不符（{path}：声明 {hash}，实得 {actual}，{size} 字节）：外置 blob 与快照里的引用不一致，拒绝把错误字节写进同步载荷';
+    readonly 'sync.layoutAttachmentHashMismatchInline': '{section} 分区的内联载荷里，文件 {path} 的字节与其路径内声明的 sha256 不符（声明 {hash}，实得 {actual}，{size} 字节）：内联快照的路径哈希就是该对象的身份，字节被改写即视为损坏，拒绝读进同步载荷';
+    readonly 'sync.layoutSymlinkUnsupported': '快照文件分区 {prefix} 里含有符号链接 {path}：链接可能指向快照之外的文件，拒绝把它读进同步载荷';
+    readonly 'sync.layoutSymlinkUnsupportedRoot': '快照根目录 {prefix} 是链接（符号链接/junction）：可能指向另一份快照，拒绝读取';
     readonly 'sync.blobMissing': '内容的 blob 缺失（{hash}，{path}）：远端仓不完整，拒绝降级为空分区';
     readonly 'sync.blobCorrupt': '内容的 blob 校验不符（{path}：期望 {hash}，实得 {actual}，{size} 字节）：远端仓已损坏，拒绝写回错误内容';
+    readonly 'sync.blobContentHashMismatch': '分区内文件 {path} 声明 contentHash 为 {hash}，但字节实际哈希是 {actual}：contentHash 就是 blob 的键，写着错键会在读回时必然自证失败，拒绝写入';
+    readonly 'sync.blobRefPathUnsafe': '外置引用里的文件相对路径不安全（{path}，blob {hash}）：快照与 blob 仓一律视为不可信输入，绝对路径、反斜杠或含 .. 的路径会把取回的字节写到快照目录之外，拒绝读取';
     readonly 'sync.webdav.blobHashInvalid': '内容哈希形状非法，拒绝写入 blob 仓: {hash}';
     readonly 'sync.scopeDirCreateFailed': '无法创建档案同步目录 {dir}：{reason}';
     readonly 'sync.scopeAdoptFailed': '继承 {file} 失败：{reason}';
@@ -73,6 +80,18 @@ export declare const zh: {
     readonly 'sync.git.probeOk': '连接正常（远端可达、凭据可用）';
     readonly 'sync.git.probeReadOnlyHint': '只验证了「能读」：推送还需要写权限（细粒度 PAT 的 Contents: Read and write；SSH 部署密钥需勾 Allow write access）。';
     readonly 'sync.git.cloneAuthFailed': '读不到这个仓库（HTTP 401/403）：当前凭据对它没有读权限。细粒度 PAT 只勾 Administration 不够，必须勾 Contents: Read and write；classic PAT 需要 repo 域。';
+    readonly 'sync.gistAttachmentsUnsupported': '这个 gist 通道装不下附件分区（attachments）：gist 里每份快照就是一个 JSON 文件，解析上限 512 MiB，二进制还按 base64 再放大 33%。含附件的推送在这里直接拒绝 —— 不裁剪、不写半份快照；要同步带附件的快照请改用 git / webdav / s3 通道。';
+    readonly 'sync.attachmentsRefExpanded': '附件引用面按会话实际字节复核：补带 {count} 个被引用对象（引用索引此前按 mtime+size 采信了旧日志）';
+    readonly 'sync.attachmentsRefMissing': '{count} 个被引用对象不在本机，本次未能随包带出（推送照常继续）';
+    readonly 'sync.attachmentsRefUnreadable': '{count} 份会话日志读不出引用面，未做载荷自洽复核（这几条会话引用的附件可能没跟上）';
+    readonly 'sync.attachmentsRefExcluded': '{count} 个被引用对象因体积/闸门原因本次未随包带出（不是不在本机；调大单分区上限或清理大对象后可重试）';
+    readonly 'sync.pushExportFailedDropped': '这些分区本轮读不出/导不出（{sections}），而远端当前快照或本机基线里带着它们：再上传一份不含它们的快照等于删掉对端的备份，因此本轮拒绝推送（零远端写入、基线未变）。修好权限/磁盘后重试即可。';
+    readonly 'sync.pushPreservedRemoteSections': '这些分区本轮没能推上去（{sections}）：远端最新快照里那份原样保留，本轮没有被抹掉；本机基线也没动（修好后下一轮仍会照常推它们）。';
+    readonly 'sync.pushDroppedRemoteSections': '本轮载荷不含远端最新快照里的 {count} 个分区（{sections}）：上传后远端最新快照将不再包含它们（旧快照仍在历史里，需要时可以从历史拉回）。';
+    readonly 'sync.pushPreserveRemedy': '这里沿不了远端副本：① 修好读权限/磁盘后重试；② 若远端最新快照是加密的（分区清单不可见、取不到明文），关闭加密后重试。';
+    readonly 'sync.pushPreserveFailed': '这些分区本轮要沿用远端副本（{sections}），但取不到它的明文（远端快照读不出，或载荷是密文）：再上传一份不含它的快照等于删掉对端那份备份，因此本轮拒绝推送（零远端写入、基线未变）。① 修好读权限后重试；② 关闭加密后重试。';
+    readonly 'sync.pushForeignSessionsLedgerSkipped': '本轮快照里的会话副本不是本机导出（隔离推送沿用了远端更新的会话）：会话台账本轮不推进（不写会话单元、不产生删除墓碑），否则下一轮会把对端独有的对话判成本机删除、上行墓碑后别的设备会真的删掉它们。快照照常上传，远端那份内容不受影响；sessions 恢复正常导出（或合并到位）后，下一轮会自动补齐台账。';
+    readonly 'sync.pushForceOverEncryptedRemote': 'force 强制覆盖：远端最新快照是加密的（分区清单不可见），本轮看不到它带着哪些分区 —— 强制覆盖会把其中那些分区的内容一并从最新快照丢弃（旧快照仍在历史里，需要时可以从历史拉回）。';
 };
 export declare const en: Record<keyof typeof zh, string>;
 /** 本域活翻译器（与 core 的 engineMsg 同一实现；导入本模块即完成目录注册）。 */

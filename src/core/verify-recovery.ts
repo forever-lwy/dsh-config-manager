@@ -170,7 +170,7 @@ export async function verifyRecovery(
   // 5) file 类条目（entries kind='file'）：existed=true 应存在且内容匹配 blob；existed=false 应不存在。
   for (const entry of diskSnapshot.entries ?? []) {
     if (entry.kind !== 'file') continue;
-    const rel = toRelPath(ctx.homeDir, resolveFileAbs(ctx.homeDir, entry.adapter, entry.ref));
+    const rel = entry.adapter === 'workspaces' ? '' : toRelPath(ctx.homeDir, resolveFileAbs(ctx.homeDir, entry.adapter, entry.ref));
     if (rel === '') {
       unverifiable = true;
       details.push(engineMsg('core.verifyRecovery.filePathEscaped', { ref: `${entry.adapter}:${entry.ref}` }));

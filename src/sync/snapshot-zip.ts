@@ -20,6 +20,7 @@ export async function buildSnapshotZip(input: {
   portableIds: ReadonlySet<SectionId>;
   exporterVersion: string;
   zipDir?: string;
+  keepCredentials?: boolean;
   stillEncryptedMessage: string;
 }): Promise<string> {
   const { snapshot, portableIds } = input;
@@ -44,15 +45,17 @@ export async function buildSnapshotZip(input: {
       entries.push({ name: jsonPath, data: Buffer.from(stringifyJsonSafe(data, { space: 2 }), 'utf8') });
     }
   }
+  const credentials = input.keepCredentials && snapshot.manifest.encrypted ? snapshot.credentials : undefined;
+  if (credentials) entries.push({ name: 'security/secrets.enc', data: Buffer.from(credentials.data, 'base64') });
   const manifest = buildManifest({
     exporterVersion: input.exporterVersion,
     dshVersion: snapshot.manifest.dshVersion,
     platform: snapshot.manifest.platform as Platform,
     arch: 'unknown',
     sections: sectionFlags,
-    containsSecrets: false,
-    encrypted: false,
-    encryption: null,
+    containsSecrets: !!credentials,
+    encrypted: !!credentials,
+    encryption: credentials?.info ?? null,
     exportedAt: snapshot.createdAt,
     sourceHome: snapshot.manifest.sourceHome,
   });

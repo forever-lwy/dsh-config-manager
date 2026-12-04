@@ -96,3 +96,11 @@ export declare function rewriteSessionLogFile(absPath: string, newCwd: string): 
  * header 与目录位置不一致会让 DSH 下次启动直接报 corrupt session log）。
  */
 export declare function rewriteSessionLogDir(dir: string, newCwd: string): Promise<SessionLogDirRewrite>;
+/**
+ * 只读：从**磁盘上的会话日志文件**解出首帧 header（只读首帧窗口，绝不整文件入内存）。
+ *
+ * 与 {@link readLogHeaderFromBytes} 同一判定：解不出就 undefined，绝不猜。窗口按需放大
+ * （64 KiB → 4 MiB），超过上限同样不给结论。导入侧旁路条目（大日志落在临时文件里）靠它
+ * 拿 header，而不必把 2 GiB 日志读进内存。
+ */
+export declare function readLogHeaderFromFile(absPath: string): Promise<SessionLogHeader | undefined>;

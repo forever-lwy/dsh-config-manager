@@ -34,6 +34,19 @@ export interface AttachmentRefMeta {
 export declare function extractAttachmentRefs(text: string): Map<string, AttachmentRefMeta>;
 /** 从一段会话日志文本里抽取全部被引用的 attachmentId（去重；只要 id 的调用方用这个）。 */
 export declare function extractAttachmentIds(text: string): Set<string>;
+/**
+ * 分块喂文本的 attachmentId 扫描器（2026-11，P1：不把整份明文拼成一个 string）。
+ *
+ * 与 {@link extractAttachmentIds} 同一判据（同一个锚点正则 + 同一个 `ID_SHAPE`），只是把
+ * 「整份文本」换成「每次 push 一块」：块尾保留 {@link SCANNER_CARRY} 个字符，保证跨块的
+ * 锚点不会被漏掉；已产出的 id 用 Set 去重，所以重叠窗口重复命中不会多算。
+ */
+export declare class AttachmentIdScanner {
+    private carry;
+    private readonly ids;
+    push(text: string): void;
+    result(): Set<string>;
+}
 /** 合法 attachmentId → 64 位十六进制（不合法返回 null，绝不猜）。 */
 export declare function hexOfAttachmentId(id: string): string | null;
 /** 64 位十六进制 → 规范 attachmentId（不合法返回 null）。 */

@@ -1,7 +1,6 @@
 # AGENTS.md
 
-> forever-lwy fork：遵循 `/home/lwy/dsh-work/AGENTS.md` 的 master 源码 → v* 标签 → Actions 构建 release 分支流程。上游 npm 发布工作流只在上游仓库执行。
-> 包名为 `@forever-lwy/dsh-config-manager`；宿主行 id、设置命名空间与存储键沿用。构建依赖对齐当前 DSH，peer 只设开放下限，`engines.dsh` 固定 `*`。
+> 本 fork 的包名、依赖与发布规则见 `/home/lwy/dsh-work/AGENTS.md`。
 
 > 只放硬判据：证据与实测 → `docs/evidence/<域>.md`；机制细则 → `DEVELOPERS.md`；UI → `DESIGN.md`；对外契约 → `docs/contracts/`。
 > 加规则：先在 `docs/evidence/<域>.md` 写透证据，再回下面对应域补一行判据 + 指针，不另起小节。与代码冲突以代码为准，并当轮修本文件。
@@ -28,7 +27,7 @@
 
 ### 安全不变量（不得破坏）
 - **agent 工具面 = `src/core/model-tools.ts` 的 9 个工具**：新增/改参先过 `docs/architecture/agent-tools.md` 准入清单并回填该文；`includeSecrets` 恒 false、密码只读 DSH 凭据槽、写操作必须「预览给 planId + 执行带回 + 锁内重比指纹」；永久禁区（会话/凭据/自更新/删除/发布/档案启停/恢复写）不得对 agent 放开。
-- **凭据值与密码绝不回读/落盘/落日志/回传浏览器**：`includeSecrets` 缺省 false；导出密钥是独立密文凭据载荷（不进 `sections`）；密码仅内存，明文 ZIP 用完即清。
+- **凭据值与密码绝不回读/落盘/落日志/回传浏览器**：`includeSecrets` 缺省 false；导出密钥是独立密文凭据载荷（不进 `sections`）；密码仅内存，明文 ZIP 用完即清；超时后必须先等后台导出落地再删（≤2 s 兜底），否则会被它的 rename 写回。
 - **凭据计划项：值的有无优先于本机状态**：有值一律 `MissingSecret` 写回，无值才按 `isCredentialConfigured` 跳过；同步侧值相同 → `Skip`；`createImportPlan` 必须收到 `decryptedCredentials`。
 - **同步凭据与加密密码**：凭据走 DSH credentials 槽位（`SYNC_CREDENTIAL_REF` 等），`passwordConfigured` 只是布尔；加密密码只存专用槽位，不勾选即删不留空，绝不进 `sync-*.json`/响应/日志/浏览器。
 - **日志全程脱敏**：`redactValue` 掩码；UI 渲染前错误与报告再过 `redact()`（`ErrorBanner.tsx`/`ReportView.tsx`）。
@@ -44,7 +43,7 @@
 - **dsh-Go 原生插件在 `integrations/dsh-go/config-manager/`**：只做界面，数据走宿主回环 API；包名 `local-` 三处一致，改后跑插件自带测试 + `check.mjs --load`（缺口 → `docs/evidence/dsh-go-native-plugin.md`）。
 - **双面插件**：host `src/index.ts`（Cordis `name='config-manager'`，前缀 `/api/dsh-config-manager/*`）；web `src/client/`（React，settings.section），经 api 调 host。
 - **宿主路由只经 kit 的 `endpoint()` + `registerRoutes()`**（围栏与方法白名单在注册点统一包装；未经 kit 的路由注册直接抛错）。
-- 路由源 = `src/index.ts`（窗口守卫**钉住的 7 条**）+ `src/routes/*.ts` 其余 75 条（合计 82 条）；源码级守卫必须扫**全部**路由源。
+- 路由源 = `src/index.ts`（窗口守卫**钉住的 7 条**）+ `src/routes/*.ts` 其余 77 条（合计 84 条）；源码级守卫必须扫**全部**路由源。
 - **真实认证边界 = kit 围栏**：回环直接放行；回环之外委托宿主 `connection.requestRejection`（Host/bind 地址 + Origin + dsh web 会话 cookie），拿不到委托（老宿主 / 独立 CLI）退回严格回环。
 - 推论：**不得把 DSH 会话认证单独当唯一判据，也不得写成「插件 API 无认证」**；经代理/隧道暴露仍须在注册点加认证（判据 → `docs/known-issues/known-limits.md` §7）。
 - **新增一条 API** = 组文件里加 `endpoint({ path, methods }, handler)`；组文件不得 import `../index.ts`，共享工具进 `src/routes/route-support.ts`。
@@ -55,7 +54,7 @@
 - **宿主服务与方法抽取**：抽出方法必须 bind 回服务对象；「查看」进右侧栏需 `sidebarRightTabs.register` + 正文位 `sidebar.right.pane.tab`（key = 实现 id）各注册一次；服务惰取、补试幂等、形态不符不注册。
 - **对外契约 → `docs/contracts/`**：改格式行为必须同步文档并重跑 `tests/conformance/`。
 - **client bundle 护栏**：`src/utils/bundle-scan.ts` + `src/client/bundle-selfcontained.test.ts`，必须 Build 之后单独跑（CI 独立步骤）。
-- **只读预览与导出同口径**：共用 `collect()`；无内容形态不交给 exporter/importer/快照；收窄收集面必须覆写 `listRelPaths()`；归档缓存只在只读入口读，`executeImportPlan` 一律 refresh。
+- **只读预览与导出同口径**：共用 `collect()`；无内容形态不交给 exporter/importer/快照；收窄收集面必须覆写 `listRelPaths()`；归档缓存只在只读入口读，`executeImportPlan` 一律 refresh；咨询按包族取限额：本插件产物含同步快照 = BUNDLE_ZIP_LIMITS，市场/恢复/外部来源 = DEFAULT。
 - **更新检查与自更新**：检查只读、绝不自动安装；`POST /update-apply` 过 mutation gate、钉精确版本、非 registry 与 desktop 档案带码拒绝；成功后必须重启、绝不自动重启。
 - **兼容性评分必须能解释自己**：`compatibilityReasons()` 单一事实源、口径冻结；界面只做「原因→字典键」，禁渲染裸枚举。
 
@@ -91,7 +90,7 @@
 - **会话管理五条**：远端保留接 GFS（刚 push 恒保留）；重定基贯通（`sourceHome`，缺则不猜）；`sessionsInclude` 优先于 `sessionsLimit`；blob 仓缺 blob 硬失败、加密快照永不外置；墓碑不删本机数据。
 - **git 通道只碰同步内容**：clone 走 partial+sparse（sparse 面 = `SYNC_ROOT_DIRS`，与 `ADOPT_ROOT_ALLOW` 同源），老 git 回落全量；`--filter` 只给 promisor 副本。
 - **git 通道 `latest/` 是派生视图**：与快照同一次 commit、只写不读（`list`/`download`/合并/保留/冲突都不认）、按 `createdAt` 不回退、删快照时同提交移除、加密不写且告警；必须同进 `ADOPT_ROOT_ALLOW` 与 `syncDirs()`，存量 cone 由 `ensureSparseConeCoversLatest` 补齐（→ `docs/contracts/sync-channel-v1.md` §1.1）。
-- **未裁决冲突的分区绝不上行**：推送目标 = 全量 −（调用方点名 ∪ `pendingMerge.sections`），`force` 不扣；全扣下 = `ok:true`+`snapshotId:''`+`skipped:'all-conflicted'`，零远端写入零基线变化（证据 → `docs/evidence/sync-channel.md`）。
+- **未裁决冲突与未落地分区绝不上行**：目标 = 全量 −（点名 ∪ `pendingMerge.sections` ∪ unlanded），全扣 = `snapshotId:''` + 三种 `skipped`；隔离只认冲突类；未落地守卫拒绝自成一档 `skipped:'unlanded-dropped'`（不置 `conflict`），出口只有 `force` 与已沿用远端那份；加密快照仍拒（→ `docs/evidence/sync-channel.md`）。
 - **git 网络命令有界**：稳态靠 `ls-remote` 短路（远端 sha 与本地跟踪引用相同**且** HEAD 已合并才跳过）；网络子命令恒带低速上限；超时 kill 整棵进程树、宽限到点强制收尾（证据 → `docs/evidence/sync-channel.md`）。
 
 ### 备份 / 恢复 / 回滚点
@@ -112,8 +111,11 @@
 
 ### 会话 / 导入导出 / 外部来源
 - **文件类分区的收集与「存在但读不出」**：走 `src/utils/recursive-walk.ts`（整棵跳过 `node_modules`，跳过项必须告警）；「存在但读不出」必须显式失败（ENOENT 才算没有）；宿主整文件快照只跳过，绝不写 `existed:false`/`hostFileRemove`。
+- **整包 2 GiB 只开给备份包**：七道闸（分区累计 / 上传 / 解压总量·压缩量·单条目 / 重打包单文件 / 双侧超时）与内存预检判据 → `docs/evidence/sessions-import-export.md`「整包上限 256 MiB → 2 GiB」；市场包 / 恢复包 / 外部来源 / CLI 审计仍守 DEFAULT。
+- **导入比对的「读不出」不等于「不存在」**：只有 ENOENT 可判 `Create`，其余 errno 一律 `Error` 且不带 target（判据 → `docs/evidence/sessions-import-export.md`）。
 - **会话日志改写与导出**：字节改写只在宿主侧；改写 header 必须连目录归位（搬不动就回滚）、索引用 `reindexSessionHeader`；会话只改写首帧 cwd，导出会话必须连带工作区。
 - **会话导出范围**：可见性由「包内实际带走的会话」驱动（每个 id 先试声明形态再试另一种命名）；白名单即权威、引擎绝不向下展开，但子代理必须连带父对话。
+- **会话日志导出重打包（`compressSessions`，缺省关）**：首帧逐字节搬运、其余按 4 MiB 明文块异步 L9 重编码；13 条降级一律原样搬运 + 告警；窗口按编码后字节 ≤983,040；导入侧 `identical`+无单边领先的 sessions 冲突改判 Skip（判据 → `docs/evidence/sessions-import-export.md`）。
 - **会话元数据与跳过项**：排序键先经 `sessionIdKey()` 归一化；journal `skipped` 只表示用户主动跳过（`warning`/`failed` 记 `attention`）；格式版本「单向兼容 + 静默跳过」，探针从 `installAnchor` 同树读，不拿 semver 猜。
 - **`readSessionMeta` 有 mtime 失效缓存**：任一 storage 文件读不到 mtime 就不缓存；测试用 `clearSessionMetaCache()`。
 - **v0 打包行不得当成 seq 空洞**：先展开跨度；形状不可判定 = 不透明（禁跨它下结论，计划 refuse）；未触及帧逐字节复用。
@@ -126,6 +128,7 @@
 - **附件只挂在会话行下，分区行本身不渲染**：导出请求按「哪些对话被勾选」推导附件白名单（`buildExportRequest`），孤儿对象永不入包；引用面缓存键 `mtime+size`（判据 → 同一份证据的 G5/G6 节）。
 - **导入前逐条比对六态**：事件行比对前 JSON 键排序 + `cwd` 值归一成 `<cwd>`（否则跨机必误判 diverged）；解不出 → `skipped`/`unreadable`，绝不猜 `new`，覆盖暴露必须报数。
 - **归档 / 置顶 / 工作区顺序都交给宿主**：两个集合按被选工作区的 `sessionIds` 收窄，缺字段的老包绝不做对应动作（不「对齐成空集」）；置顶必须倒序调用（宿主前插）且归档优先；无能力只告警（判据 → `docs/evidence/sessions-import-export.md` 置顶节）。
+- **`extras` 导入缺省不覆盖、危险目标恢复逐项决策（写侧只认逐项 `useImported`，`replace` 不算许可）、敏感文件名任何决议不写**：判据 → `docs/evidence/coverage-audit.md` §4.5–§6。
 
 ### Profile / 插件数据 / 打包
 - **DSH 没有「默认 / 下次启动 profile」状态**：只由启动参数决定，不写 `<dataDir>/next-profile`。
@@ -136,6 +139,7 @@
 - **`cordis.patch.yml` 的 `!!js` 方言读写只有 `src/utils/patch-yaml.ts` 一处**：「存在但解析不了」拒绝覆盖（ENOENT 才是空层）；pnpm 同树布局推导也只有一处，多候选对不上不猜。
 - **patch 写回必须 `forceQuotes: true`**：DSH 读端是 js-yaml 4.x，不加引号会把空串 / `True` / `007` 读成 null / 布尔 / 数字（实测 24 种 / 48 处）；它只保**值**，**键名另有一道写前检查**（空键名 / 4.x 会改判的键 ⇒ 该项不写），裸 `!!js` 仍无保护 → `docs/evidence/profiles-and-instances.md`。
 - **插件数据分区收录面**：只有内置来源表 + 已安装插件自述的 `dsh.dataDirs`（包内声明绝不构成写入授权）；`cache` 与 `excludeRel` 命中永不收录；区域被环境变量覆盖即报码跳过。
+- **`extras` 只收未被其它分区认领的 home 顶层条目（排除法）、链接不跟随、载体在 `meta/extras/`**：判据 → `docs/evidence/coverage-audit.md`。
 - **两个分区的根是系统主目录（`HostContext.osHomeDir`/`homeFs`），不是 `$DSH_HOME`**：I/O 一律 `fsForSection()`；缺 `homeFs` 显式报码，绝不退回 `ctx.fs`。
 - **离线 CLI 不收集 `pluginData`/`pluginAssets`**（显式 `--sections` 提示改用 GUI）；归属键只有 npm 包名，`pluginFiles` 无包名即不猜，注册表有而清单无不可勾。
 - **client bundle 是 cjs + `window.__ModuleLoader__.load`**：CSS Modules 只认 `.module.css`；`style` 只允许极小修补；宿主模块表里的包只能帧内惰取 + try/catch + 回落（`common/host-primitives.ts`）。
@@ -152,7 +156,7 @@
 - `docs/evidence/README.md` — 证据库按域索引；查某条规则的实测依据、事故成因与量化数据。
 - `docs/known-issues/known-limits.md` — 已知限制全表；判断某能力是否已支持时查阅。
 - `docs/contracts/` — 对外契约（同步通道、bundle 格式等）；改格式或跨版本行为前必读并同步。
-- `docs/adr/` — 架构决策记录（为什么当初这么定）；改契约、结构或跨模块边界前查阅；`docs/archive/` 是只读存档。
+- `docs/adr/` — 架构决策记录（为什么当初这么定）；改契约、结构、加抽象、拆模块前查阅（见 0007）；`docs/archive/` 是只读存档。
 - `DEVELOPERS.md` — 机制细则、发版阶段表、字典与适配器口径。
 - `DESIGN.md` — UI/样式唯一权威；动 UI 前必读。
 

@@ -10,6 +10,7 @@
  */
 import type { ZipArchive, ZipSafetyLimits } from '../utils/zip.ts';
 import type { MsgFunc } from './messages.ts';
+import type { BundleMemoryBudget } from './bundle-memory.ts';
 import { Analyzer } from './analyzer.ts';
 import { DEFAULT_ROLLBACK_ON_ERROR } from './import-defaults.ts';
 
@@ -25,12 +26,15 @@ import type {
   ImportResult, SessionFormatProbeResult, SnapshotStore, TransactionSnapshotContext,
 } from './types.ts';
 import type { SectionId } from '../schema/types.ts';
+import type { ConsultAnalysisBundle } from './bundle-types.ts';
 
 export interface ImporterOptions {
   ctx: HostContext;
   adapters: ConfigAdapter[];
   snapshotStore: SnapshotStore;
   limits?: ZipSafetyLimits;
+  /** 整包内存预算闸门（透传给 Analyzer；缺省读 os.freemem()，见 core/bundle-memory.ts） */
+  memoryBudget?: BundleMemoryBudget;
   /** 依赖存在性检查器（缺省不检查） */
   dependencyChecker?: (command: string) => Promise<boolean>;
   /** m4 可注入强化版 ZIP 安全解析 */
@@ -86,6 +90,34 @@ export class Importer {
     opts: { decryptedCredentials?: Map<string, string> } = {},
   ): Promise<ImportAnalysis> {
     return this.analyzer.analyzeImport(zipPath, opts);
+  }
+
+  /**
+   * 咨询专用融合入口：**一次**读包同时产出 analysis 与 plan（= analyzeImport + createImportPlan，
+   * 但只 loadBundle/analyzeBundle 一遍）。复用只发生在**这一次调用内** —— 它不构成跨请求缓存，
+   * 写盘入口 executeImportPlan 仍按 'refresh' 重读（门面语义不变）。
+   */
+  analyzeWithPlan(
+    zipPath: string,
+    decisions: ImportDecisions,
+    opts: { decryptedCredentials?: Map<string, string> } = {},
+  ): Promise<{ analysis: ImportAnalysis; plan: ImportPlan }> {
+    return this.analyzer.analyzeWithPlan(zipPath, decisions, opts);
+  }
+
+  /**
+   * 咨询（/consult）专用：在 `analyzeWithPlan` 之上再交出同一次 pass 的副产物 —— 条目 SHA-256 与
+   * 文件分区文本命中，以及那个已经打开的归档（文件后端的 fd 按需租用，无需调用方收尾）。
+   *
+   * 为什么值得单列一个入口：咨询原来要把同一份字节读两遍（分析一遍、自己扫描一遍），墙钟相加；
+   * 这条路让第二遍变成「同一次 inflate 的旁路消费者」。
+   */
+  analyzeForConsult(
+    zipPath: string,
+    decisions: ImportDecisions,
+    opts: { decryptedCredentials?: Map<string, string>; highEntropy?: boolean } = {},
+  ): Promise<ConsultAnalysisBundle> {
+    return this.analyzer.analyzeForConsult(zipPath, decisions, opts);
   }
 
   /**

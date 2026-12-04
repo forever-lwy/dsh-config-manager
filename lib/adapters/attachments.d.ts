@@ -22,8 +22,19 @@
 import { FileCollectionAdapter } from './file-collection.ts';
 import './messages.ts';
 import { type AttachmentRefMeta } from '../utils/attachment-refs.ts';
-import type { ExportOptions, ExportUnit, HostContext, ImportContext, PlanItem } from '../core/types.ts';
+import type { ExportOptions, ExportSection, ExportUnit, HostContext, ImportContext, PlanItem, SectionPreview } from '../core/types.ts';
 import type { FilesSection } from '../schema/types.ts';
+/**
+ * 单对象体积**可见性**阈值（计划 §4 D4：不设硬上限，只加可见性）。
+ *
+ * 为什么是 100 MiB：附件库里绝大多数是几十 KB 的截图，单个对象破 100 MiB 只可能是视频/大压缩包，
+ * 它会让整包体积与导出耗时明显跳一档，用户值得提前知道。
+ * 为什么不设硬闸：附件是「会话引用过的用户数据」，静默丢掉一个 200 MiB 的视频比慢更糟 ——
+ * 这里只保证「慢」是可知的。
+ */
+export declare const ATTACHMENT_WARN_UNIT_BYTES: number;
+/** 附件总量可见性阈值（同 D4：只可见、不阻断）。500 MiB ≈ 常规附件库的 2 倍，超过即提示收窄范围。 */
+export declare const ATTACHMENT_WARN_TOTAL_BYTES: number;
 /**
  * 引用面扫描的短 TTL 缓存：导出预览与真实导出对同一批日志各扫一遍（本机实测 336 个日志 / 225 MB）。
  * 键 = 每个日志的「路径:mtime」；任何一条拿不到 mtime（宿主没暴露 mtimeMs / stat 失败）就整批不缓存 ——
@@ -47,6 +58,21 @@ export type AttachmentRefIndex = Map<string, AttachmentRefEntry>;
 /** 测试用：清空引用面缓存。生产失效只靠 mtime 键与 TTL，不靠这里。 */
 export declare function resetAttachmentsScanCache(): void;
 /**
+ * 挂载后在**后台**把引用面索引建好（一次会话库全扫），让用户第一次点开预览就走增量通道。
+ *
+ * 为什么需要：抽引用面必须整份解压日志（本机 301 MB / 42 万帧约 7–9 s，纯 CPU），
+ * 而这份索引恰恰是预览里最慢的一段 —— 用户第一次打开「历史对话」要等它。落盘缓存只保证
+ * **第二次**起变快，第一次仍要等；在挂载后空闲时先算一遍，就把这 7–9 s 挪到了用户看不见的地方。
+ *
+ * 四条纪律：
+ * 1. **延后 + 让路**：延迟 `delayMs`（缺省 10 s）才动手，避开插件挂载时的启动高峰；
+ *    `timer.unref()` 不让它拖住进程退出。
+ * 2. **只做一次**：进程内一个布尔锁；重复挂载（多档案/多实例）不叠加。
+ * 3. **绝不失败**：任何异常都吞掉（缓存只是加速，不是事实来源）；读不到日志就什么也不做。
+ * 4. **可关**：`DCM_DISABLE_PREVIEW_WARMUP=1` 直接不排期（测试与排查时用）。
+ */
+export declare function scheduleAttachmentRefWarmup(ctx: HostContext, delayMs?: number): void;
+/**
  * 日志字节 → 该文件引用的附件（损坏 / 解不开返回 null，由调用方降级）。
  *
  * 纯函数是**有意的**：导出侧从本机盘读日志、导入侧从备份包里的同一个文件字节解析 ——
@@ -62,6 +88,29 @@ export declare class AttachmentsAdapter extends FileCollectionAdapter {
     readonly baseDir = "attachments";
     /** 单元 = 一个附件对象（路径里那段 64 位 hex 反推出的 attachmentId）。 */
     protected unitIdOf(relativePath: string): string;
+    /**
+     * 附件单元的剔除清单必须带**全部** relativePath（`ExportSection.droppedUnits[].paths`，计划 §4 D4）。
+     *
+     * 为什么只有这里要填：同一 `sha256:<hex>` 在附件库里可能折叠多条相对路径
+     * （`v1/file-objects/<sha>` 与 `v1/files/<sha>/<name>`，字节还不同），单元 id 反推不出成员；
+     * 会话/技能这类单元 id 本身就是路径前缀，再抄一遍成员没有新信息。
+     */
+    protected droppedUnitPaths(_unitId: string, relPaths: readonly string[]): string[];
+    /** 单对象体积可见性阈值（生产不覆写；测试用子类压低，同 `sectionByteLimit()` 的理由）。 */
+    protected attachmentWarnUnitBytes(): number;
+    /** 附件总量可见性阈值（同上）。 */
+    protected attachmentWarnTotalBytes(): number;
+    /**
+     * 体积可见性告警（D4：**不设硬上限，只让体积可见**）。
+     *
+     * 统计口径 = **将入包**的对象（`units` 来自导出产物本身），不扫全库：库里还有大量本轮不进包的
+     * 孤儿对象（没有任何会话引用），把它们算进来只会让告警失真。
+     */
+    private sizeWarnings;
+    /** 导出：补体积可见性告警（`super.export` 的单元与字节数就是入包口径，不重复读盘）。 */
+    export(ctx: HostContext, options: ExportOptions): Promise<ExportSection<FilesSection>>;
+    /** 预览：告警必须与导出逐字相同 —— 预览说的「会带多大」就是用户勾选的依据。 */
+    preview(ctx: HostContext, options: ExportOptions): Promise<SectionPreview<FilesSection>>;
     /**
      * 导入侧富化（2026-11-21 用户要求「导入功能也适配」）：把包内附件对象挂到**引用它的会话**
      * 下面，并显示会话日志里记下的真实文件名。

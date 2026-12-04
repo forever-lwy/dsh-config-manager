@@ -197,3 +197,54 @@ test('i18n-08 英文字典不留 (s)/(ies) 括号式复数（今日起由 plural
   }
   assert.deepEqual(offenders, [], '括号式复数会让 1 渲染成 "1 file(s)"；改用 {n, plural, file|files}');
 });
+
+// 回落链（2026-11-28，审计 A3-1）：线上两本字典键集相等（554=554），上面 8 条用的全是「目标字典里真实存在」
+// 的键 ⇒ `dict 缺键 / fallback 有键`、`zh 侧 fallback === undefined` 这两个中间态从未被制造。
+// 这里临时从 uiEn 摘掉一个两本字典都有的键，finally 必恢复：不新增导出、不改生产代码。
+// ⚠ 同步窗口约束（A3 复查）：窗口内禁 await / 禁 async、禁把 delete 提到 hook 或模块顶层 —— 安全性依赖
+// 「同步执行 + 文件级进程隔离」；一旦窗口内 yield，--test-isolation=none（或将来本文件加 {concurrency:true}）
+// 就会读到缺键，i18n-08 只静默少扫一个键（只降覆盖、不报错）。断言 4 兼钉「finally 已恢复」；断言 2 是
+// 记录性断言、非承重（窗口里 uiEn 也缺该键，两种变异都不红），别以为它守住了 zh 侧方向。
+test('i18n-09 回落链：en 缺键回落 zh、zh 侧不回落到 en、双缺回落键名', () => {
+  const key = 'commonClose';
+  const saved = uiEn[key];
+  const enView: Partial<Record<typeof key, string>> = uiEn;
+  try {
+    delete enView[key];
+    assert.equal(key in uiEn, false, '前置：uiEn 上的该键确实被临时摘掉了');
+    // 1) en 侧 dict 缺键 → 回落 zh（是中文，不是键名、也不是空英文）
+    assert.equal(makeUiT('en')(key), uiZh[key], 'en 侧 dict 缺键必须回落 zh 文案');
+    // 2) zh 侧 fallback 恒为 undefined → 只读 uiZh，绝不回落到 en
+    assert.equal(makeUiT('zh')(key), uiZh[key], 'zh 侧不得回落到 en 字典');
+  } finally {
+    enView[key] = saved;
+  }
+  // 4) dict 命中优先于 fallback：恢复后 en 必须读回英文，而不是 zh
+  assert.notEqual(saved, uiZh[key], '前置：该键 en / zh 不同文，命中方向才可分辨');
+  assert.equal(makeUiT('en')(key), saved, 'en 侧 dict 命中必须优先于 zh 回落');
+  // 3) 两本字典都缺 → 回落键名本身（`?? key` 不得丢）
+  const missing = '__i18n_no_such_key__' as never;
+  assert.equal(makeUiT('zh')(missing), '__i18n_no_such_key__', '双缺时 zh 侧必须回落键名');
+  assert.equal(makeUiT('en')(missing), '__i18n_no_such_key__', '双缺时 en 侧必须回落键名');
+});
+
+// 单复数按 Number 语义判定、不是 parseInt（2026-11-28，对抗测试）：i18n-06/07 只喂整数
+// （1/2/0/-1/'1'/'n/a'），而 parseInt('1.5') === 1 ⇒ 把 `const n = Number(value)` 换成
+// `parseInt(String(value), 10)` 后既有 9 条全绿。1.5 / -1.5 是承重断言（parseInt 会把它们
+// 误判成单数）；2.5、'1.5'、'1.0'、' 1 ' 钉住 Number 的既有口径（前后空白与尾零点不影响取形）。
+test('i18n-10 复数按 Number 语义判定（1.5 不落单数；parseInt 会错判）', () => {
+  // 非整数一律落 other：parseInt('1.5')=1、parseInt('-1.5')=-1 ⇒ 会误取 one
+  assert.equal(enT('report.unit.files', { n: 1.5 }), 'files', '1.5 必须是复数（parseInt 会误判成单数）');
+  assert.equal(
+    enT('report.unit.files', { n: -1.5 }),
+    'files',
+    '-1.5 绝对值不是 1，必须是复数（parseInt("-1.5") = -1 会误判成单数）',
+  );
+  assert.equal(enT('report.unit.files', { n: 2.5 }), 'files', '2.5 必须是复数');
+  assert.equal(enT('report.unit.files', { n: '1.5' }), 'files', '字符串形态同样走 Number 而非 parseInt');
+  // Math.abs(Number(v)) === 1 取 one：尾零点与前后空白都不改变数值
+  assert.equal(enT('report.unit.files', { n: 1 }), 'file', '数字 1 取单数');
+  assert.equal(enT('report.unit.files', { n: -1 }), 'file', '数字 -1 绝对值是 1，取单数');
+  assert.equal(enT('report.unit.files', { n: '1.0' }), 'file', "Number('1.0') === 1，取单数");
+  assert.equal(enT('report.unit.files', { n: ' 1 ' }), 'file', "Number(' 1 ') === 1，取单数");
+});

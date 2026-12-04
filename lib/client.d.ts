@@ -18,7 +18,7 @@ type Platform = 'win32' | 'darwin' | 'linux' | 'freebsd' | 'openbsd' | 'aix' | '
  * 明确不实现的分区（keybindings/workflows/commands）不在此列；
  * rules 已由 agentInstructions（~/.dsh/AGENTS.md，dsh-agent-instructions 全局指令）承接。
  */
-type SectionId = 'settings' | 'ui' | 'providers' | 'plugins' | 'mcp' | 'prompts' | 'skills' | 'agentPresets' | 'agentInstructions' | 'workspaces' | 'pluginFiles' | 'credentialsStatus' | 'secrets' | 'sessions' | 'self' | 'pluginData' | 'pluginAssets' | 'attachments';
+type SectionId = 'settings' | 'ui' | 'providers' | 'plugins' | 'mcp' | 'prompts' | 'skills' | 'agentPresets' | 'agentInstructions' | 'workspaces' | 'pluginFiles' | 'credentialsStatus' | 'secrets' | 'sessions' | 'self' | 'pluginData' | 'pluginAssets' | 'attachments' | 'extras';
 /** 加密备份的算法参数（非秘密：salt/iv/authTag 仅用于解密与完整性校验） */
 interface EncryptionInfo {
   algorithm: 'aes-256-gcm';
@@ -72,6 +72,15 @@ interface ManifestForeignOrigin {
   /** 需要用户在目标机补录的凭据引用名（只有名字，**没有任何值**） */
   credentialRefs?: string[];
 }
+/**
+ * `manifest.extrasSkipped` 的单项：**路径 + 体积 + 原因（机器码）**，不含任何内容。
+ * 附加文件分区（extras）导出时被体积/条目预算挡下的条目落在这里，供缺口清单与结果页计数。
+ */
+interface ManifestExtrasSkipped {
+  path: string;
+  bytes: number;
+  reason: string;
+}
 /** 每个导出 ZIP 根部的 manifest.json */
 interface Manifest {
   schemaVersion: number;
@@ -101,6 +110,13 @@ interface Manifest {
    * 宽容读取：缺省 = 旧包（合法）；存在但形状/字段类型不对 = 仅 warning（绝不因此拒绝导入）。
    */
   foreign?: ManifestForeignOrigin;
+  /**
+   * **附加文件（extras）被预算挡下的条目**（可选；旧包没有该字段）。
+   *
+   * 宽容读取：缺省 = 旧包（合法）；存在但形状/字段类型不对 = 仅 warning（绝不因此拒绝导入）。
+   * 只有路径、体积与机器码原因，**不含任何内容**。
+   */
+  extrasSkipped?: ManifestExtrasSkipped[];
   sections: Record<SectionId, boolean>;
   security: {
     containsSecrets: boolean;
@@ -125,6 +141,8 @@ interface Manifest {
 /** 墓碑条目类型：插件 / 技能（skills 分区文件）/ 整个分区 / 其他文件（agentPresets 等文件类分区） */
 type TombstoneKind = 'plugin' | 'skill' | 'section' | 'file';
 interface ExportOptions {
+  /** Host-only collector for the separately encrypted MCP credential payload. */
+  mcpSecrets?: Map<string, string>;
   /** 是否包含真实秘密（必须配合 encryption 提供者；缺省 false = 只导状态） */
   includeSecrets: boolean;
   /** 仅导出指定分区（缺省 = 全部默认包含分区） */
@@ -158,6 +176,18 @@ interface ExportOptions {
   sessions?: {
     limit?: number;
   };
+  /**
+   * 会话日志重打包（**键缺省 / false = 现有行为**，字节与改造前逐字节相同）。
+   *
+   * 语义：开启后导出侧把每份会话日志的**首帧逐字节原样**保留、其余数据帧合并成 4 MiB 明文块重编码
+   * （zstd L9 + checksum），实测包体积降到约 0.5×；任何无法自证的形态整文件原样搬运并计数（导出
+   * 不中断），收益与降级条数写进该分区的 `warnings`。
+   *
+   * 谁开：只有用户手点的导出（宿主侧）传 `true`。同步快照、定时备份、agent 工具与离线 CLI 一律
+   * 不传 —— 它们的产物要与既有字节口径保持一致（判据见计划 A8）。导入侧对重打包包是透明的：事件
+   * 逐条一致，比对结论仍是 `identical`（展示上按 D6 改判 Skip）。
+   */
+  compressSessions?: boolean;
   /** 导出文件路径（缺省自动生成 dsh-config-<date>.zip） */
   outPath?: string;
   /** 导出备注（P0-④：host 写入 exports/.backup-notes.json，随 self 分区迁移；非敏感） */
@@ -181,6 +211,16 @@ interface ExportUnit {
   fileCount?: number;
   /** 单元体积（字节；文件类 = 成员文件合计） */
   sizeBytes: number;
+  /**
+   * 超大单元标记（计划 §3o RT16-6）：adapter 侧给出的**可判定**判据，界面据此决定要不要弹确认框。
+   *
+   * 为什么不在 adapter 里弹窗：host 侧不碰界面；而「整棵顶层目录一次点击授权」这件事的确认属于
+   * 视图层（S8/S9）。这里只提供事实（文件数 + 体积），阈值判据留在产生它的 adapter 里。
+   */
+  needsConfirm?: {
+    fileCount: number;
+    sizeBytes: number;
+  };
   /** 原子组：必须与本单元同进同出的其它单元 id（如 pnpm-workspace.yaml ↔ patch 文件） */
   lockedWith?: string[];
   /**
@@ -247,12 +287,31 @@ interface ExportUnit {
    */
   relatedAreas?: readonly PluginAreaRef[];
 }
+/** 声明来源：这条区域是被「哪个档案里安装的插件」声明出来的（内置来源没有这个字段）。 */
+interface PluginSourceRef {
+  readonly packageName: string;
+  readonly profile: string;
+}
 /** 插件数据区域引用（pluginData / pluginAssets；只读展示用，不参与勾选契约）。 */
 interface PluginAreaRef {
   section: 'pluginData' | 'pluginAssets';
+  /** 区域所在的根（缺省按 osHome）：dshHome 区域的单元 id 必须带 `@$` 前缀，否则树里恒判 absent */
+  root?: 'osHome' | 'dshHome';
   /** home 相对 POSIX 路径 —— 就是该分区单元的 id 后缀（\`pluginData:.mnemon/runtime\` 的末段） */
   relPath: string;
   role: 'config' | 'assets';
+  /** 声明方给的显示名（缺省 = 没写）。展示用，绝不参与勾选/导出契约。 */
+  label?: string;
+  /**
+   * 声明方给的稳定身份（`dsh.dataDirs[].id`）。给了它，单元 id 用它而不是路径 —— 目录改名
+   * 不会让用户的勾选悄悄漂走。展示用之外**只**影响单元 id，不进包、不参与冲突判定。
+   */
+  areaId?: string;
+  /**
+   * 这条区域来自哪份「已安装插件」的声明（档案名 + 包名）。**展示用**：数据本身在系统主目录、
+   * 与档案无关，换档案后同一份数据仍在这里；界面必须说清它属于哪个档案，别让用户以为当前档案在用它。
+   */
+  source?: PluginSourceRef;
 }
 type PlanItemKind = 'Create' | 'Update' | 'Skip' | 'Conflict' | 'Install' | 'MissingSecret' | 'MissingDependency' | 'PathMapping' | 'Warning' | 'Error';
 type ItemResolution = 'keepCurrent' | 'useImported' | 'review';
@@ -301,6 +360,9 @@ interface PathIssue {
   section?: SectionId;
 }
 interface SnapshotTarget {
+  workspacePath?: string;
+  /** Mapped registry path for restoring records whose id differs between devices. */
+  recordPath?: string;
   adapter: SectionId;
   ref: string;
   /**
@@ -372,10 +434,15 @@ interface PlanItem {
     target: number;
   };
   /**
-   * P3：本项对应的会话单元**与本机同名会话的逐条比对结论**（只读展示，不改变 kind/conflict）。
+   * P3：本项对应的会话单元**与本机同名会话的逐条比对结论**（展示字段；唯一会动 kind 的场合见下）。
    *
    * 为什么必须下沉到计划项：用户勾选/取消的是计划项，而「这一条会把本机多出来的 40 条消息
    * 覆盖掉」这句话只有挂在这一项上才指认得清。缺失 = 未比对（本机没有同名会话 / 未跑比对）。
+   *
+   * 唯一例外（D6）：导出侧重打包过的会话日志「字节不同、事件逐条一致」，文件哈希判等必然判
+   * 冲突；此时 `verdict === 'identical'` 且两侧都没有单边领先的事件条数 → 该项被改判 `Skip`
+   * （不写入任何内容），description 换成 `import.sessionIdentical`。判定只在
+   * `session-verdict-plan.ts` 一处，且不碰 `Error` 项与其它分区。
    */
   sessionVerdict?: SessionVerdictFlag;
   conflict?: ConflictDecision;
@@ -579,6 +646,8 @@ interface ExecutedItem {
   /** 用户主动跳过（导入中点击「跳过当前插件」）：status 为 skipped 且此标记为 true。
    * 结果页据此区分「用户跳过」与「引擎跳过」，并提供重试入口。 */
   skippedByUser?: boolean;
+  /** 失败类别（透传自 `ApplyResult.category`；缺省 = 该项所属适配器没给出类别） */
+  category?: string;
 }
 /**
  * 本次导入「没有生效」的计划项（`status: 'warning'`：非致命失败，未触发回滚也不计入失败）。
@@ -600,6 +669,22 @@ interface ImportIneffectiveItem {
   adapter: string;
   /** 如实原因（已含可复制的手动修复提示） */
   message?: string;
+  /**
+   * 失败类别（issue #154）：插件通道用 `'plugin-install'` / `'plugin-update'` /
+   * `'plugin-remove'`；缺省 = 适配器没给出类别（不猜、不按 itemId 前缀推导）。
+   *
+   * 上层据此把「N 条同质告警」折成「N 个安装失败、N 个更新失败」，
+   * 并让「部分应用不得回推」有稳定判据（谁没落地、落的是哪一类）。
+   */
+  category?: string;
+  /**
+   * 该项**真正所属的分区 id**（issue #154）：插件项恒为 `'plugins'`。
+   *
+   * 必须与 `adapter` 分开：`adapter` 是展示字符串（插件项取到的是 `'plugin'`），
+   * 不能当分区 id 用（`plugin` 不是 `SectionId`）。这里取「当前正在执行的那个适配器」
+   * 的 `id`，不从 `itemId` 前缀猜。
+   */
+  sectionId?: SectionId;
 }
 interface ImportResult {
   ok: boolean;
@@ -654,6 +739,15 @@ interface ImportResult {
     }[];
     unchecked: string[];
   };
+  /**
+   * 本轮 executed 的 `itemId` → 分区 id（含 `<adapter>:finalize` / `:finalizeImport` 这类收尾项）。
+   * 缺省 = 老结果无此信息（调用方按「映射不到」的保守侧处理）。
+   *
+   * 为什么必须由 analyzer 透出：收尾项不在 `plan.items` 里，只按计划建表必然把它们判成
+   * 「无法归属」⇒ 整轮 applied 全记未落地；按 itemId 前缀反推分区会误判（`plugins:install:xxx`）。
+   * 字段只增不改：旧调用方忽略即可。
+   */
+  executedSectionIds?: ReadonlyMap<string, SectionId>;
 }
 /** 快照生命周期状态（M1 增强；旧快照无此字段，视为未知/兼容） */
 type SnapshotStatus = 'pending' | 'done' | 'rolled-back';
@@ -716,6 +810,30 @@ interface ExportReport {
   };
   warnings: string[];
 }
+/** 推不出分区的条目归到这里（渲染时排在已知分区之后）。 */
+declare const UNKNOWN_SECTION: 'unknown';
+/** 条目所属分区：注册表里的分区 id，或 `'unknown'`。 */
+type ExecutableSectionId = SectionId | typeof UNKNOWN_SECTION;
+/**
+ * 归档内一个可执行条目：分区归属 + ZIP 内相对路径。
+ *
+ * `path` 是**折叠 `.`/`..` 之后**的相对路径（大小写原样保留）；折叠后仍越根的条目
+ * 在 `executableEntriesOf()` 里就被丢掉，所以这里不会出现 `../` 开头的幻影路径。
+ */
+interface ExecutableEntry {
+  section: ExecutableSectionId;
+  path: string;
+}
+/**
+ * 端口层的**消费侧口径**（`ImportPort.analyzeImport`）：清单可以缺席 ——
+ * 旧版本落盘的分析结果（sessionStorage 里的旧对象）、以及测试夹具里的 `ImportAnalysis` 字面量都没有它。
+ *
+ * 因此消费方禁止直接下标访问，必须先过 `executableEntriesFromAnalysis()`（缺失 ⇒ 空数组）。
+ * 生产侧仍用上面的严格类型，让「分析器忘了附清单」在编译期就暴露，而不是靠运行时兜底掩盖。
+ */
+type ImportAnalysisPortResult = ImportAnalysis & {
+  executableEntries?: ExecutableEntry[];
+};
 type RestoreActionKind = 'hostFileRestore' | 'hostFileRemove' | 'pluginRemove' | 'pluginInstall' | 'fileRestore' | 'fileRemove' | 'credentialHint' | 'skip';
 interface RestoreAction {
   kind: RestoreActionKind;
@@ -1355,6 +1473,52 @@ interface BackupFileMeta {
    */
   containerType?: BackupContainerKind;
 }
+/** 覆盖分桶（冻结签名，见计划 §3k.1） */
+type CoverageBucket = 'covered' | 'skipped' | 'unknown' | 'dynamic';
+/** 结构性跳过原因（冻结签名，见计划 §3k.1；取值只许增、不许改语义） */
+type SkipCode = 'sensitive' | 'too-large' | 'budget' | 'unreadable' | 'symlink' | 'nodeModules' | 'otherProfile' | 'cache' | 'log' | 'tmp' | 'dotGit' | 'envOverride' | 'sameContent';
+/** 一条覆盖记录（冻结签名） */
+interface CoverageEntry {
+  /** 相对 home 的 POSIX 路径 */
+  relPath: string;
+  bucket: CoverageBucket;
+  /** 归属分区（`unknown` / `dynamic` 的 profile 内路径可以没有） */
+  sectionId?: SectionId;
+  skipCode?: SkipCode;
+  sizeBytes?: number;
+  mtimeMs?: number;
+  /** 该路径只被本分区**部分**覆盖（如 `storages/` 里只有 workspace.json 归 workspaces） */
+  coverage?: 'full' | 'partial';
+  /** 只做了结构判定、没有读字节确认内容（体检从不读字节 ⇒ 恒 true） */
+  contentUnverified?: boolean;
+}
+/** 一份分区覆盖结论 */
+interface AuditSectionCoverage {
+  covered: boolean;
+  /** 该分区只被部分覆盖（如 `storages/` 只有一个文件归 workspaces） */
+  partialCoverage?: boolean;
+}
+/** 覆盖体检报告（`report/audit.json`；冻结签名见计划 §3k.1） */
+interface AuditReport {
+  schemaVersion: 1;
+  /** ISO-8601 UTC */
+  createdAt: string;
+  /** 被体检的 home 绝对路径（溯源；导入端绝不据此写盘） */
+  home: string;
+  /** 是否因预算触顶提前收尾 */
+  partial: boolean;
+  partialReason?: 'budget';
+  totals: {
+    entries: number;
+    bytes: number;
+    /** 因预算触顶**整片**没扫到的相对路径（不逐条展开，避免报告撑爆） */
+    unscanned: string[];
+  };
+  buckets: Record<CoverageBucket, number>;
+  /** 每个分区的结论：`Record<SectionId>` ⇒ 新增分区不补一行即 tsc 报错 */
+  sections: Record<SectionId, AuditSectionCoverage>;
+  entries: CoverageEntry[];
+}
 /** 体检子区（顺序即报告/展示顺序：先备份产物，再缓存/暂存，末位为只读保护的附加区） */
 declare const DISK_USAGE_AREAS: readonly ["exports", "snapshots", "sync", "marketCache", "marketWork", "tmp", "logs", "bootState", "migrationHistory", "transactions", "locks", "vault", "rollback-points"];
 /** 全部体检子区 id（= `DISK_USAGE_AREAS` 的元素类型） */
@@ -1613,6 +1777,7 @@ declare const uiZh: {
   readonly 'export.excluded': '未包含';
   readonly 'export.unknownSection': '未知分区：{id}';
   readonly 'export.deviceSpecific': '{label} 为设备相关数据（{portability}），跨设备导入时可能不适用';
+  readonly 'export.crossVersionHint': '本次包含第三方插件数据 / 插件资源：目标机没装对应插件时，这些文件不会有插件来认领';
   readonly 'report.backupCreated': '备份已创建';
   readonly 'report.importComplete': '导入完成';
   readonly 'report.importFailed': '导入失败';
@@ -1759,10 +1924,14 @@ declare const uiZh: {
   readonly 'sync.pushOk': '推送成功（快照 {id}）';
   readonly 'sync.pushSkipped': '内容未变化，已跳过（沿用远端快照 {id}）';
   readonly 'sync.pushAllConflicted': '未推送任何分区：还有分区待冲突裁决（远端与基线都未改动）';
+  readonly 'sync.pushAllUnlanded': '未推送任何分区：上一轮这些分区没落地，本机状态不完整（远端与基线都未改动；重新合并至干净落地后恢复推送）';
+  readonly 'sync.pushUnlandedDropped': '本轮未推送：未落地分区在远端已有新版本，上传会抹掉远端那份（未改动远端与基线；重新合并至干净落地后再推）';
   readonly 'sync.conflictUnresolved': '冲突项 {id} 必须先选择解决方式（保留当前 / 使用导入）';
   readonly 'sync.pushPreviewHeadline': '将推送 {total} 个分区（{changed} 个有变化）';
   readonly 'sync.pushPreviewEncrypted': '加密快照：载荷将整体加密，各分区相对基线的变化不可比对。';
   readonly 'sync.pushPreviewCredentials': '本次推送包含真实凭据值（已随载荷整体加密；远端只见密文）。';
+  readonly 'sync.pushPreviewSizeUnit': '分区 {section} 的预览载荷 {size}，超过单分区可见阈值 {limit}。';
+  readonly 'sync.pushPreviewSizeTotal': '本轮预览载荷合计 {total}，超过合计可见阈值 {limit}：非文件类分区的预览未打包，实际推送体积会更大。';
   readonly 'sync.pullFailed': '拉取失败';
   readonly 'sync.pullOk': '远端快照 {id} 差异预览：共 {count} 项变更';
   readonly 'sync.pullEmpty': '远端快照与本地一致（无变更）';
@@ -2054,12 +2223,13 @@ declare const uiZh: {
   readonly 'export.category.pluginData': '插件在系统主目录下的数据（如 ~/.dsh-wallpaper-engine、~/.mnemon 的配置与状态；可再生成缓存绝不收录）';
   readonly 'export.category.pluginAssets': '插件的大体积文件（上传的壁纸、本地数据库等；默认不勾选）';
   readonly 'export.category.attachments': '被对话引用过的附件（图片 / 文件对象；只带用到的，孤儿对象不搬）';
+  readonly 'export.category.extras': '未被其它分区归属的 home 顶层条目（附加文件；默认不勾选）';
   readonly 'export.category.mcp': 'MCP 服务器组合配置（需重启生效）';
   readonly 'export.category.prompts': 'System Prompt / Plan Mode 提示';
   readonly 'export.category.skills': '用户技能文件（~/.dsh/skills）';
   readonly 'export.category.agentPresets': 'Agent 预设（~/.dsh/.agent-presets）';
   readonly 'export.category.agentInstructions': '全局指令文件（~/.dsh/AGENTS.md，注入每个会话）';
-  readonly 'export.category.workspaces': '工作区记录（含绝对路径，需路径映射）';
+  readonly 'export.category.workspaces': '工作区及项目内的 MCP 和 Skill（可映射路径）';
   readonly 'export.category.ui': 'UI 类 settings namespace（localStorage 项仅说明）';
   readonly 'export.category.credentialsStatus': '凭据状态（configured 标记，永不导出值）';
   readonly 'export.category.sessions': '历史会话（默认关闭，含敏感内容）';
@@ -2078,6 +2248,83 @@ declare const uiZh: {
   readonly 'run.restoreUnavailable': '恢复失败（结果不可用）';
   readonly 'run.progressLost': '任务已结束或超过保留期，进度不可恢复';
   readonly 'run.restoreProgressLost': '恢复任务已结束或超过保留期，进度不可恢复';
+  readonly 'coverageAudit.title': '覆盖面体检';
+  readonly 'coverageAudit.refresh': '重新体检';
+  readonly 'coverageAudit.loading': '正在体检…';
+  readonly 'coverageAudit.error.unreadable': '读不到 DSH 主目录，这次体检没有结果';
+  readonly 'coverageAudit.covered': '已覆盖';
+  readonly 'coverageAudit.skipped': '已跳过';
+  readonly 'coverageAudit.unknown': '未知';
+  readonly 'coverageAudit.dynamic': '运行时归属';
+  readonly 'coverageAudit.entries': '条目';
+  readonly 'coverageAudit.bytes': '字节';
+  readonly 'coverageAudit.partial': '部分覆盖';
+  readonly 'coverageAudit.budget': '受扫描预算限制，这次体检没跑完';
+  readonly 'coverageAudit.unscanned': '未扫描的目录：{count} 个';
+  readonly 'coverageAudit.partialEntries': '{count} 个条目只做了部分覆盖';
+  readonly 'coverageAudit.contentUnverified': '{count} 个条目内容未校验（没有哈希可比）';
+  readonly 'coverageAudit.group.buckets': '分类计数';
+  readonly 'coverageAudit.group.skips': '跳过原因';
+  readonly 'coverageAudit.group.skipsPage': '跳过原因（仅当前页）';
+  readonly 'coverageAudit.group.entries': '条目';
+  readonly 'coverageAudit.col.path': '路径';
+  readonly 'coverageAudit.col.bucket': '分类';
+  readonly 'coverageAudit.empty.notRun': '还没有跑过体检';
+  readonly 'coverageAudit.empty.noEntries': '这次体检没有任何条目';
+  readonly 'coverageAudit.page.range': '第 {from}–{to} 条，共 {total} 条';
+  readonly 'coverageAudit.page.empty': '没有条目';
+  readonly 'coverageAudit.page.prev': '上一页';
+  readonly 'coverageAudit.page.next': '下一页';
+  readonly 'coverageAudit.page.scopeNote': '以下条目级统计只覆盖当前页';
+  readonly 'coverageAudit.skip.sensitive': '敏感文件（不读内容）';
+  readonly 'coverageAudit.skip.tooLarge': '文件过大';
+  readonly 'coverageAudit.skip.budget': '超出扫描预算';
+  readonly 'coverageAudit.skip.unreadable': '读不到';
+  readonly 'coverageAudit.skip.symlink': '符号链接';
+  readonly 'coverageAudit.skip.nodeModules': '依赖目录（node_modules）';
+  readonly 'coverageAudit.skip.otherProfile': '其他档案的文件';
+  readonly 'coverageAudit.skip.cache': '缓存目录';
+  readonly 'coverageAudit.skip.log': '日志';
+  readonly 'coverageAudit.skip.tmp': '临时目录';
+  readonly 'coverageAudit.skip.dotGit': '版本库元数据';
+  readonly 'coverageAudit.skip.envOverride': '被环境变量覆盖';
+  readonly 'coverageAudit.skip.sameContent': '内容与本机相同';
+  readonly 'coverageAudit.skip.unattributed': '未标注跳过原因';
+  readonly 'coverageAudit.compare.title': '对比结果';
+  readonly 'coverageAudit.compare.added': '新增';
+  readonly 'coverageAudit.compare.removed': '移除';
+  readonly 'coverageAudit.compare.changed': '变更';
+  readonly 'coverageAudit.compare.unchanged': '未变';
+  readonly 'coverageAudit.compare.unknowns': '未知（无哈希，无法判定）';
+  readonly 'coverageAudit.compare.sizeChanged': '体积变化';
+  readonly 'coverageAudit.compare.unverified': '内容未校验';
+  readonly 'coverageAudit.compare.empty': '没有差异';
+  readonly 'importGaps.limitExceeded': '超出条目上限，已折叠 {count} 项';
+  readonly 'importGaps.existingTarget': '目标机已有同名内容';
+  readonly 'importGaps.needsInstall': '需要安装插件';
+  readonly 'importGaps.partialCoverage': '只做了部分覆盖';
+  readonly 'importGaps.choice.copy': '覆盖';
+  readonly 'importGaps.choice.skip': '跳过';
+  readonly 'importGaps.title': '还有这些没到位';
+  readonly 'importGaps.hint': '下面每一行都是本次导入真实留下的缺口；逐条处理完才算迁移完成。';
+  readonly 'importGaps.group.needsRestart': '需要重启 DSH 才生效';
+  readonly 'importGaps.group.needsManual': '需要你手工处理';
+  readonly 'importGaps.group.skipped': '本次没有写入';
+  readonly 'importGaps.code.pluginInstall': '插件文件已复制：安装后需重启';
+  readonly 'importGaps.code.mcpRestart': 'MCP 配置已写入：重启后生效';
+  readonly 'importGaps.code.rawWrite': '启动关键文件按原样写入：重启后生效';
+  readonly 'importGaps.code.credentials': '凭据值需要在本机重新填写';
+  readonly 'importGaps.code.externalDependency': '依赖外部 CLI / 插件，需要手工安装';
+  readonly 'importGaps.code.profileManual': 'profile 内文件需人工处理';
+  readonly 'importGaps.code.executableSurface': '含可执行面，启动或安装时会被执行';
+  readonly 'importGaps.code.extrasSkipped': '超出收集限额，未纳入备份';
+  readonly 'importGaps.code.sensitive': '敏感文件：任何选择都不写入';
+  readonly 'importGaps.code.symlink': '链接结构不还原（只记录目标）';
+  readonly 'importGaps.code.unreadableSymlinks': '链接清单读不出：链接结构未知';
+  readonly 'importGaps.code.unwritable': '结构上不可写（撞键名 / 越界 / 非法名 / 超长）';
+  readonly 'importGaps.code.writeDenied': '写入被系统拒绝';
+  readonly 'importGaps.code.targetUnreadable': '目标位置存在但读不出来，本次跳过';
+  readonly 'importGaps.counted': '（{count} 项）';
 };
 type UiTextKey = keyof typeof uiZh;
 /** UI 翻译函数：key → 当前语言文案（{param} 插值；未知键回退 zh/键名）。 */
@@ -2367,6 +2614,46 @@ interface RecoveryPort {
   /** POST /recovery/sessions/rollback（T8）：按台账里的 repairId 回滚一次修复（客户端不传路径）。 */
   rollbackSessionRepair(repairId: string): Promise<SessionRepairRollbackResult>;
 }
+/**
+ * `POST /coverage-audit` 的分页参数（body 传）。
+ *
+ * 为什么分页在 body 而不在 query：一份 10k 条目的体检报告有几百 KB，宿主只想回**一段**
+ * （首页 limit=200），续页页码属于「请求这次体检的哪一段」这一读语义，与 `/runs?scope=` 这类
+ * 纯过滤 query 不同；两者都在既有 `postJson` 通道内，不新增传输形态。
+ */
+interface CoverageAuditRequest {
+  /** 续取偏移（缺省 0；宿主夹到 `[0, totals.entries]`） */
+  offset?: number;
+  /** 单页上限（缺省 200；宿主夹到 200 —— 与 §3b 的「摘要行 ≤200」同一口径） */
+  limit?: number;
+}
+/**
+ * 体检的业务失败码（报告不可信，但**不是传输故障**）。
+ *
+ * 这些是宿主以 HTTP 200 + `{ ok: false, code }` 回的形状：`audit-budget`（受扫描预算限制没跑完）
+ * 与 `audit-unreadable`（连 home 都读不到）。两者都必须在界面上说清原因，绝不退化成空报告。
+ *
+ * 注意：`audit-invalid`（500）与请求体超限的 `audit-too-large`（413）是 **HTTP 错误**，由 `postJson` 经
+ * `readJson` 抛出 `ConfigManagerApiError`，走既有错误通道，不出现在这个联合里。
+ * （报告本身的条目数**不再**触发 413：2026-11-24 实测真机 home 有 5.6 万条未归属条目，
+ *  按总数拒绝会让功能在最需要它的机器上直接不可用，而响应体本来就只发一页。）
+ */
+type CoverageAuditFailureCode = 'audit-budget' | 'audit-unreadable';
+/**
+ * `POST /coverage-audit` 的响应。
+ *
+ * `ok:false` **不抛异常**：那是「这次体检没得出可信结论」这一正常结果，界面要显示原因
+ * （走 `coverageAudit.budget` 等字典键），而不是弹一条错误横幅。传输层失败（断网 / 非 2xx）
+ * 仍由 `postJson` → `ConfigManagerApiError` → `toActionableError` 这条既有通道处理。
+ */
+type CoverageAuditResponse = {
+  ok: true;
+  report: AuditReport;
+} | {
+  ok: false;
+  code: CoverageAuditFailureCode;
+  message?: string;
+};
 /**
  * 「下载原始日志 (ZIP)」入口的**纯展示模型**（F-2，框架无关、node 可测）。
  *
@@ -2877,7 +3164,7 @@ declare class ConfigManagerApi {
   /** 保存更新内容弹窗状态（局部更新：lastSeenVersion / dismissed）。 */
   saveReleaseNotesPrompt(patch: ReleaseNotesPromptPatch): Promise<ReleaseNotesPromptSaveResponse>;
   /** ExportPort.export：调用 Host 侧导出编排（core Exporter）。加密密码随请求体传输（仅内存）。
-   * 带 5 分钟超时（AbortController 在 common/http.ts）：宿主若卡死，客户端得到明确错误而不是永远停在进度条。 */
+   * 带 15 分钟超时（LONG_REQUEST_TIMEOUT_MS，AbortController 在 common/http.ts）：宿主若卡死，客户端得到明确错误而不是永远停在进度条。 */
   export(options: ExportOptions): Promise<ExportResponse>;
   /**
    * 把导出的 ZIP 下载到本机。
@@ -2903,7 +3190,7 @@ declare class ConfigManagerApi {
    */
   analyzeImport(zipPath: string, opts?: {
     decryptPassword?: string;
-  }): Promise<ImportAnalysis>;
+  }): Promise<ImportAnalysisPortResult>;
   /**
    * ImportPort.createImportPlan：用用户决策（冲突/路径映射/策略）生成最终计划（Dry Run 零写入）。
    * `opts.decryptPassword`（仅内存）：加密备份必须与 /analyze、/execute 传同一个密码，
@@ -3067,6 +3354,19 @@ declare class ConfigManagerApi {
    */
   cleanupDiskUsage(categories: Array<'tmp' | 'expired-exports'>): Promise<DiskUsageCleanupResult>;
   /**
+   * CoverageAuditPort.runCoverageAudit：跑一次覆盖面体检（`POST /coverage-audit`）。
+   *
+   * 与 `/disk-usage` 同属**只读**体检：宿主侧 `core/coverage-audit.ts` 的 `AuditFs` 没有写入口，
+   * 这份报告永远不会修改任何文件。分页参数进 body（`offset`/`limit`）—— 条目可能上万条，
+   * 首页只回摘要 + 前 `limit` 条（§3b/§3d）；续页由调用方带新 offset 再来一次，
+   * 视图模型（`src/ui/coverage-audit-view.ts`）只计算「该请求哪一段」，自己不发请求。
+   *
+   * 业务失败（体检跑不完 / 报告不合法）以 `{ ok: false, code }` 回传而不是抛异常：
+   * 那是「这次体检没得出可信结论」这一正常结果，界面要显示原因而不是错误横幅。
+   * 传输层失败（断网 / 非 2xx）仍走 `postJson` → `ConfigManagerApiError` → `toActionableError`。
+   */
+  runCoverageAudit(params?: CoverageAuditRequest): Promise<CoverageAuditResponse>;
+  /**
    * 只读检查 npm 上是否有新版本（GET /update-check）。
    *
    * `force=false`（缺省）命中宿主 10 分钟内的进程内缓存；`force=true` 绕过缓存重新探测
@@ -3142,7 +3442,32 @@ declare class ConfigManagerApi {
    *  返回分析 + 与当前配置的差异计划摘要（"装/导这个备份会动你什么"）。 */
   inspectBackup(zipPath: string): Promise<BackupInspectResult>;
 }
-interface SyncPushReport {
+/** 报告字段（定义只有这一份，引擎的两个返回类型 `extends` 它们）。 */
+interface PreservedRemoteSectionsField {
+  /**
+   * 本轮快照里**沿用远端副本**的分区：它们不在 `sections`（= 本轮真推）里，基线也没动。
+   * 读者要按「远端那份被保住了，但本机这轮没推它」理解 —— 不是失败，也不是已同步。
+   */
+  preservedRemoteSections?: SectionId[];
+}
+interface DroppedRemoteSectionsField {
+  /**
+   * 本轮快照**主动丢掉**的远端分区（远端最新快照有、本轮载荷没有、也不是被扣下/导不出造成的）：
+   * 唯一成因是 `opts.sections` 显式收窄。旧快照仍在远端历史里，但「最新」这一份不再包含它们。
+   */
+  droppedRemoteSections?: SectionId[];
+}
+interface PreservedFlagField {
+  /** 该行不是本轮推上去的：快照里放的是远端最新快照的原样副本（`count`/`sizeBytes` 如实为 0） */
+  preserved?: boolean;
+}
+/**
+ * 分区风险等级（驱动同步「自动应用 vs 待审」分流，原 sync/risk.ts 的 RiskTier）。
+ * low = 无冲突时自动应用；medium = 待审；high = 永不自动。
+ * 这是**产品决策**，因此与其它分区事实一样必须逐分区显式表态（t34 起并入 SectionMeta）。
+ */
+type SectionRiskTier = 'low' | 'medium' | 'high';
+interface SyncPushReport extends PreservedRemoteSectionsField, DroppedRemoteSectionsField {
   ok: boolean;
   snapshotId: string;
   /** 实际进入同步的 portable 分区 */
@@ -3172,10 +3497,15 @@ interface SyncPushReport {
    * 只是把基线指针**收养**到远端最新快照（`adoptedSnapshotId`），让下一轮判定有正确起点。
    * GUI / 报告必须显式区分它（「内容未变化，已跳过」），不能显示成「已推送 xx」。
    * issue #146：`all-conflicted` = 一个分区都没推（`ok:true` + `snapshotId:''`，远端与基线都没动），不是失败，但绝不能显示成「已推送」。
+   * issue #155：`all-unlanded` = 同一种「什么都没推」，但原因是**上一轮没完整落地**（本机状态已知不完整）
+   * 而不是「仍在等裁决」—— 两者必须分开报，否则用户会去找根本不存在的待裁决分区（`force` 也不解除这个）。
+   * issue #158：`unlanded-dropped` = 本轮**按设计被拒**（未落地分区在远端已有新版本、本轮沿不到那份明文，上传会抹掉它）；不是冲突、也不是通道故障，故单开一档，出口判据 → `unlandedGuardExempt`。
    */
-  skipped?: 'unchanged' | 'all-conflicted';
+  skipped?: 'unchanged' | 'all-conflicted' | 'all-unlanded' | 'unlanded-dropped';
   /** issue #140：`skipped='unchanged'` 时被收养的远端快照 id（= 本次报告里的 snapshotId） */
   adoptedSnapshotId?: string;
+  /** 结构化错误码（ADV-5）：`state-read-failed` = 读不到 sync-state.json；与 previewPush 同码同文案，绝不一边抛一边 ok */
+  errorCode?: string;
 }
 /** 差异报告中的单个变更项（PlanItem 摘要，不含敏感细节） */
 interface PullChange {
@@ -3193,18 +3523,29 @@ interface SyncPullReport {
    * 插件 Install 不算 —— 插件安装随同步自动采用（product requirement）。 */
   needsReview: boolean;
   message?: string;
+  /** ADV2-B-1：`state-read-failed` = 读不到 sync-state.json（结构化返回，零远端调用、零基线变化）。 */
+  errorCode?: string;
 }
 /** P0-②：push 前只读预览 ——「将推送什么」的单分区摘要（不写远端、不落盘）。 */
-interface SyncPushPreviewSection {
+interface SyncPushPreviewSection extends PreservedFlagField {
   /** 分区 id（将进入快照的 portable 分区） */
   section: SectionId;
   /** 分区内条目计数（adapter.export 的 counts 聚合；无计数时为 0） */
   count: number;
   /** 相对上次基线（sync-state）是否变化：true = 本次会更新该分区；false = 与基线一致 */
   changed: boolean;
+  /**
+   * 该分区本趟载荷的体积（字节；**可选**，缺省 = 未知，读取侧按「未知」处理而不是 0）。
+   *
+   * 口径：**预览的条目数与体积 = 附件白名单集合，不是全库** —— 与 push 实际上传的是同一份字节
+   * （白名单由 sessions 实际入包单元派生，见 `src/sync/companion-sections.ts` 的
+   * `attachmentWhitelist()`；计划 §4 D2/D4）。超阈值（附件单对象 > 100 MiB、总量 > 500 MiB）
+   * **只告警不阻断**，数值进预览文案，不改变推送是否发生。
+   */
+  sizeBytes?: number;
 }
 /** P0-②：push 前预览结果（零写入）。 */
-interface SyncPushPreview {
+interface SyncPushPreview extends DroppedRemoteSectionsField {
   ok: boolean;
   /** 将推送的分区清单（含计数与变化标记） */
   sections: SyncPushPreviewSection[];
@@ -3214,8 +3555,12 @@ interface SyncPushPreview {
   encrypted: boolean;
   /** 本次推送是否真的会带上凭据载荷（.credentials.yaml 可读且非空；issue #38） */
   credentialsIncluded: boolean;
-  /** issue #146：与 push 同口径的终态（全被冲突扣下 ⇒ 预览也是「什么都没得推」，不是错误） */
-  skipped?: 'all-conflicted';
+  /**
+   * issue #146：与 push 同口径的终态（全被冲突扣下 ⇒ 预览也是「什么都没得推」，不是错误）；
+   * issue #155：`all-unlanded` = 全被「上一轮没落地」扣下（与待裁决无关，`force` 不解除）；#158 `unlanded-dropped` = 未落地守卫本轮会拒绝（`force` / 隔离沿用轮不拦）。
+   */
+  skipped?: 'all-conflicted' | 'all-unlanded' | 'unlanded-dropped';
+  errorCode?: string;
   message?: string;
 }
 /**
@@ -3224,6 +3569,33 @@ interface SyncPushPreview {
  * 客户端 bundle 必须自包含，type-only 引用会被完全擦除，不会把宿主的 node:fs 带进浏览器产物）。
  */
 type SyncTransportType = SyncTransportType$1;
+/**
+ * 推送预览的**客户端视图**：`remoteSnapshotCount` 允许缺省。
+ *
+ * 引擎在「同步状态读不出」时返回结构化失败，并**故意**用
+ * `Reflect.deleteProperty(preview, 'remoteSnapshotCount')` 删掉这个键
+ * （`src/sync/push-skip.ts` 的 previewPush 失败分支）—— 那一刻它无法知道远端有几份快照。
+ * 宿主侧 `SyncPushPreview` 仍声明必填 `number`（引擎契约不动），所以诚实性只在消费端表达：
+ * `undefined` = **未知**，`0` = 确知为空（首次推送），正数 = 确知有几份。
+ * 缺键绝不能被读成 0 —— 否则「未知」又被渲染成「远端暂无快照：本次将创建首个同步基线」。
+ *
+ * 计划 §11.3 的沿用 / 窄化两个字段不在这里复制声明，而是随引擎 `extends` 原样带过来（口径只有一份）：
+ *  - `sections[i].preserved?: boolean`（`SyncPushPreviewSection extends PreservedFlagField`）：
+ *    该行不是本轮导出的字节，而是沿用远端最新快照的原样副本 ⇒ 无本轮体积、且不算本轮改动；
+ *  - `droppedRemoteSections?: SectionId[]`（`extends DroppedRemoteSectionsField`）：显式窄化把这些
+ *    分区挤出了本轮载荷 ⇒ 它们这次不会出现在远端**最新**快照里（历史快照仍在）。
+ */
+type SyncPushPreviewView = Omit<SyncPushPreview, 'remoteSnapshotCount' | 'sections'> & {
+  remoteSnapshotCount?: number;
+  sections: SyncPushPreviewSectionView[];
+};
+/**
+ * 预览分区行（镜像 `SyncPushPreview['sections'][number]`，计划 §11.3 的两个字段随引擎 `extends` 而来）：
+ *  - `preserved?: boolean`：这一行不是本轮导出的字节，而是**沿用远端最新快照的原样副本**
+ *    ⇒ 没有本轮体积可报，也不许被渲染成本轮改动（`changed` 恒 false）；
+ *  - 其余（`section` / `count` / `changed` / `sizeBytes`）与引擎逐字一致。
+ */
+type SyncPushPreviewSectionView = SyncPushPreview['sections'][number];
 /** GET /sync/status 响应：配置/凭据/上次同步的只读事实（无任何 secret 值） */
 interface SyncStatusResponse {
   ok: boolean;
@@ -3360,6 +3732,14 @@ interface SyncSelectionPayload {
   /** 响应/状态回填：密码是否已保存在本机凭据库（只回布尔，绝不回值） */
   encryptPasswordConfigured?: boolean;
   decryptPasswordConfigured?: boolean;
+  /**
+   * 响应回显（ADV-4，2026-11）：两个插件开关**实际落盘**的取值，与请求同名同义。
+   * `POST /sync/selection` 只接受 boolean，非 boolean 一律 400（`invalid-install-plugins` /
+   * `invalid-delete-plugins`）；缺字段按各自缺省（`installPlugins` 开、`deletePlugins` 关）。
+   * 旧宿主不返回本字段 → undefined（界面按同一套缺省渲染）。
+   */
+  installPlugins?: boolean;
+  deletePlugins?: boolean;
 }
 /** webdav 通道状态字段（无任何 secret 值；password 只报 passwordConfigured 布尔） */
 interface WebDavStatusResponse {
@@ -3407,6 +3787,16 @@ interface SyncSectionInfo {
   displayName: string;
   portability: 'portable' | 'deviceSpecific' | 'platformSpecific';
   defaultIncluded: boolean;
+  /**
+   * 风险等级（host 注册表派生）。可选：旧宿主不返回该字段 ⇒ undefined，
+   * 读取侧必须 `?? 'high'` 或先判存在，绝不按 low 处理。
+   */
+  riskTier?: SectionRiskTier;
+  /**
+   * 能否出现在「自动应用分区」候选面（host 判定：非 manual-only 且非 high）。
+   * 可选：旧宿主不返回 ⇒ undefined，读取侧用 `=== true` 收窄（缺字段 = 不候选）。
+   */
+  autoSyncEligible?: boolean;
 }
 /** push 请求体（token 可选：非空则 Host 先写入 DSH credentials 再使用）。
  *  扁平形状与 Host parseSyncBody 一致：git 携带 repoUrl/token；
@@ -3616,6 +4006,11 @@ interface ApplyItemsPayload {
    * `abort`/`skip`/`guide` 三态校验）。缺省（不传）由宿主按插件配置项 → abort 决定。
    */
   sessionFormatDisposition?: SessionFormatDisposition;
+  /**
+   * 任一项失败时是否整体回滚（需求 2；缺省 true = 旧宿主行为）。
+   * false ⇒ 分区级部分落地：干净落地的分区照常上行，`applied` 只含它们、其余进 `unlandedSections`。
+   */
+  rollbackOnError?: boolean;
 }
 /** 单条采纳决策。 */
 interface SyncItemAdoption {
@@ -3625,17 +4020,45 @@ interface SyncItemAdoption {
    *  与导入恢复向导一致：keepLocal=保留当前 / useRemote=使用导入；跳过 = adopt=false。 */
   resolution?: 'useRemote' | 'keepLocal';
 }
+/**
+ * `/sync/apply-items` 回传的「引擎跳过项」两形（ADV-3，2026-11）。
+ *
+ * - 旧宿主 = `string[]`（直接是 itemId）；
+ * - 新宿主 = 与 `/sync/apply-merge` 的 `SkippedApplyItem` 同形的对象数组。
+ *
+ * 现实是：`applyMergePlan` 已回对象数组，`applyItems` 仍是历史字符串形（宿主侧统一留作后续 ——
+ * `src/sync/sync-engine.ts` 正卡在体量棘轮上限）。客户端不赌形状，统一在
+ * `src/client/sync/apply-skipped.ts` 的 `normalizeApplySkipped()` 归一。
+ */
+type ApplySkippedWire = string | {
+  itemId: string;
+  /** 展示串（如 `'plugin'`）；客户端归一不使用（展示 key 不在提示行里） */
+  adapter?: string;
+  /** 真正所属分区 id（如 `'plugins'`）；可缺 —— 缺了客户端**不补默认值** */
+  sectionId?: string;
+};
 /** POST /sync/apply-items 响应。 */
 interface ApplyItemsResponse {
   ok: boolean;
   applied: string[];
-  skipped: string[];
+  /**
+   * 引擎本轮没写入的项（含 no-op）。两形兼容见 `ApplySkippedWire`；
+   * 旧宿主失败分支不回该字段 → 可选，缺省按「无跳过项」处理。
+   */
+  skipped?: ApplySkippedWire[];
   needsRestart: boolean;
   warnings: string[];
   /** 应用前快照 id（UI 一键回滚用） */
   restoreId: string;
   /** 任一失败是否整体回滚 */
   rolledBack: boolean;
+  /**
+   * 需求 2：`rollbackOnError:false` 且本轮**真的写了又失败** —— `applied` 只含干净落地的分区，其余在
+   * `unlandedSections` 里、本轮不推基线。缺省 undefined = 整体回滚语义（旧宿主 / 未关回滚）。
+   */
+  partial?: boolean;
+  /** 未落地分区（只有 partial 时出现；与 `applied` 互补） */
+  unlandedSections?: string[];
   failed: {
     itemId: string;
     message?: string;
@@ -3650,6 +4073,10 @@ interface ApplyItemsResponse {
     itemId: string;
     adapter: string;
     message?: string;
+    /** 失败类别（issue #154）：`'plugin-install'` / `'plugin-update'` / `'plugin-remove'`；缺省 = 适配器没给 */
+    category?: string;
+    /** 该项真正所属的分区 id（插件项恒为 `'plugins'`；`adapter` 只是展示字符串） */
+    sectionId?: string;
   }[];
   /**
    * 「整体回滚是否完整」（诚实性，2026-10）。`rolledBack=true` 只说「触发了整体回滚」，
@@ -3699,6 +4126,26 @@ interface MergePreviewConflict {
   remotePreview: string;
   ancestorPreview: string;
 }
+/**
+ * 伴随分区（内容寻址分区，当前只有附件）的对象计数 —— **可选前向字段**。
+ *
+ * 为什么不复用 `autoMerged`：那个数是「自动合并并入的变更点个数」，附件要报的是
+ * 「这次会往本机写几个对象」，两者口径不同，混用等于编数字。而且写进去的对象分成两路：
+ * 随所选会话带入的（`selected`）与并集从对端带进来、本机会话并不引用的（`union`）——
+ * 计划 D7 要求这两句分开报，且 `union` 为 0 时不出现。
+ *
+ * 每个字段缺省 = 未知：界面此时只说状态、不编数字（见 `merge-view.ts` 的 `companionCountsOf`）。
+ */
+interface MergePreviewCompanionCounts {
+  /** 随所选会话写入的对象数（本机会话白名单内的引用） */
+  selected: number;
+  /** 并集带入的对端对象数（不被本机会话引用） */
+  union: number;
+  /** 被剔除 / 未入包的对象数（可选；缺省时界面不报这一句） */
+  dropped?: number;
+  /** 载荷体积（字节，可选） */
+  sizeBytes?: number;
+}
 /** 单个分区的合并预览。 */
 interface MergePreviewSection {
   id: SectionId;
@@ -3707,6 +4154,8 @@ interface MergePreviewSection {
   autoMerged?: number;
   conflictCount: number;
   conflicts: MergePreviewConflict[];
+  /** 伴随分区的对象计数（宿主当前不回传 ⇒ 缺省；界面只说状态，不编数字） */
+  companionCounts?: MergePreviewCompanionCounts;
 }
 /** 预览摘要（可自动应用 / 待裁决 / 冲突条目 / 无变化）。 */
 interface MergePreviewSummary {
@@ -3752,7 +4201,17 @@ interface MergeApplyPayload extends MergePreviewPayload {
 interface MergeApplyResponse {
   ok: boolean;
   applied: string[];
-  skipped: string[];
+  /**
+   * 引擎跳过项（审计 AUD-D1-1）：宿主 `/sync/apply-merge` **整份透传** `ApplyReport`，
+   * 而 `ApplyReport.skipped` 是 `SkippedApplyItem[]`（对象）。此前这里声明成 `string[]`，
+   * 归一用只留字符串的筛选 ⇒ 对象被静默滤成空数组，「跳过 N 项」恒为 0。
+   * 形状与宿主 `SkippedApplyItem` 对齐：`itemId` + `adapter` 必有，`sectionId` 可缺（旧宿主/适配器没给）。
+   */
+  skipped?: {
+    itemId: string;
+    adapter: string;
+    sectionId?: string;
+  }[];
   needsRestart?: boolean;
   warnings: string[];
   /** 执行前快照 id（界面一键回滚用） */
@@ -3767,10 +4226,13 @@ interface MergeApplyResponse {
     itemId: string;
     message?: string;
   }[];
+  /** 未生效项（issue #154：带 category/sectionId，上层据此做分类汇总而不是「N 条同质告警」） */
   ineffective?: {
     itemId: string;
     adapter: string;
     message?: string;
+    category?: string;
+    sectionId?: string;
   }[];
   historyWriteError?: string;
 }
@@ -3794,6 +4256,15 @@ interface AutosyncStatusResponse {
   autoApplyTier?: AutosyncAutoApplyTier;
   /** 双侧都改时的策略（缺省 local：保留本机并推上去） */
   conflictPolicy?: AutosyncConflictPolicy;
+  /**
+   * 自动应用分区白名单：缺省 undefined = 仍按 `autoApplyTier` 的等级分流（旧行为）；
+   * `[]` = 一个都不自动应用（两者语义不同，别把空数组当缺省）。
+   */
+  autoApplySections?: SectionId[];
+  /** 自动应用失败是否整体回滚（缺省 true = 既有行为） */
+  rollbackOnError?: boolean;
+  /** 尚未落地到本机的分区（host 读 sync-state.json；读不到 = 空数组） */
+  unlandedSections?: SectionId[];
   lastRunAt?: string;
   lastCheckStatus?: 'upToDate' | AutosyncRunStatus;
   lastSyncAt?: string;
@@ -3814,6 +4285,27 @@ interface AutosyncStatusResponse {
   /** 连续失败后的下次允许后台重试时刻（ISO-8601 UTC） */
   lastRunNextRetryAt?: string;
 }
+/**
+ * POST /sync/autosync/run 响应：**这一轮的结论**（与宿主 runOnce 的返回值同形）。
+ *
+ * 客户端**自己声明**这份最小视图，绝不 import 宿主 `src/sync/autosync-scheduler.ts`：
+ * 那个模块拖着 node:fs / 子进程 / 定时器，一旦被浏览器 bundle 摸到就炸（跨端铁律）。
+ * 字段名与宿主 `AutosyncRunResult` 逐字对齐，只省掉界面用不到的诊断字段。
+ */
+interface AutosyncRunResult {
+  status: AutosyncRunStatus;
+  direction: 'pull' | 'push' | 'both' | 'none';
+  /** skipped 的结构化原因码：'disabled' = 通道未开启、'running' = 已有轮在跑，其余见字典 */
+  skipReason?: string;
+  pushedSnapshotId?: string;
+  pulledSnapshotId?: string;
+  /** 本轮同步历史条目 id（空串 = 没产生条目，例如 disabled 跳过） */
+  historyId: string;
+  /** 本轮结束后的连续失败计数（0 = 健康） */
+  consecutiveFailures: number;
+  /** 失败/部分失败的原因原文（宿主已脱敏） */
+  error?: string;
+}
 /** POST /sync/autosync 请求体（transport 指定目标通道；git/webdav 各自独立）。 */
 interface AutosyncUpdatePayload {
   /** 目标通道（git/webdav 各自独立的开关/间隔/状态；缺省 git） */
@@ -3827,6 +4319,10 @@ interface AutosyncUpdatePayload {
   remoteCheckMs?: number;
   /** 自动应用等级（缺省 medium） */
   autoApplyTier?: AutosyncAutoApplyTier;
+  /** 自动应用分区白名单（缺省省略 = 仍按 autoApplyTier 分流；`[]` = 一个都不自动） */
+  autoApplySections?: SectionId[];
+  /** 自动应用失败是否整体回滚（缺省 true） */
+  rollbackOnError?: boolean;
   /** 冲突策略（缺省 local） */
   conflictPolicy?: AutosyncConflictPolicy;
 }
@@ -3947,7 +4443,7 @@ declare class SyncApi {
   /** 读取同步状态（配置 / 凭据 / 上次同步时间 / 分区数 / 工作副本自检）。
    *
    * 两个与请求计时无关、只为调用场景服务的开关：
-   *  - `timeoutMs`：首页只拿它填一个指标段，等不起同步族默认的 5 分钟档；
+   *  - `timeoutMs`：首页只拿它填一个指标段，等不起同步族默认的 15 分钟档；
    *  - `workDirDetail`：只要「工作副本是否跟随地址」时传 false —— 宿主跳过 ahead / dirty /
    *    remoteSnapshots 那 5 条 git 子进程（Windows 每次约 80 ms，实测端点 730 ms → 170 ms）。
    *    同步页的 WorkDirCard 需要全量，保持缺省（true）。关掉时那三项由宿主如实回 null，
@@ -3992,8 +4488,13 @@ declare class SyncApi {
   exportPreview(only?: SectionId[]): Promise<ExportPreviewResponse>;
   /** 推送：导出 portable 分区 → 提交到私有 Git 仓库 → 更新 sync-state */
   push(payload: SyncPushPayload): Promise<SyncPushReport>;
-  /** P0-②：push 前只读预览（「将推送什么」，零写入远端）——body.preview=true 触发 */
-  pushPreview(payload: SyncPushPayload): Promise<SyncPushPreview>;
+  /**
+   * P0-②：push 前只读预览（「将推送什么」，零写入远端）——body.preview=true 触发。
+   *
+   * 返回 `SyncPushPreviewView`（不是 engine 的 `SyncPushPreview`）：远端状态读不出时引擎会删掉
+   * `remoteSnapshotCount`，缺键必须保成 `undefined`（= 未知），不能被当成 0。
+   */
+  pushPreview(payload: SyncPushPayload): Promise<SyncPushPreviewView>;
   /** 拉取差异预览：拉取远端最新快照 → 只读分析（绝不执行导入） */
   pull(payload: SyncPullPayload): Promise<SyncPullReport>;
   /**
@@ -4056,6 +4557,24 @@ declare class SyncApi {
   autosyncStatus(transport?: SyncTransportType): Promise<AutosyncStatusResponse>;
   /** 自动同步配置更新（POST /sync/autosync；payload.transport 指定目标通道）。 */
   autosyncUpdate(payload: AutosyncUpdatePayload): Promise<AutosyncStatusResponse>;
+  /**
+   * 立即运行一轮自动同步（POST /sync/autosync/run）：unlanded / 失败分区的重试入口。
+   *
+   * 与定时轮**同一份实现**（宿主 `scheduler.runOnce`），因此保留该通道的 `rollbackOnError`
+   * 语义 —— 关掉回滚后部分落地的分区，走这条路能把剩下的部分补齐，且不需要人工重走一遍
+   * 「合并 → 逐项确认」。手动一键同步（`runSyncSmart` → `applyItems`）也能关掉整体回滚（确认屏
+   * 的开关，缺省仍开），但它要人工确认、且只对那一份子计划生效；无人值守的补跑用这条。
+   *
+   * 超时 300 s 是刻意的：**服务端同步等待一整轮**（内部单轮上限 120 s，还会按 pendingTriggers
+   * 串行补跑 —— 一条请求可能等于 N 轮），所以上限必须高于单轮；套同步族的 8 s 快速失败档只会
+   * 得到一堆「超时但实际成功」的假失败。**超时只代表本次请求没等到回执**：宿主可能仍在写盘，
+   * 再点一次会得到 skipped/running —— 那是「还在跑」，不是「坏了」。
+   * **不改 SYNC_OPTS**：只读查询仍靠那份短档。
+   *
+   * `status: 'skipped'` 不是失败：`skipReason: 'disabled'` = 通道未开启、`'running'` = 已有轮在跑，
+   * 调用方按结论展示即可（宿主把这两种都当合法结论回 200）。
+   */
+  autosyncRun(transport?: SyncTransportType): Promise<AutosyncRunResult>;
   /** 保存同步分区选择（POST /sync/selection）：模式 + 勾选分区持久化到 Host。
    *  自动同步调度器与手动 push 共用此配置（刷新/重启后仍然生效）。 */
   saveSelection(payload: SyncSelectionPayload): Promise<SyncSelectionPayload>;
@@ -6375,9 +6894,10 @@ declare const zh$4: {
   readonly 'section.secrets': '密钥';
   readonly 'section.sessions': '历史会话';
   readonly 'section.self': '配置管理器设置';
-  readonly 'section.pluginData': '插件数据目录';
-  readonly 'section.pluginAssets': '插件大文件';
+  readonly 'section.pluginData': '插件数据';
+  readonly 'section.pluginAssets': '插件资产';
   readonly 'section.attachments': '会话附件';
+  readonly 'section.extras': '附加文件';
   readonly 'view.about': '关于';
   readonly 'about.snippet.environment': '### 环境 / Environment';
   readonly 'about.releaseNotes.rateLimited': 'GitHub API 速率限制（Rate limit exceeded），请稍后再试或直接在 GitHub 上查看。';
@@ -6530,8 +7050,6 @@ declare const zh$4: {
   readonly 'picker.summaryImport': '{sections} 个分区 · {units} 个条目';
   readonly 'picker.pluginRoot': '插件';
   readonly 'picker.pluginLeafPlugin': '插件清单条目';
-  readonly 'picker.pluginLeafConfig': '数据目录（配置）';
-  readonly 'picker.pluginLeafAssets': '大文件（壁纸 / 数据库）';
   readonly 'picker.pluginAreaUnread': '未读取';
   readonly 'picker.pluginAreaAbsent': '无内容';
   readonly 'picker.bucketPlugins': '插件分区的其他条目（补丁行 / pnpm-workspace.yaml）';
@@ -6558,6 +7076,11 @@ declare const zh$4: {
   readonly 'import.consult.unavailable': '暂时无法生成咨询报告（不影响继续导入）。';
   readonly 'import.picker.title': '选择要导入的内容';
   readonly 'import.picker.hint': '不勾选的条目不会被导入、也不会进快照；随时可以回到这一步修改。';
+  readonly 'export.needsConfirm.badge': '整棵目录 · {files} 个文件 / {size}';
+  readonly 'export.needsConfirm.title': '确认导出这一整棵目录';
+  readonly 'export.needsConfirm.message': '这一步会把整个顶层目录的内容全部写进备份包，不会逐文件询问。\n\n本次合计：{count} 个目录、{files} 个文件、约 {size}。\n\n{list}';
+  readonly 'export.needsConfirm.unitLine': '· {label}（{files} 个文件 / {size}）';
+  readonly 'export.needsConfirm.confirm': '确认导出';
   readonly 'import.stage.select': '选择';
   readonly 'import.stage.analyze': '分析';
   readonly 'import.stage.decide': '预览与决策';
@@ -6574,6 +7097,9 @@ declare const zh$4: {
   readonly 'import.compatibility.title': '兼容性';
   readonly 'import.compatibility.score': '兼容性评分：{score}';
   readonly 'import.compatibility.hint': '评分只看备份格式、DSH 版本方向、平台与包内缺失分区，不阻断导入；具体原因见下方逐条说明。';
+  readonly 'import.executableEntries.title': '备份包含可执行文件，本插件不会执行它';
+  readonly 'import.executableEntries.count': '（{count} 个）';
+  readonly 'import.executableEntries.unknownSection': '未归属分区';
   readonly 'import.preview.title': '导入预览';
   readonly 'import.preview.willChange': '将变更 {count} 项';
   readonly 'import.preview.unchanged': '已一致跳过 {count} 项';
@@ -6624,6 +7150,11 @@ declare const zh$4: {
   readonly 'import.conflicts.unresolved': '还有 {count} 项未决策';
   readonly 'import.conflicts.keepCurrentAll': '全部保留当前配置';
   readonly 'import.conflicts.useImportedAll': '全部使用备份配置';
+  readonly 'import.conflicts.group.danger': '包含可执行文件';
+  readonly 'import.conflicts.group.unknown': '其它分区';
+  readonly 'import.conflicts.group.keepCurrentAll': '本组全部保留当前配置';
+  readonly 'import.conflicts.group.useImportedAll': '本组全部使用备份配置';
+  readonly 'import.conflicts.group.pending': '{count} 项未决';
   readonly 'import.paths.title': '路径映射';
   readonly 'import.paths.hint': '备份中的绝对路径在目标机器可能不存在，请为每条路径指定新位置（留空将跳过该路径）。';
   readonly 'import.paths.root': '导入到（可选）';
@@ -6649,6 +7180,11 @@ declare const zh$4: {
   readonly 'import.paths.picker.denied': '没有读取这个目录的权限';
   readonly 'import.paths.picker.notAbsolute': '请填绝对路径（如 D:\\ 或 /）';
   readonly 'import.paths.picker.failed': '读取这个目录失败';
+  readonly 'import.extras.readOnly.title': '这些不会被写入';
+  readonly 'import.extras.readOnly.hint': '结构上不可写、或整文件即秘密：本次导入只把它们列出来，不提供写入开关。';
+  readonly 'import.extras.readOnly.unwritable': '结构上不可写';
+  readonly 'import.extras.readOnly.sensitive': '敏感文件，任何决议都不写';
+  readonly 'import.extras.danger.bootCritical': '启动关键';
   readonly 'home.schedule.title': '定时备份';
   readonly 'snapshots.status': '状态';
   readonly 'snapshots.delete': '删除';
@@ -6964,6 +7500,7 @@ declare const zh$4: {
   readonly 'import.compatibility.score.partial': '部分兼容';
   readonly 'import.compatibility.score.unsupported': '不支持';
   readonly 'import.compatibility.sectionsTitle': '备份包含的分区';
+  readonly 'import.compatibility.planning': '正在生成导入计划：宿主要把整包逐分区比对一遍，大备份可能要几分钟，期间页面会没有反应，请不要重复点击。';
   readonly 'nav.home': '首页';
   readonly 'nav.export': '导出';
   readonly 'nav.import': '导入';
@@ -7385,6 +7922,17 @@ declare const zh$3: {
   readonly 'syncflow.latestSnapshot': '最新快照';
   readonly 'syncflow.noSnapshots': '远端暂无快照';
   readonly 'syncflow.snapshotDevice': '由 {device} 推送';
+  readonly 'syncflow.stage.decide': '逐项确认';
+  readonly 'syncflow.stage.consult': '迁移前检查';
+  readonly 'syncflow.stage.confirm': '确认';
+  readonly 'syncflow.stage.execute': '执行';
+  readonly 'syncflow.stage.result': '完成';
+  readonly 'syncflow.stepper.label': '第 {current}/{total} 步：{label}';
+  readonly 'syncflow.consultTitle': '迁移前检查';
+  readonly 'syncflow.consultHint': '只读体检：不影响本次合并，仅供参考';
+  readonly 'syncflow.consultUnavailable': '迁移前检查暂不可用（可继续合并）';
+  readonly 'syncflow.rollbackOnError': '任一项失败时整体回滚';
+  readonly 'syncflow.rollbackOnErrorHint': '关掉后，已成功写入的分区会保留，失败项见结果里的明细';
   readonly 'syncflow.confirmImport': '确认导入';
   readonly 'syncflow.cancel': '取消';
   readonly 'syncflow.adoptRemote': '采用远端';
@@ -7418,11 +7966,14 @@ declare const zh$3: {
   readonly 'syncflow.pushConfirm': '确认推送';
   readonly 'syncflow.pushForce': '内容未变化也新建快照（强制推送）';
   readonly 'syncflow.pushFirstBaseline': '远端暂无快照：本次将创建首个同步基线';
+  readonly 'syncflow.pushRemoteCountUnknown': '远端快照数未知';
   readonly 'syncflow.remoteEmptyGuide': '远端还没有任何快照：这是首次同步，先点「推送到远端」把本机配置推上去（推送会创建第一个快照），之后才能拉取。';
   readonly 'mode.title': '同步分区';
   readonly 'mode.selectedCount': '已勾选 {n} / {total}';
   readonly 'mode.deletePlugins': '跟随远端删除插件';
   readonly 'mode.deletePluginsHint': '远端快照里已经没有、本机也没改过的插件会被卸载（判断依据是共同祖先里还有它 —— 那只可能是别处删掉了）。卸载只发生在插件分区真正被应用的那一轮；失败逐项提示、其余同步照常完成。desktop 保留档案与宿主自己不会被删。';
+  readonly 'mode.installPlugins': '恢复时安装/升级插件';
+  readonly 'mode.installPluginsHint': '开着 = 应用远端配置时按导入计划尽力安装缺失插件、升级版本不符的插件（失败逐项提示，其余同步照常完成）。关掉后只写配置、不装插件：插件分区照常恢复，但插件环境需要你之后自己装。';
   readonly 'mode.atLeastOne': '请至少勾选一个同步分区';
   readonly 'mode.sectionPortable': '可移植 · 默认同步';
   readonly 'mode.sectionRecommended': '推荐';
@@ -7503,6 +8054,31 @@ declare const zh$3: {
   readonly 'autosync.skipReasonConflictCount': '{reason}（远端另有 {n} 个分区待确认，可在同步页手动处理）';
   readonly 'autosync.pendingMerge': '待裁决 {n} 个分区（自 {time}）';
   readonly 'autosync.lastMessage': '本轮消息';
+  readonly 'autosync.autoApplyScope': '自动应用分区';
+  readonly 'autosync.autoApplyScopeHint': '白名单一旦设置即权威：只自动应用这里勾中、且已在「同步内容」里放行的分区。一个都不勾 = 远端改动一律停下等你手动合并；凭据、插件数据、sessions 等分区永远不会出现在这里。';
+  readonly 'autosync.autoApplySummary': '{n} / {total} 个分区';
+  readonly 'autosync.autoApplyPickerTitle': '自动应用分区';
+  readonly 'autosync.autoApplySelectAll': '全选';
+  readonly 'autosync.autoApplySelectNone': '全不选';
+  readonly 'autosync.autoApplyDone': '完成';
+  readonly 'autosync.autoApplyCancel': '取消';
+  readonly 'autosync.autoApplyRiskLow': '低风险';
+  readonly 'autosync.autoApplyRiskMedium': '中风险';
+  readonly 'autosync.autoApplyDisabledHint': '先在「同步内容」勾选该分区';
+  readonly 'autosync.autoApplyStaleNote': '已选，但当前不会生效（未在「同步内容」中启用）';
+  readonly 'autosync.autoApplyEmpty': '没有可自动应用的分区：先在「同步内容」里勾选分区。';
+  readonly 'autosync.autoApplyHiddenPicked': '白名单里还有 {n} 个分区当前不会自动应用（宿主未提供风险等级、该分区不允许自动，或它已不在本机分区清单）：{sections}';
+  readonly 'autosync.autoApplyNoRiskTier': '当前宿主未提供分区风险等级，无法逐分区选择；升级宿主后可用。';
+  readonly 'autosync.rollbackOnError': '失败时整体回滚';
+  readonly 'autosync.rollbackOnErrorHint': '开启：本轮任何写入失败都整体回滚，一个分区都不落地。关闭：失败分区整块记为未落地（不推进基线、绝不上行），其余分区正常落地并上行，下次同步再试失败分区。仅对自动同步生效；手动「一键同步」始终整体回滚。';
+  readonly 'channel.unlanded': '本机有 {n} 个分区未落地 · {action}';
+  readonly 'channel.unlandedOpen': '查看';
+  readonly 'channel.unlandedClose': '收起';
+  readonly 'channel.unlandedDetail': '未落地分区：{sections}。这些分区的写入未能全部确认（已写入的部分留在本机，但本机不会上推这个分区）；下次同步会重试。';
+  readonly 'channel.unlandedRetry': '立即同步一次';
+  readonly 'channel.unlandedReason': '本轮原因：{reason}';
+  readonly 'toast.autosyncRunFailed': '自动同步失败';
+  readonly 'toast.autosyncRunUnavailable': '自动同步不可用：宿主未装配调度器（重启 DSH 或升级后再试）';
   readonly 'history.title': '同步历史';
   readonly 'history.refresh': '刷新';
   readonly 'history.empty': '尚无同步历史';
@@ -7531,6 +8107,11 @@ declare const zh$3: {
   readonly 'history.autosyncReasonWarning': '部分内容未落地（详情见本轮告警）';
   readonly 'history.autosyncReasonUnchanged': '远端无新快照，无需合并';
   readonly 'history.autosyncReasonAllConflicted': '有分区仍在等冲突裁决，本轮未上传（裁决后会照常推送）';
+  readonly 'history.autosyncReasonAllUnlanded': '上一轮这些分区没落地，本机状态不完整，本轮未上传（重新合并至干净落地后恢复推送）';
+  readonly 'history.autosyncReasonUnlanded': '本轮有分区没落地：已扣下未上传，下次同步重试这些分区';
+  readonly 'history.autosyncReasonUnlandedDropped': '本轮未推送：未落地分区在远端已有新版本，上传会抹掉远端那份（未改动远端与基线；重新合并至干净落地后再推）';
+  readonly 'history.autosyncReasonDisabled': '自动同步未开启';
+  readonly 'history.autosyncReasonRunning': '上一轮还在跑，稍后重试';
   readonly 'history.autosyncConflicted': '跳过冲突分区：{sections}';
   readonly 'history.autosyncApplied': '应用分区：{sections}';
   readonly 'history.autosyncError': '错误：{error}';
@@ -7559,6 +8140,8 @@ declare const zh$3: {
   readonly 'toast.pushDone': '推送完成';
   readonly 'toast.pushSkipped': '内容未变化，已跳过';
   readonly 'toast.pushAllConflicted': '未推送任何分区：还有分区待冲突裁决';
+  readonly 'toast.pushAllUnlanded': '未推送任何分区：上一轮这些分区没落地';
+  readonly 'toast.pushUnlandedDropped': '未推送：未落地分区在远端已有新版本，上传会抹掉远端那份';
   readonly 'toast.syncStartFailed': '从远端合并失败';
   readonly 'toast.autosyncUpdateFailed': '自动同步设置更新失败';
   readonly 'toast.autosyncUpdated': '自动同步设置已更新';
@@ -7575,9 +8158,15 @@ declare const zh$3: {
   readonly 'common.loading': '加载中…';
   readonly 'common.infoHint': '查看说明';
   readonly 'common.cancel': '取消';
+  readonly 'common.back': '上一步';
+  readonly 'common.next': '下一步';
   readonly 'syncflow.importPartialToast': '部分成功：{n} 项未生效，请查看结果明细';
   readonly 'syncflow.importPartial': '部分成功：{n} 项未生效（其余已写入，未整体回滚）';
   readonly 'syncflow.ineffectiveItems': '未生效项';
+  readonly 'syncflow.importFailedItems': '失败项';
+  readonly 'syncflow.importKeptLanded': '已保留 {ok} 个已写入分区：{n} 项未落地（见下方失败项与未生效项）';
+  readonly 'syncflow.applySkipped': '{n} 项未写入';
+  readonly 'syncflow.applySkippedPlugins': '{n} 项未写入（其中 {m} 个插件未安装）';
   readonly 'syncflow.compat.excellent': '兼容性：优秀';
   readonly 'syncflow.compat.good': '兼容性：良好（备份来自更旧的 DSH）';
   readonly 'syncflow.compat.partial': '兼容性：部分兼容（跨平台 / 分区缺失 / 版本超前，需人工确认）';
@@ -7661,6 +8250,14 @@ declare const zh$3: {
   readonly 'merge.reason.section': '整个分区冲突';
   readonly 'merge.conflictCount': '{n} 处冲突';
   readonly 'merge.autoMergedCount': '已自动并入 {n} 处改动';
+  readonly 'merge.companion.write': '随所选会话一起写入';
+  readonly 'merge.companion.writeSelected': '随所选会话写入 {n} 个';
+  readonly 'merge.companion.writeUnion': '并集带入对端 {m} 个（不被本机会话引用）';
+  readonly 'merge.companion.writeDropped': '本机剔除 {d} 个';
+  readonly 'merge.companion.writeSize': '体积 {size}';
+  readonly 'merge.companion.idle': '本轮无需写入';
+  readonly 'merge.companion.absent': '本轮未参与';
+  readonly 'merge.companion.pending': '附件待裁决';
   readonly 'merge.col.local': '本地';
   readonly 'merge.col.remote': '远端';
   readonly 'merge.col.ancestor': '基准';
@@ -7707,6 +8304,9 @@ declare const zh$3: {
   readonly 'mode.securityHint': '这一段管两件事：加密备份把同步快照上密码，导出密钥把本机真实凭据一起放进加密快照。两者都需要加密开启；密码与凭据都存本机凭据库，不进同步文件、日志或备份。';
   readonly 'mode.passwordHint': '两个框填一致才会保存；失焦即落库，之后留空表示沿用已保存的密码。取消勾选「加密备份」会删掉已存密码。';
   readonly 'mode.pluginsGroupHint': '这一段的设置只作用于「插件」分区：远端已删、本机没改过的插件会被卸载，失败逐项提示、其余同步照常完成。';
+  readonly 'syncflow.pushPreserved': '沿用远端';
+  readonly 'syncflow.pushDroppedRemote': '这些分区这次不会出现在远端最新快照里：{sections}。历史快照仍然保留它们；要把它们继续带在新快照里，请重新勾选后再推送。';
+  readonly 'syncflow.listSeparator': '、';
 };
 /** 字典键联合（注册处 compile-time 校验） */
 type SyncKey = keyof typeof zh$3;

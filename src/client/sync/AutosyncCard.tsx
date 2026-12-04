@@ -12,16 +12,18 @@
 import { useEffect, useId, useMemo, useState } from 'react'
 import type { TranslateNS } from '../client-types.ts'
 import type { UiT } from '../../ui/i18n.ts'
-import { Badge, Switch } from '../common/ui.tsx'
+import { Badge, Button, Switch } from '../common/ui.tsx'
 import { Select } from '../common/Select.tsx'
 import {
   autosyncEffectiveOptions, autosyncFailureMessage, autosyncLastCheckText, autosyncSkipDetail,
-  autosyncStatusText, computeAutosyncCountdown, effectiveAutosyncCycleMs, encryptAutosyncNoticeKey, formatIntervalDuration,
+  autoApplyScopeSummary, autosyncStatusText, computeAutosyncCountdown, effectiveAutosyncCycleMs,
+  encryptAutosyncNoticeKey, formatIntervalDuration,
 } from './sync-view.ts'
 // 展示文本渲染前统一脱敏（与 ErrorBanner/ReportView 同规矩）
 import { redact } from '../../security/redaction.ts'
 import type { AutosyncAutoApplyTier, AutosyncConflictPolicy, AutosyncInterval } from './sync-api.ts'
-import type { ChannelSyncState } from './sync-view.ts'
+import type { ChannelSyncState, SyncSectionOption } from './sync-view.ts'
+import type { SectionId } from '../../schema/types.ts'
 import { autosyncIntervalKey } from '../../ui/sync-settings-view.ts'
 import type { SyncAutosyncIntervalKey } from '../../ui/sync-settings-view.ts'
 import css from '../config-manager.module.css'
@@ -76,8 +78,8 @@ function formatPendingSince(since: string): string {
 
 /* ------------------------------------------- 拆分出的 render 段（t42，同文件内子组件） */
 
-/** 自动同步设置（当前通道）：段头（标题 + 总开关）+ 四行策略 + 状态徽章（文案/倒计时在卡内派生）。 */
-export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, onToggleAutosync, onUpdateInterval, onUpdateOptions }: {
+/** 自动同步设置（当前通道）：段头（标题 + 总开关）+ 五行策略 + 状态徽章（文案/倒计时在卡内派生）。 */
+export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, autoApplyOptions, selectedSyncSections, onOpenAutoApply, onToggleAutosync, onUpdateInterval, onUpdateOptions }: {
   t: TranslateNS<'config-manager-sync'>
   uiT: UiT
   settings: Pick<ChannelSyncState, 'autosync' | 'autosyncEnabled' | 'autosyncInterval'> & { encrypt?: boolean }
@@ -88,13 +90,25 @@ export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, onToggleAut
    * 待裁决消失），文案给出分区数与开始时间，具体裁决在同步页一键同步里完成。
    */
   pendingMerge?: { sections: string[]; since: string }
+  /**
+   * 「自动应用分区」的候选面（= 全部分区；过滤规则在 autoApplyOptionState 里，不在这里）。
+   * 这一行原来的「按风险等级两档」下拉已废除（2026-11-28）：两档说不清「到底哪些分区会
+   * 被自动应用」，白名单才是能逐条核对的答案。
+   */
+  autoApplyOptions: readonly SyncSectionOption[]
+  /** 「同步内容」已放行的分区 —— 摘要的 N 只在这些行里数（未放行的分区即便在名单里也不生效） */
+  selectedSyncSections: readonly SectionId[]
+  /** 打开选择器（picker 是设置弹窗的同层视图，由壳层切换） */
+  onOpenAutoApply: () => void
   onToggleAutosync: (enabled: boolean) => void
   onUpdateInterval: (interval: AutosyncInterval) => void
-  /** 真·自动同步的三个策略项（realtime / 自动应用等级 / 冲突策略）；只传要改的字段 */
-  onUpdateOptions: (patch: { realtime?: boolean; autoApplyTier?: AutosyncAutoApplyTier; conflictPolicy?: AutosyncConflictPolicy }) => void
+  /** 真·自动同步的策略项（realtime / 自动应用白名单 / 冲突策略 / 失败回滚）；只传要改的字段 */
+  onUpdateOptions: (patch: { realtime?: boolean; autoApplyTier?: AutosyncAutoApplyTier; conflictPolicy?: AutosyncConflictPolicy; autoApplySections?: SectionId[]; rollbackOnError?: boolean }) => void
 }) {
-  // 三件套读自宿主状态（缺省值经 autosyncEffectiveOptions 复用跨端唯一常量 DEFAULT_AUTOSYNC_*）
-  const { realtime, autoApplyTier, conflictPolicy } = autosyncEffectiveOptions(settings.autosync)
+  // 策略项读自宿主状态（缺省值经 autosyncEffectiveOptions 复用跨端唯一常量 DEFAULT_AUTOSYNC_*）。
+  // `autoApplyTier` 界面已没有下拉（白名单接管），但它**仍要在摘要里参与判断**：白名单没设置时
+  // 宿主按这个阈值分流，tier='low' 的存量配置不能显示成「全都能自动」（见 autoApplyEffectiveIds）。
+  const { autoApplyTier, autoApplySections, realtime, conflictPolicy, rollbackOnError } = autosyncEffectiveOptions(settings.autosync)
   const autosyncText = settings.autosync !== null ? autosyncStatusText(settings.autosync, uiT) : t('autosync.statusNever')
   const lastCheckText = settings.autosync !== null ? autosyncLastCheckText(settings.autosync, uiT) : null
   /** 距下次自动同步剩余 ms（null = 从未运行；0 = 已到期）—— elapsedMs 先经本地推进，见 hook 注释 */
@@ -116,6 +130,7 @@ export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, onToggleAut
   /** 开关的 id：段头右侧的开关没有可点文字，靠 aria-label 命名；行内的开关由 htmlFor 绑标签 */
   const enableId = useId()
   const realtimeId = useId()
+  const rollbackId = useId()
   return (
     /* 段（.settingsGroup）而不是卡：本段所在的弹窗已经是卡，卡里再套一张浮起来的卡会多出
        一圈边界（同 .syncSubBlock 当年的理由）；段与段之间靠 .settingsPage 的 14 间距 */
@@ -164,21 +179,9 @@ export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, onToggleAut
               这一行里存在的是一段纯文字（2026-11-14 用户要求移除全部 ⓘ 后不再有按钮），
               用 <span> 就不会把指针在标签区域的点击转发给右侧控件。控件的无障碍名
               不靠标签：Select 自带 ariaLabel、Switch 自带 label。 */}
-          <div className={css.settingsRow}>
-            <span className={css.settingsRowMain}>
-              <span className={css.settingsRowLabel} title={t('autosync.intervalHint')}>{t('autosync.interval')}</span>
-            </span>
-            <span className={css.settingsRowControl}>
-              <Select
-                className={css.settingsSelect}
-                value={settings.autosyncInterval}
-                disabled={busy}
-                ariaLabel={t('autosync.interval')}
-                onChange={(next) => { onUpdateInterval(next as AutosyncInterval) }}
-                options={AUTOSYNC_INTERVAL_OPTIONS.map((iv) => ({ value: iv, label: intervalLabel(iv, t) }))}
-              />
-            </span>
-          </div>
+          {/* 2026-11-28 用户要求「同类控件放到一起」：本段五行按控件类型分块 ——
+              开关（即时同步 / 失败回滚）→ 下拉（间隔 / 冲突策略）→ 按钮（自动应用分区）。
+              段序不变、段头不挂控件以外的内容：分的只是控件类型，不是功能语义。 */}
           <div className={css.settingsRow}>
             <span className={css.settingsRowMain}>
               <label className={css.settingsRowLabel} htmlFor={realtimeId} title={t('autosync.realtimeHint')}>{t('autosync.realtime')}</label>
@@ -195,19 +198,32 @@ export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, onToggleAut
           </div>
           <div className={css.settingsRow}>
             <span className={css.settingsRowMain}>
-              <span className={css.settingsRowLabel} title={t('autosync.autoApplyTierHint')}>{t('autosync.autoApplyTier')}</span>
+              <label className={css.settingsRowLabel} htmlFor={rollbackId} title={t('autosync.rollbackOnErrorHint')}>{t('autosync.rollbackOnError')}</label>
+            </span>
+            <span className={css.settingsRowControl}>
+              <Switch
+                id={rollbackId}
+                checked={rollbackOnError}
+                disabled={busy}
+                label={t('autosync.rollbackOnError')}
+                onChange={(next) => { onUpdateOptions({ rollbackOnError: next }) }}
+              />
+            </span>
+          </div>
+          {/* AC2-3 的边界（手动「一键同步」始终整体回滚）挂在上面那个开关标签的 `title` 里：
+              常驻说明文字不占版面，悬停仍可读到（DESIGN.md §7：说明只有 title 与「此刻必须看到」两种承载体）。 */}
+          <div className={css.settingsRow}>
+            <span className={css.settingsRowMain}>
+              <span className={css.settingsRowLabel} title={t('autosync.intervalHint')}>{t('autosync.interval')}</span>
             </span>
             <span className={css.settingsRowControl}>
               <Select
                 className={css.settingsSelect}
-                value={autoApplyTier}
+                value={settings.autosyncInterval}
                 disabled={busy}
-                ariaLabel={t('autosync.autoApplyTier')}
-                onChange={(next) => { onUpdateOptions({ autoApplyTier: next as AutosyncAutoApplyTier }) }}
-                options={[
-                  { value: 'low', label: t('autosync.tierLow') },
-                  { value: 'medium', label: t('autosync.tierMedium') },
-                ]}
+                ariaLabel={t('autosync.interval')}
+                onChange={(next) => { onUpdateInterval(next as AutosyncInterval) }}
+                options={AUTOSYNC_INTERVAL_OPTIONS.map((iv) => ({ value: iv, label: intervalLabel(iv, t) }))}
               />
             </span>
           </div>
@@ -227,6 +243,18 @@ export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, onToggleAut
                   { value: 'ask', label: t('autosync.conflictAsk') },
                 ]}
               />
+            </span>
+          </div>
+          <div className={css.settingsRow}>
+            <span className={css.settingsRowMain}>
+              <span className={css.settingsRowLabel} title={t('autosync.autoApplyScopeHint')}>{t('autosync.autoApplyScope')}</span>
+            </span>
+            <span className={css.settingsRowControl}>
+              {/* 只读摘要 + 按钮（2026-11-28）：原来这里是「低风险 / 中风险」两档下拉，说不出
+                  「到底哪些分区会自己被应用」。摘要给出「N / M 个分区」，点开逐条勾选。 */}
+              <Button size="sm" disabled={busy} onClick={onOpenAutoApply}>
+                {autoApplyScopeSummary(autoApplyOptions, selectedSyncSections, autoApplySections, autoApplyTier, t)}
+              </Button>
             </span>
           </div>
           <div className={css.statRow}>

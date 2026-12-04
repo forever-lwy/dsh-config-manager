@@ -158,6 +158,25 @@ export declare class ImportWizard {
     constructor(opts: ImportWizardOptions);
     /** 当前状态快照（React 绑定 / 测试断言用） */
     snapshot(): WizardSnapshot;
+    /**
+     * 用外部快照**补齐**内存态（刷新恢复 / 陈旧实例自愈）。
+     *
+     * 为什么需要：向导实例是内存对象，而界面显示的一切都来自 run-store 的持久化切片。
+     * 两者一旦不同步，页面就会自相矛盾 —— 明明列着「12 个分区 · 1224 个条目」，
+     * 点「确认导入」却撞上「尚未完成分析，请先选择备份文件」。真机触发过的三条分裂路径：
+     *   ① 刷新恢复的 hydrate 时序（UI 先渲染、实例后建）；
+     *   ② 宿主 run 丢失时 `reset()` 清空内存态，但 store 里仍有旧的 plan；
+     *   ③ 换包期间（reset 已执行、analyze 还在跑）store 尚未 mirror。
+     * 动作入口先 `adopt()` 一次，语义就是「用户看到的就是能执行的」。
+     *
+     * 只补空缺，绝不覆盖已有值：内存态永远优先 —— 新一次 analyze/plan 刚写进去的
+     * 结果不能被一份更旧的持久化快照盖回去。
+     */
+    adopt(snapshot: {
+        zipPath?: string | null;
+        analysis?: ImportAnalysis | null;
+        plan?: ImportPlan | null;
+    }): void;
     get currentStep(): ImportStep;
     /**
      * 解析「当前应传给 analyze/plan/execute 的 ZIP 路径」：

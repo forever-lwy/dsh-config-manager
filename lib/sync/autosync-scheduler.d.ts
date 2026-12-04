@@ -86,7 +86,7 @@ export declare function resolveConflictPushPolicy(args: {
 export interface AutosyncRunOptions {
     /** true = 启动触发轮次（支持先下行合并，再在无越权冲突策略保护下推送离线本地改动）。 */
     startup?: boolean;
-    /** 触发来源：interval / remote-poll / local-change / manual / startup / enable-toggle。 */
+    /** 触发来源：interval / remote-poll / local-change / manual / startup / enable-toggle / unlanded-retry。 */
     reason?: string;
 }
 /** watcher 工厂入参（缺省实现 = 真实 SyncWatcher；测试注入内存实现）。 */
@@ -179,6 +179,12 @@ export interface AutoSyncSchedulerOptions {
      * 读失败 → 空数组（判定退回「只看本轮冲突」的老口径），绝不因为读不到状态就 force。
      */
     readPendingMerge?: () => Promise<readonly SectionId[]>;
+    /**
+     * 读磁盘上「上一轮没完整落地」的分区（issue #155）。缺省读 `<syncDir>/sync-state.json` 的
+     * `unlandedSections`（与引擎 stateDir 同源）；测试注入内存实现，免碰真实文件。
+     * 读失败 → 空数组（本轮结论仍由 applyReport.ineffective 给出），绝不因为读不到就当成「全都落地了」再宣称成功。
+     */
+    readUnlandedSections?: () => Promise<readonly SectionId[]>;
 }
 export declare class AutoSyncScheduler {
     private readonly syncDir;
@@ -224,6 +230,10 @@ export declare class AutoSyncScheduler {
     private readonly minTriggerGapMs;
     private readonly lockRetryBaseMs;
     private readonly readPendingMerge;
+    /** issue #155：未落地相关的用户可见说明要走目录（引擎侧文案键同名）；缺省直接回 key。 */
+    private readonly msg;
+    /** issue #155：磁盘上未落地的分区（与 readPendingMerge 同源、同样可注入） */
+    private readonly readUnlandedSections;
     /** J 项：内存中缓存各通道的退避截止时间，供 trigger() 同步过滤后台轮询 */
     private readonly nextRetryAtMs;
     /** J 项：因短暂环境锁阻塞（mutation-locked）而未落定的脏通道，待定时重试或下轮轮询补扫 */
@@ -249,6 +259,15 @@ export declare class AutoSyncScheduler {
      * SYN-05：额外允许 forced（本轮 ask 是被强制的）。该字段不在 sync-history.ts 的
      * AutosyncHistoryEntry 里（那是另一个模块的公开契约，本轮不扩），但读写两侧都按普通对象
      * 原样透传（readSyncHistory 逐条 cast），所以运行时可稳定往返；界面按「字段有无」渲染。
+     */
+    /**
+     * 写一条自动同步历史。
+     *
+     * 去重（`repeatHistorySignature` 命中）时**只刷新「上次运行」、不追加历史**，因此
+     * `entry.failureCountAtRun` 的语义是「**首次观察到该结论时**的连续失败计数」——
+     * 同一结论连续出现时台账里的数字停在首轮，而 `lastRun.consecutiveFailures` 会继续涨，
+     * 于是界面可能显示「历史：失败 1 次 / 状态：连续失败 2 次」。这是有意的：历史记的是
+     * 这一条结论何时第一次成立，不是每轮都复写一遍（审计 FS-3：语义注释，不改行为）。
      */
     private appendHistory;
     /**

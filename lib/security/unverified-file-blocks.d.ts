@@ -1,4 +1,3 @@
-import type { ChecksumVerifyResult } from '../utils/hashing.ts';
 import type { MsgFunc } from '../core/msg-types.ts';
 /**
  * 本模块需要的计划项字段（结构子集）。刻意不 import `core/types.ts` 的 `PlanItem`：
@@ -46,28 +45,3 @@ export declare function scanUnverifiedEntries(names: readonly string[], table: R
  * @returns 被阻断的归档条目名（按计划项顺序，供调用方汇总一条提示）
  */
 export declare function applyUnverifiedFileBlocks(unverified: readonly string[], items: UnverifiedBlockableItem[], fileSections: ReadonlySet<string>, exemptSections: readonly string[], text: MsgFunc): string[];
-/** ZIP 归档读取子集（结构子集：`ZipArchive` 可赋值）；本模块不 import core 的 ZIP 解析。 */
-export interface IntegrityArchive {
-    has(name: string): boolean;
-    names(): string[];
-    readEntryText(name: string): string;
-    readEntryAsync(name: string): Promise<Uint8Array>;
-}
-export interface ArchiveIntegrityScan {
-    checksums: ChecksumVerifyResult;
-    /** 表外条目（反向覆盖）；校验表缺失/为空时 = 文件分区前缀下的全部条目（见 scanUnverifiedEntries） */
-    unverified: string[];
-    /** 要挂进 zipWarnings 的文案（目前只有「校验表缺失」；反向覆盖文案由 analyzeImport 统一发一条） */
-    warnings: string[];
-    /** 完整性不符时的错误文案；undefined = 通过（调用方自己 throw，文案由注入的 msg 决定） */
-    failure?: string;
-}
-/**
- * 归档完整性扫描：正向（表内每条必须存在且 SHA-256 一致）+ 反向（ZIP 有、表里没登记）。
- *
- * 正向用 `utils/hashing.ts` 的 `verifyChecksums` —— 与 `import-planning.ts` 里的同名判据逐字等价，
- * 是同一份语义的规范实现，此处不再复制第二遍。
- * 判定却必须与导入阻断共用（`scanUnverifiedEntries` / `unverifiedEntries`），否则「告警说的表外条目」
- * 与「真正被拦下的条目」会分叉。
- */
-export declare function scanArchiveIntegrity(archive: IntegrityArchive, text: MsgFunc): Promise<ArchiveIntegrityScan>;

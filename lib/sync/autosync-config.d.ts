@@ -1,4 +1,5 @@
 import type { SyncTransportType } from './sync-config.ts';
+import type { SectionId } from '../schema/types.ts';
 import { DEFAULT_AUTOSYNC_AUTO_APPLY_TIER, DEFAULT_AUTOSYNC_CONFLICT_POLICY, DEFAULT_AUTOSYNC_REALTIME, DEFAULT_AUTOSYNC_REMOTE_CHECK_MS, MIN_AUTOSYNC_REMOTE_CHECK_MS, MAX_AUTOSYNC_REMOTE_CHECK_MS, clampRemoteCheckMs, type AutosyncAutoApplyTier, type AutosyncConflictPolicy } from '../utils/shared-constants.ts';
 export { DEFAULT_AUTOSYNC_AUTO_APPLY_TIER, DEFAULT_AUTOSYNC_CONFLICT_POLICY, DEFAULT_AUTOSYNC_REALTIME, DEFAULT_AUTOSYNC_REMOTE_CHECK_MS, MIN_AUTOSYNC_REMOTE_CHECK_MS, MAX_AUTOSYNC_REMOTE_CHECK_MS, clampRemoteCheckMs, type AutosyncAutoApplyTier, type AutosyncConflictPolicy, };
 export declare const AUTOSYNC_CONFIG_FILE = "sync-autosync.json";
@@ -33,6 +34,23 @@ export interface AutosyncConfig {
     remoteCheckMs?: number;
     /** 自动应用的最高风险等级（缺省 medium） */
     autoApplyTier?: AutosyncAutoApplyTier;
+    /**
+     * 自动应用分区白名单（逐条点名；**缺省 undefined = 沿用 `autoApplyTier` 的等级分流，
+     * 旧行为逐字不变**）。
+     *
+     * - `undefined`：不看名单，按 `autoApplyTier` 分流（升级前 / 未表态）
+     * - `[]`：一个都不自动应用（比 `tier='low'` 更严的「全部待审」，是用户的显式选择）
+     * - 非空数组：只有名单内的分区自动应用，`autoApplyTier` 不再参与判断
+     *
+     * 读取层已按候选面收窄（high / manual-only / 未注册分区一律剔除，见 auto-apply-sections.ts）。
+     */
+    autoApplySections?: SectionId[];
+    /**
+     * 自动应用失败时是否整体回滚（**缺省 true = 既有行为逐字不变**）。
+     *
+     * false ⇒ 允许分区级部分落地：失败分区保留待审，其余分区照常落盘（见 partial-apply）。
+     */
+    rollbackOnError?: boolean;
     /** 双侧都改时的自动裁决策略（缺省 local：保留本机并推上去） */
     conflictPolicy?: AutosyncConflictPolicy;
     /** 连续失败计数（真实失败轮递增，真实成功/非空轮清零；upToDate 与 mutation-locked 绝不清零） */
@@ -89,14 +107,20 @@ export declare function writeAutosyncConfig(dir: string, channel: SyncTransportT
 /**
  * 可展示的「本轮失败原因」（issue #105）。
  *
- * 判据只有一条：**本轮状态真的是 failed**，才允许把 lastRunMessage 当成错误文案回传。
+ * 判据：**本轮是「失败轮」** —— `lastRunStatus === 'failed'`，或 `lastRunStatus === 'partial'` 且
+ * `consecutiveFailures > 0`（两者同权，理由见下），才允许把 lastRunMessage 当成错误文案回传。
  * 此前状态路由无条件回传 lastRunMessage，而 POST /sync/autosync 又会把读到的旧配置原样
  * 写回 —— 于是「十天前那次失败的错误原文」会被一次纯粹改间隔的保存坐实，卡片上继续挂着
  * 早已不成立的错误，用户据此去查一个不存在的故障（真机现场：认证已修好，界面仍报认证失败）。
  *
  * 返回 undefined = 界面不得渲染任何 lastRunMessage 单元格。
+ *
+ * **partial 属本轮结论，不属陈旧文案，故与 failed 同权**：调度器把「有分区没落地」记成 partial
+ * 并把连续失败 +1，失败原因就在 lastRunMessage 里。判据若仍只认 'failed'，关掉 rollbackOnError
+ * 的用户会看到「部分落地」却拿不到任何原因 —— 失败信息被自己的状态机藏起来，重试也永远找不到
+ * 该修什么。consecutiveFailures === 0 的 partial 是「等外部变化」的正常轮次，维持现状不打扰。
  */
-export declare function lastRunFailureMessage(cfg: Pick<AutosyncConfig, 'lastRunStatus' | 'lastRunMessage'>): string | undefined;
+export declare function lastRunFailureMessage(cfg: Pick<AutosyncConfig, 'lastRunStatus' | 'lastRunMessage' | 'consecutiveFailures'>): string | undefined;
 /**
  * 清空「上一轮运行结果」三字段（issue #105：配置变更 ≠ 一轮运行结果）。
  *

@@ -66,8 +66,26 @@ export declare function osHomeDirOf(ctx: HostContext): string;
  * `~/.mnemon/x.db` 写成 `$DSH_HOME/.mnemon/x.db`（看起来成功、实际写错位置）。
  */
 export declare function fsForSection(ctx: HostContext, adapter: SectionId): FileSystemFacade;
-/** 解析文件类目标的绝对路径（引擎通用快照与回滚共用） */
+/**
+ * 解析文件类目标的绝对路径（引擎通用快照与回滚共用）。
+ *
+ * 必须与适配器共用同一份 ref 编解码（@$/ 前缀 = $DSH_HOME 内路径）：只按「系统 home 相对
+ * 路径」拼会把 @$/storages/x.json 解析成 <osHome>/@$/storages/x.json —— 那个路径必然不存在，
+ * 于是导入前快照记成 existed:false（既有文件一个字节都没备份）、失败回滚去删不存在的路径
+ * （真实文件留在导入后的新值上）。审计 AU-2 就是这个形状。
+ */
 export declare function resolveFileTarget(ctx: HostContext, adapter: SectionId, ref: string): string;
+/**
+ * 文件类目标的「绝对路径 + 该用的门面 + 根内相对路径」。
+ *
+ * 门面必须跟着 ref 的根走，不能只看分区：同一分区里 @$/ 前缀落在 $DSH_HOME（门面 ctx.fs），
+ * 裸路径落在系统 home（门面 homeFs）。用错门面的后果是「读不到 → 静默降级」或「写错根」。
+ */
+export declare function resolveFileTargetWithFs(ctx: HostContext, adapter: SectionId, ref: string): {
+    fs: FileSystemFacade;
+    abs: string;
+    rel: string;
+};
 /**
  * 文件类目标的 home-relative 相对路径（P2-B，Phase 8）。
  * 供导入逐项指纹（analyzer 经 HostContext.fs.readFile(read rel) 读文件算 sha256）

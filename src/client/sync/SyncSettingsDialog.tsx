@@ -18,8 +18,11 @@
  * 约定同其余渲染段（t42）：只接收「渲染所需的数据 + 回调」；React 状态、副作用与网络调用
  * 仍在 SyncPanel（单一状态源），可测纯逻辑在 src/ui/sync-settings-view.ts。
  *
- * P0-3：逐会话勾选仍是**同一个 Modal 内的视图切换**（不嵌套第二个 Modal —— 双 overlay 会与
- * 宿主遮罩互相打架，关闭语义也会变得含糊），会话清单复用 ContentPicker。
+ * P0-3：逐会话勾选与自动应用分区仍是**同一个 Modal 内的视图切换**（不嵌套第二个 Modal —— 双 overlay
+ * 会与宿主遮罩互相打架，关闭语义也会变得含糊），会话清单复用 ContentPicker。
+ * 2026-11-28 补充：这两个子视图的内容组件**不得自带 Modal** —— 视图切换时若根元素从 `<Modal>` 换成
+ * 别的组件，Radix 会整棵重挂并重播遮罩/卡片入场动画，观感是「先关掉设置弹窗、再开一个」（用户反馈
+ * 「打开自动应用分区时闪一下」）。子视图只产出 `Modal.Body` + `Modal.Footer`。
  */
 import { useEffect, useId, useState } from 'react'
 import type { ChangeEvent } from 'react'
@@ -35,10 +38,11 @@ import {
 } from '../../ui/sync-settings-view.ts'
 import type { SyncChannelSettingsPatch } from '../../ui/sync-settings-view.ts'
 import type { UiT } from '../../ui/i18n.ts'
-import { DEFAULT_SYNC_SESSIONS_LIMIT, isManualOnlySyncSection, manualSyncOnlySectionIds, syncSectionGroups } from './sync-view.ts'
+import { DEFAULT_SYNC_SESSIONS_LIMIT, autosyncEffectiveOptions, isManualOnlySyncSection, manualSyncOnlySectionIds, syncSectionGroups } from './sync-view.ts'
 import type { ChannelSyncState, SyncSectionOption } from './sync-view.ts'
 import { SyncSecuritySection } from './SyncSecuritySection.tsx'
 import { AutosyncCard } from './AutosyncCard.tsx'
+import { AutoApplyPickerDialog } from './AutoApplyPickerDialog.tsx'
 import type { AutosyncAutoApplyTier, AutosyncConflictPolicy, AutosyncInterval } from './sync-api.ts'
 import css from '../config-manager.module.css'
 
@@ -50,7 +54,7 @@ type SyncSettingsTab = 'content' | 'settings'
  * 勾选与开关**即时生效并持久化**（与导出选择器一致的弹窗语义），因此底部只有「完成」——
  * 没有「取消」（取消会让用户以为改动被丢弃）。
  */
-export function SyncSettingsDialog({ open, initialTab, t, cmT, uiT, sectionName, catalog, sections, sessionsLimit, sessionsInclude, deletePlugins, sessionNode, sessionPending, sessionFailed, busy, settings, pendingMerge, onToggleSection, onSessionsLimit, onSessionsInclude, onToggleDeletePlugins, onToggleAutosync, onUpdateAutosyncInterval, onUpdateAutosyncOptions, onToggleEncrypt, onToggleIncludeSecrets, onPatchSettings, onPersistEncryptPassword, onPersistDecryptPassword, onClearSavedPassword, onClose }: {
+export function SyncSettingsDialog({ open, initialTab, t, cmT, uiT, sectionName, catalog, sections, sessionsLimit, sessionsInclude, deletePlugins, installPlugins, sessionNode, sessionPending, sessionFailed, busy, settings, pendingMerge, onToggleSection, onSessionsLimit, onSessionsInclude, onTogglePluginSwitch, onToggleAutosync, onUpdateAutosyncInterval, onUpdateAutosyncOptions, onToggleEncrypt, onToggleIncludeSecrets, onPatchSettings, onPersistEncryptPassword, onPersistDecryptPassword, onClearSavedPassword, onClose }: {
   t: TranslateNS<'config-manager-sync'>
   /** ui 命名空间的翻译器（UiT）：分区描述与分组说明的**字典键**由它解析（英文界面零中文） */
   uiT: UiT
@@ -67,6 +71,8 @@ export function SyncSettingsDialog({ open, initialTab, t, cmT, uiT, sectionName,
   sessionsInclude: readonly string[]
   /** 跟随远端删除插件（issue 132；只在 plugins 分区被勾选时可操作） */
   deletePlugins: boolean
+  /** 恢复时安装/升级插件（issue 152；缺省开，关掉 = 只写配置、不碰插件环境） */
+  installPlugins: boolean
   /** 会话单元清单（未取到 / 读取失败 → undefined） */
   sessionNode: SelectionSection | undefined
   sessionPending: boolean
@@ -81,11 +87,12 @@ export function SyncSettingsDialog({ open, initialTab, t, cmT, uiT, sectionName,
   onSessionsLimit: (value: number) => void
   /** 点名结果（空数组 = 回到「最新 N 个」模式） */
   onSessionsInclude: (ids: string[]) => void
-  onToggleDeletePlugins: (next: boolean) => void
+  onTogglePluginSwitch: (key: 'deletePlugins' | 'installPlugins', next: boolean) => void
   /** 自动同步（2026-11-14 从通道卡搬进本弹窗；文案与倒计时仍由 AutosyncCard 派生） */
   onToggleAutosync: (enabled: boolean) => void
   onUpdateAutosyncInterval: (interval: AutosyncInterval) => void
-  onUpdateAutosyncOptions: (patch: { realtime?: boolean; autoApplyTier?: AutosyncAutoApplyTier; conflictPolicy?: AutosyncConflictPolicy }) => void
+  /** 返回 `true` = 已写盘（picker 只在成功后退回上一层，失败留在本层内联报错） */
+  onUpdateAutosyncOptions: (patch: { realtime?: boolean; autoApplyTier?: AutosyncAutoApplyTier; conflictPolicy?: AutosyncConflictPolicy; autoApplySections?: SectionId[]; rollbackOnError?: boolean }) => Promise<boolean>
   onToggleEncrypt: (next: boolean) => void
   onToggleIncludeSecrets: (next: boolean) => void
   onPatchSettings: (patch: SyncChannelSettingsPatch) => void
@@ -96,12 +103,15 @@ export function SyncSettingsDialog({ open, initialTab, t, cmT, uiT, sectionName,
 }) {
   /** 页签（关闭即复位到「同步内容」= 用户的心智入口） */
   const [tab, setTab] = useState<SyncSettingsTab>('content')
-  /** 内容页内的两个视图：分区目录 / 会话逐项勾选（同一 Modal，不嵌套第二个遮罩） */
-  const [view, setView] = useState<'sections' | 'sessions'>('sections')
+  /** 内容页内的三个视图：分区目录 / 会话逐项勾选 / 自动应用分区（同一 Modal，不嵌套第二个遮罩） */
+  const [view, setView] = useState<'sections' | 'sessions' | 'autoApply'>('sections')
+  /** 自动应用分区写盘在途（picker 上报）：外壳 Modal 据此 busy，Esc / 遮罩不再关闭 */
+  const [autoApplyPending, setAutoApplyPending] = useState(false)
   useEffect(() => {
     if (!open) {
       setTab('content')
       setView('sections')
+      setAutoApplyPending(false)
       return
     }
     if (initialTab !== undefined) setTab(initialTab)
@@ -117,14 +127,57 @@ export function SyncSettingsDialog({ open, initialTab, t, cmT, uiT, sectionName,
   const manualOnlyNames = manualOnlySections.map((id) => sectionName(id)).join(t('common.listSeparator'))
   /** 「跟随远端删除插件」开关的 id：标签文字点一下就拨动（行式布局里两者不在一个 label 内） */
   const deletePluginsId = useId()
+  /** 「恢复时安装/升级插件」（issue 152）：同一行式布局，同样需要 useId 让标签可点 */
+  const installPluginsId = useId()
+
+  // 自动应用分区（2026-11-28）：白名单取代了原来的「按风险等级两档」下拉。
+  // `autoApplySections === undefined` = 还没设置过（宿主仍按 autoApplyTier 分流）；界面按「若现在
+  // 保存当前候选面会生效的集合」显示摘要 —— 绝不把 undefined 当 `[]`
+  // （前者=宿主按风险等级自动，后者=一个都不自动，两种语义不能合并）。
+  const autoApplyView = autosyncEffectiveOptions(settings.autosync)
+
+  /**
+   * 回上一层（sections 之外的两级视图：Esc / 遮罩 / X / 「取消」一律回上一层，不直接关整个弹窗）。
+   *
+   * 三个视图共用**同一个** Modal（2026-11-28 用户反馈：点「自动应用分区」会先关掉设置弹窗再开一个，
+   * 中间闪一下）。根因是视图各自渲染 Modal：切换时根元素类型变了 ⇒ Radix 的 Portal / 遮罩 / 卡片
+   * 整棵 unmount → remount，遮罩淡入与卡片入场动画各重播一次。**每个分支的根元素必须仍是 `<Modal>`**
+   * （同一个组件类型才会被 React 复用），内容组件只许产出 `Modal.Body` / `Modal.Footer`。
+   */
+  const back = (): void => { setView('sections') }
+
+  if (view === 'autoApply') {
+    return (
+      <Modal open={open} onClose={back} title={t('autosync.autoApplyPickerTitle')} wide busy={autoApplyPending}>
+        <Modal.Header title={t('autosync.autoApplyPickerTitle')} closeLabel={t('common.close')} onClose={back} />
+        <AutoApplyPickerDialog
+          t={t}
+          sectionName={sectionName}
+          catalog={catalog}
+          selectedSyncSections={sections}
+          open={open}
+          autoApplySections={autoApplyView.autoApplySections}
+          autoApplyTier={autoApplyView.autoApplyTier}
+          onPendingChange={setAutoApplyPending}
+          onSave={async (next) => {
+            const ok = await onUpdateAutosyncOptions({ autoApplySections: next })
+            // 只有真的写盘成功才退回上一层：失败留在 picker 里内联报错（不静默吞掉）
+            if (ok) back()
+            return ok
+          }}
+          onCancel={back}
+        />
+      </Modal>
+    )
+  }
 
   if (view === 'sessions') {
     return (
-      <Modal open={open} onClose={onClose} title={t('mode.sessionsPickTitle')} wide>
+      <Modal open={open} onClose={back} title={t('mode.sessionsPickTitle')} wide>
         <Modal.Header
           title={t('mode.sessionsPickTitle')}
           closeLabel={t('common.close')}
-          onClose={onClose}
+          onClose={back}
         />
         <Modal.Body scroll style={{ maxHeight: '66vh' }}>
           {sessionFailed && <span className={css.hint}>{cmT('picker.unitsUnavailable')}</span>}
@@ -144,7 +197,7 @@ export function SyncSettingsDialog({ open, initialTab, t, cmT, uiT, sectionName,
           )}
         </Modal.Body>
         <Modal.Footer>
-          <Button onClick={() => { setView('sections') }}>{t('mode.pickerBack')}</Button>
+          <Button onClick={back}>{t('mode.pickerBack')}</Button>
           <Button variant="primary" onClick={onClose}>{t('mode.pickerDone')}</Button>
         </Modal.Footer>
       </Modal>
@@ -181,6 +234,9 @@ export function SyncSettingsDialog({ open, initialTab, t, cmT, uiT, sectionName,
               settings={settings}
               busy={busy}
               {...(pendingMerge === undefined ? {} : { pendingMerge })}
+              autoApplyOptions={catalog}
+              selectedSyncSections={sections}
+              onOpenAutoApply={() => { setView('autoApply') }}
               onToggleAutosync={onToggleAutosync}
               onUpdateInterval={onUpdateAutosyncInterval}
               onUpdateOptions={onUpdateAutosyncOptions}
@@ -208,13 +264,26 @@ export function SyncSettingsDialog({ open, initialTab, t, cmT, uiT, sectionName,
                 </div>
                 <div className={css.settingsRow}>
                   <span className={css.settingsRowMain}>
+                    <label className={css.settingsRowLabel} htmlFor={installPluginsId} title={t('mode.installPluginsHint')}>{t('mode.installPlugins')}</label>
+                  </span>
+                  <span className={css.settingsRowControl}>
+                    <Switch
+                      id={installPluginsId}
+                      checked={installPlugins}
+                      onChange={(next) => onTogglePluginSwitch('installPlugins', next)}
+                      label={t('mode.installPlugins')}
+                    />
+                  </span>
+                </div>
+                <div className={css.settingsRow}>
+                  <span className={css.settingsRowMain}>
                     <label className={css.settingsRowLabel} htmlFor={deletePluginsId} title={t('mode.deletePluginsHint')}>{t('mode.deletePlugins')}</label>
                   </span>
                   <span className={css.settingsRowControl}>
                     <Switch
                       id={deletePluginsId}
                       checked={deletePlugins}
-                      onChange={onToggleDeletePlugins}
+                      onChange={(next) => onTogglePluginSwitch('deletePlugins', next)}
                       label={t('mode.deletePlugins')}
                     />
                   </span>

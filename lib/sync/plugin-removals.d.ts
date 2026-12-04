@@ -26,7 +26,9 @@
  *
  * 纯函数、零 I/O：引擎调用它拿计划，UI 调用它拿「将删除」清单。
  */
-import type { SectionData } from '../schema/types.ts';
+import type { SectionData, SectionId } from '../schema/types.ts';
+import type { ExecutedItem, ImportIneffectiveItem, ImportPlan } from '../core/types.ts';
+import type { MsgFunc } from '../core/msg-types.ts';
 import type { GranularMergeHooks, GranularMergeOutcome } from './workspace-merge.ts';
 /** 一条「该卸载」的结论（version = 祖先/本机一致的版本，用于报告与回滚重装目标）。 */
 export interface PluginRemoval {
@@ -43,6 +45,19 @@ export interface PluginRemovalConflict {
     ancestorVersion: string;
     localVersion: string;
 }
+/**
+ * 一条「尝试卸载但失败」的记录（issue #154）。
+ *
+ * 计划期（`planPluginRemovals`）**永远不产生**它 —— 没执行前「会不会失败」不可知。
+ * 执行层拿到 `ok:false` 后回填进 `failedRemovals`，引擎再把它转成
+ * `ImportIneffectiveItem`（`category:'plugin-remove'`、`sectionId:'plugins'`），
+ * 于是「插件环境没恢复」成为可判定的结论，而不是埋在告警串里。
+ */
+export interface PluginRemovalFailure {
+    name: string;
+    /** 卸载失败的原因（宿主/CLI 的原始错误文本） */
+    message?: string;
+}
 export interface PluginRemovalPlan {
     /** 该执行 `dsh plugin remove` 的插件（顺序 = 祖先顺序，便于报告比对） */
     removals: PluginRemoval[];
@@ -53,7 +68,30 @@ export interface PluginRemovalPlan {
         name: string;
         reason: PluginRemovalKeptReason;
     }[];
+    /**
+     * 尝试卸载但失败的项（缺省/空 = 没有失败，或还没执行）。
+     *
+     * 与 `removals` 的关系：这些条目**仍在 `removals` 里**（计划没变，是执行没成功）——
+     * 改计划会让「计划 = 预览」失真；失败是执行事实，故单独一条线记。
+     * 成功卸载的项**不会**出现在这里（撤销记录逻辑只看 `removals`，逐字不变）。
+     */
+    failedRemovals?: PluginRemovalFailure[];
 }
+/**
+ * 把执行层的卸载结果里**失败**的那些记进计划（成功项不记）。
+ *
+ * 为什么放在本模块而不是执行层：`sync/plugin-removal-apply.ts` 只负责跑命令并返回
+ * `{ name, ok, message }`，它不需要知道「未生效项」长什么样；把「哪些算失败」的判据
+ * 收在计划类型旁边，引擎与测试共用同一份语义，也就不会出现两处口径不一致。
+ *
+ * 追加语义：多次调用会累积（去重按 name，后到的 message 覆盖先到的同一条），
+ * 不改 `removals` / `conflicts` / `kept`。
+ */
+export declare function recordPluginRemovalFailures(plan: PluginRemovalPlan, results: readonly {
+    name: string;
+    ok: boolean;
+    message?: string;
+}[]): PluginRemovalPlan;
 /**
  * 判据只需要这几个字段：`PluginEntry` 与宿主的 `PluginInfo`（listInstalled 的返回值）都能直接传入，
  * 不必为了调用它先拼一个完整的分区条目。
@@ -88,3 +126,65 @@ export declare function planPluginRemovals(input: PluginRemovalInput): PluginRem
  * 形状闸门，这里不另造第二套拒绝逻辑。
  */
 export declare function mergePluginsSection(local: SectionData, remote: SectionData, ancestor: SectionData | undefined, hooks?: GranularMergeHooks): GranularMergeOutcome | undefined;
+/**
+ * 安装开关关闭时，把 **npm 安装/升级计划项**摘成 `Skip`（issue #152 / D-6）。
+ *
+ * 为什么在计划层摘、而不是在适配器里拦：`Skip` 是 `planItemWritesTarget()`（`core/backup.ts`）
+ * 既有的「不写目标」口径 —— 执行侧据此**不调 `applyItem`**（于是 `plugins.install` 一次都不会
+ * 被调），报告侧 `projectApplyReport()` 又把它记成 `ApplyReport.skipped`（用户选择，不是未生效，
+ * 也不产生重启信号）。`needsRestart` 用 `planItemsNeedRestart` 按**摘完之后的 items** 重算 ——
+ * 否则 `executeImportPlan` 会拿计划里的旧种子继续报「需要重启」（审计 AUD-R4-1）。
+ * 判据因此只有一处，两条执行路径（merge / applyItems）各接一行。
+ * 删除通道不归它管：那归 `deletePlugins`。
+ */
+export declare function gatePluginInstalls(plan: ImportPlan, installPlugins: boolean): ImportPlan;
+/**
+ * 本轮是否**真的**装/升级成功了 npm 插件 —— 只有成功才该提示重启（审计 AUD-D2-3）。
+ *
+ * 用执行结果的 `ok` 而不是计划里的 `Install`：开关关闭（此时计划项已被摘成 `Skip`）、安装失败、
+ * 版本不符的 warning 都不算。`plugin:` 前缀保证不会把 patch 行 / pnpm-workspace 的写入算进来。
+ */
+export declare function pluginInstallsLanded(items: ImportPlan['items'], executed: ExecutedItem[] | undefined): boolean;
+/**
+ * 报告里单个「引擎跳过项」（`ApplyReport.skipped` 的元素，issue #154 / D-7）。
+ *
+ * 与「未生效项」的区别：跳过不是失败、也不算「没落地」（例如安装开关关闭时的 npm 通道项、
+ * 未采纳的冲突、无值凭据）。`skippedByUser=true`（用户点了「跳过当前插件」）不进报告
+ * —— 那是用户的决定，不是引擎跳过的。
+ */
+export interface SkippedApplyItem {
+    itemId: string;
+    adapter: string;
+    sectionId?: SectionId;
+}
+export interface ApplyReportProjectionInput {
+    /** Importer 的逐项执行结果（引擎跳过项从这里来） */
+    executed?: readonly ExecutedItem[];
+    /** 本轮计划项：`sectionId` 只从这里取（`PlanItem.adapter` 是真分区），绝不从 itemId 前缀猜 */
+    items: readonly {
+        id: string;
+        adapter: SectionId;
+    }[];
+    /** Importer 已经报的未生效项（原样保留，只在其后追加卸载失败项） */
+    ineffective?: readonly ImportIneffectiveItem[];
+    /** 本轮卸载计划（undefined = 没有计划 / 读不到三方输入） */
+    removalPlan?: PluginRemovalPlan;
+    /** 执行层的逐项卸载结果（只有 `ok:false` 的进 failedRemovals） */
+    removalResults?: readonly {
+        name: string;
+        ok: boolean;
+        message?: string;
+    }[];
+    msg: MsgFunc;
+}
+/**
+ * 把「未生效项」「引擎跳过项」「插件环境汇总句」算成一份报告字段（issue #154）。
+ *
+ * 为什么在这里而不在引擎里：口径（哪种类别、哪个真分区、什么算跳过）必须单点可测，
+ * 而 `sync-engine.ts` 受体量棘轮约束 —— 仓库既定解法就是下沉到领域模块。
+ */
+export declare function projectApplyReport(input: ApplyReportProjectionInput): {
+    ineffective: ImportIneffectiveItem[];
+    skipped: SkippedApplyItem[];
+    warnings: string[];
+};

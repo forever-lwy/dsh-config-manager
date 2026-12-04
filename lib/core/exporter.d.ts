@@ -1,3 +1,5 @@
+import { type ZipSafetyLimits } from '../utils/zip.ts';
+import { type BundleMemoryBudget } from './bundle-memory.ts';
 import type { MsgFunc } from './messages.ts';
 import type { Manifest } from '../schema/types.ts';
 import type { ConfigAdapter, EncryptionProvider, ExportOptions, ExportReport, HostContext, SecretScanner } from './types.ts';
@@ -18,6 +20,10 @@ export interface ExporterOptions {
     encryption?: EncryptionProvider | null;
     /** 插件自身版本（manifest.exporter.version） */
     exporterVersion?: string;
+    /** 整包内存预算闸门（缺省读 os.freemem()；测试注入小阈值，见 core/bundle-memory.ts） */
+    memoryBudget?: BundleMemoryBudget;
+    /** 写侧整包限额（缺省 BUNDLE_ZIP_LIMITS；测试注入小值构造「两分区合计超限」） */
+    bundleLimits?: ZipSafetyLimits;
     now?: () => Date;
     /** 消息翻译器（缺省 ctx.msg ?? zh） */
     msg?: MsgFunc;
@@ -51,6 +57,8 @@ export declare class Exporter {
     private readonly msg;
     private readonly onSection;
     private readonly vaultDataDir;
+    private readonly memoryBudget;
+    private readonly bundleLimits;
     constructor(opts: ExporterOptions);
     /**
      * 勾选/导出 sessions 时，自动把这些会话所属的工作区记录纳入导出范围（issue #45）。

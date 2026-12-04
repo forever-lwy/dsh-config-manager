@@ -54,6 +54,7 @@ export { CredentialsAdapter, defaultCredentialRefs } from './credentials.ts';
 export { PluginFilesAdapter, DEFAULT_PLUGIN_FILE_WHITELIST } from './plugin-files.ts';
 export { SessionsAdapter } from './sessions.ts';
 export { AttachmentsAdapter } from './attachments.ts';
+export { ExtrasAdapter, isExtrasMemberRel } from './extras.ts';
 export { SelfAdapter, SELF_CONFIG_FILES } from './self.ts';
 export { PluginDataAdapter, type PluginDataAdapterOptions, type PluginDataEntry } from './plugin-data.ts';
 export { FileCollectionAdapter } from './file-collection.ts';

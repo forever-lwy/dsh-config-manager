@@ -18,6 +18,12 @@ export declare class SessionsAdapter extends FileCollectionAdapter {
     readonly portability: 'deviceSpecific';
     readonly baseDir = "sessions";
     /**
+     * 接管落盘旁路（P3）：>64 MiB 的会话日志由 analyzer 落到临时文件，这里**流式**读它 ——
+     * 首帧 header / 逐行比对 / 附件引用 / cwd 都有文件版本，绝不把 2 GiB 日志读进内存。
+     * 旁路缺失时（老路径、内存 fs、导出侧）逐字回落原来的字节路径。
+     */
+    readonly supportsExternalEntries: boolean;
+    /**
      * 单元 = `<projectKey>/<sessionId>`。
      *
      * 不能用基类默认的「首个路径段」——那会把**整个项目的所有会话**捆成一个单元，
@@ -101,6 +107,39 @@ export declare class SessionsAdapter extends FileCollectionAdapter {
      * 追不到（本机没有 / 超出分区上限）也绝不静默。
      */
     export(ctx: HostContext, options: ExportOptions): Promise<ExportSection<FilesSection>>;
+    /**
+     * 导出前的最后一道完整性闸门：会话日志**末帧撕裂**（导出瞬间仍在追加）。
+     *
+     * 为什么要加这道闸：本仓库的读取侧（`frameBuffersFromFile` / `scanZstdFrames`）对「末帧未
+     * 完结」的语义是**静默截到最后一个完整帧**，于是残字节会被原样打进快照并判定成功；接收侧
+     * 宿主的「自愈」又会把残帧整帧丢掉 —— 那一帧里的事件在**两台机器上都永久消失**，而两侧
+     * 报告都是成功。撕裂检测能力本来就有（`readSessionLogShapeFromBytes` → `torn-tail`），只是
+     * 同步链路从不调用它。
+     *
+     * 处置：先就地重读同一路径（写入收尾通常几十毫秒），拿到完整字节就替换并如实说明；
+     * 重试后仍撕裂则把该会话**整单元**踢出本次导出并告警 —— 宁缺不残：少一个会话是用户看得见
+     * 的缺，少一帧消息是沉默的错。
+     *
+     * 与 preview 的关系：`preview` 只读 stat、不读字节，看不到这个竞态；因此这道闸只加在导出
+     * 收尾（与 `compressSessions` 同一位置、同一口径），`collect` 的单元选择口径不变。
+     */
+    private guardTornSessionLogs;
+    /**
+     * 导出收尾（重打包，`ExportOptions.compressSessions === true` 才生效）。
+     *
+     * 为什么在适配器收尾而不是在 Exporter 里做：日志字节到这里才刚被读出来，且必须**在**父对话
+     * 补齐之后 —— 连带补进来的父对话日志也要一起重打包，否则同一个包里一半大帧一半小帧。
+     *
+     * 三条不变量：
+     *  - 只动会话**日志**文件（`isSessionLogFileName`，与比对/标题同一套判据），其余文件逐字节不变；
+     *  - `contentHash` 必须跟着新字节重算 —— 它同时是包内身份与幂等判据（`analyzeImport` 比它）；
+     *  - 任何降级都不影响导出：整文件原样搬运 + 计数，收益与降级条数只进 `warnings`，
+     *    `counts.files` 口径不变（文件数按「导出了几份」，与体积无关）。
+     *
+     * 计数口径：`before`/`after`/`saved` 只统计**真的重打包了**的那些文件（逐份相加），被降级与
+     * 「压不动」的份数分别计数；一份都没重打包时只说一句「本次未能重打包」（不谎报 0 字节收益）。
+     */
+    private repackSessionLogs;
     /** 一个会话单元的 header（取该单元第一份日志；读不出 → undefined，不猜）。 */
     private firstUnitHeader;
     /**
@@ -151,7 +190,24 @@ export declare class SessionsAdapter extends FileCollectionAdapter {
      * 预算：条数与字节双上限（超限的单元计入 skipped，报告必须写明「另有 N 条未比对」）。
      * 附件引用统计覆盖**全部**可解码单元（缺口数不能因预算被截断而少报）。
      */
-    compareSessions(ctx: HostContext, data: FilesSection): Promise<SessionCompareSummary | null>;
+    analyzeImport(data: FilesSection, ctx: ImportContext): Promise<PlanItem[]>;
+    compareSessions(ctx: HostContext, data: FilesSection, external?: ReadonlyMap<string, {
+        path: string;
+        size: number;
+    }>): Promise<SessionCompareSummary | null>;
+    /**
+     * 改前的逐单元实现，**逐字保留**，只在「包内日志解不出」时兜底。
+     *
+     * 为什么留着它：旧语义是「解不出的日志整条作废，配对与统计都按可解码子集重算」，而快速
+     * 路径的配对是按**全部**待比对日志算的 —— 损坏的包上两者会分叉。这条路径极少触发，
+     * 与其把两套配对语义揉在一起，不如整单元退回这里，换来与改前逐字相同的输出。
+     *
+     * 预算判据不在这里重复：调用方（快速路径）已经用一个相同口径的 `bytes`（包内字节已进账、
+     * 本地字节都没进账）过过闸，所以这里能走到就说明该单元没超预算。
+     */
+    private compareUnitLegacy;
+    /** 会话文件的绝对路径（只在 $DSH_HOME 真实存在时给出；内存 fs / 测试环境返回 null）。 */
+    private absoluteLogPath;
     applyItem(item: PlanItem, ctx: ImportContext): Promise<ApplyResult>;
     /**
      * 目标机上是否存在该会话单元的**任何文件**（ui-F1 的判据）。

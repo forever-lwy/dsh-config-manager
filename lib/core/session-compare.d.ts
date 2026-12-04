@@ -37,6 +37,17 @@ export interface EventStreamDiff {
 }
 export declare function compareEventStreams(pack: readonly string[], local: readonly string[]): EventStreamDiff;
 /**
+ * 与 {@link compareEventStreams} **逐字段等价**的流式版本（2026-11，P1）。
+ *
+ * 为什么需要：旧实现要求两条事件序列都已物化成数组（单条目 2 GiB 的日志 ≈ 7 GiB 行数组）。
+ * 这里用两个迭代器做单遍双指针：公共前缀逐条比，之后把各自剩余部分**只数数**（顺便判定
+ * 是否全是 bookkeeping），因此内存只与披露的差异条数无关、与总行数无关。
+ *
+ * 等价性由 `session-stream.test.ts` 的固定用例与 200 组随机序列钉住（含 bookkeeping 后缀、
+ * 两侧都多、空输入、分歧位置）。
+ */
+export declare function compareEventStreamsStreaming(pack: Iterable<string>, local: Iterable<string>): EventStreamDiff;
+/**
  * 同一会话单元可能有多份日志（不同 generation）。按文件相对路径逐一比，再取**最严重**的那条：
  * 用户关心的是「这一条导入会不会丢东西」，任一份分叉就必须说成会丢。
  */
@@ -52,3 +63,10 @@ export declare function overwriteExposure(rows: readonly SessionCompareRow[]): {
     units: number;
     events: number;
 };
+/**
+ * 与 {@link compareEventStreamsStreaming} **逐字段等价**的异步版本（2026-11，P3）。
+ *
+ * 为什么需要：会话日志现在可以直接从**磁盘**流式解码（导入侧旁路文件、本机同名日志），
+ * 迭代器是异步的。判定逻辑与同步版完全一致 —— 公共前缀逐条比，其余只数数并判定 bookkeeping。
+ */
+export declare function compareEventStreamsStreamingAsync(pack: AsyncIterable<string>, local: AsyncIterable<string>): Promise<EventStreamDiff>;

@@ -5,6 +5,7 @@ import type { SectionId } from '../schema/types.ts';
 import type { SyncConfig, SyncTransportType } from '../sync/sync-config.ts';
 import type { ConfigAdapter, HostContext, SecretScanner } from './types.ts';
 import type { Importer } from './importer.ts';
+import { type ZipSafetyLimits } from '../utils/zip.ts';
 import { ModelPlanStore } from './model-tool-plans.ts';
 /** 模型工具所需依赖（与 host 路由同一来源闭包）。 */
 export interface ModelToolsDeps {
@@ -45,8 +46,11 @@ export interface ModelToolsDeps {
      * 缺省 = 空集；agent 侧永远再剔除 sessions（会话内容不受工具调用摆布）。
      */
     optInSections?: (channel: SyncTransportType) => readonly SectionId[];
-    /** D6：导入引擎工厂（与 HTTP 导入路由同一来源）。缺省 = 导入类工具返回 import-unavailable。 */
-    makeImporter?: () => Importer;
+    /**
+     * D6：导入引擎工厂（与 HTTP 导入路由同一来源）。缺省 = 导入类工具返回 import-unavailable。
+     * 参数是 ZIP 限额：agent 只有权读本插件自己导出的备份包 ⇒ 两处调用点都传 BUNDLE_ZIP_LIMITS。
+     */
+    makeImporter?: (limits?: ZipSafetyLimits) => Importer;
     /**
      * D6：受控路径根（导入 ZIP 必须落在其中；与 /analyze、/plan 同一判据 isControlledPath）。
      * 缺省 = 一律拒绝（fail-closed：宁可让用户走 GUI，也不让 agent 把任意路径交给解析器）。
