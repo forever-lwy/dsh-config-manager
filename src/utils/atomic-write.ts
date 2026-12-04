@@ -431,7 +431,7 @@ function busyWait(ms: number): void {
  * .jsonl / .json 都可能是会话日志）。
  */
 export async function writeHostFile(target: string, relPath: string, data: Uint8Array): Promise<void> {
-  if (/(^|[\\/])armory-oauth[\\/][a-f0-9]{32}\.json$/.test(relPath)) {
+  if (/(^|\/)(armory-oauth\/[a-f0-9]{32}|dsh-market\/webdav|\.mnemon\/state\/sync-git|\.dsh-market\/state|storages\/(context-recall-settings|instabox\/settings))\.json$/.test(relPath.replaceAll('\\','/'))) {
     await atomicWriteFile(target, data, { mode: 0o600, symlink: 'reject' });
     return;
   }

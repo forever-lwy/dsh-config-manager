@@ -26,6 +26,7 @@
  *  - `node_modules` / `.git` / 原子写临时文件在任何层级都被过滤。
  */
 import path from 'node:path';
+import { watchedPluginSettings } from '../core/plugin-settings-registry.ts';
 
 import type { SectionId } from '../schema/types.ts';
 
@@ -68,6 +69,7 @@ export function buildWatchTargets(input: WatchScopeInput): WatchTarget[] {
   return [
     // settings / providers / ui：同一个 settings.yaml 的顶层 namespace
     { relPath: 'settings.yaml', kind: 'file', recursive: false, sections: ['settings', 'providers', 'ui'] },
+    ...watchedPluginSettings(profile).map((relPath): WatchTarget => ({ relPath, kind: 'file', recursive: false, sections: ['settings'] })),
     // prompts / mcp：两层组合 patch 的 home 层 + MCP 连接器独立存储（src/adapters/mcp.ts:257）
     { relPath: 'cordis.patch.yml', kind: 'file', recursive: false, sections: ['prompts', 'mcp'] },
     { relPath: 'storages/mcp_connector.json', kind: 'file', recursive: false, sections: ['mcp'] },

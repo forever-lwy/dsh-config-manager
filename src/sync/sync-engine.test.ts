@@ -16,7 +16,8 @@ import { SyncEngine, MAX_REMOTE_SNAPSHOTS } from './sync-engine.ts';
 import { classifyMergePlan, type SyncApplyPlan } from './risk.ts';
 import { hashSection, loadSyncState, saveSyncState, SYNC_STATE_FILE, SYNC_STATE_SCHEMA_VERSION } from './sync-state.ts';
 import { buildAutoApplyPlan } from './autosync-scheduler.ts';
-import { decryptSectionsPayload } from './snapshot-crypto.ts';
+import { credentialsMapFromYaml, decryptCredentialsPayload, decryptSectionsPayload } from './snapshot-crypto.ts';
+import { privateMcpValues } from '../security/mcp-values.ts';
 import { computeSnapshotMeta } from './transport.ts';
 import { isEncryptedSections } from './transport.ts';
 import type { EncryptedSections, SyncSnapshot, SyncSnapshotMeta, SyncTransport } from './transport.ts';
@@ -570,7 +571,9 @@ test('push: encrypt + includeSecrets → 凭据值进入加密快照（解密后
     const encSections = uploaded.sections as EncryptedSections;
     const decrypted = await decryptSectionsPayload(encSections.encrypted, 'pw-12345678');
     const general = (decrypted['settings'] as { namespaces: Record<string, { value: Record<string, unknown> }> }).namespaces['general'];
-    assert.equal(general!.value['apiToken'], 'sk-cred-123', '解密后凭据值恢复');
+    assert.equal(general!.value['apiToken'], '');
+    const privateValues = privateMcpValues(credentialsMapFromYaml(await decryptCredentialsPayload(uploaded.credentials!, 'pw-12345678')));
+    assert.equal(privateValues?.get(JSON.stringify(['settings','general','apiToken'])), 'sk-cred-123');
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }

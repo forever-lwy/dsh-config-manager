@@ -25,6 +25,9 @@ function addRef(map: Map<string, string>, key: string, value: unknown): void {
   if (typeof value === 'string' && value !== '') map.set(key, value)
 }
 
+/** Encryption passwords unlock the transport on this device. They are never migration data. */
+export const isSyncPasswordRef = (ref: string) => /^DSH_CONFIG_MANAGER_SYNC_(?:ENCRYPT|DECRYPT)_PASSWORD(?:_|$)/.test(ref);
+
 export class BundleCredentials extends Map<string, string> {
   readonly mcp = new Map<string, string>()
 }
@@ -44,10 +47,12 @@ export function collectCredentialRefs(parsed: unknown): Map<string, string> {
   if (refs !== null && typeof refs === 'object' && !Array.isArray(refs)) {
     for (const [key, value] of Object.entries(refs as Record<string, unknown>)) addRef(map, key, value)
   }
-  const privateValues = root['dshConfigManagerMcp']
-  if (privateValues !== null && typeof privateValues === 'object' && !Array.isArray(privateValues)) {
+  for (const key of map.keys()) if (isSyncPasswordRef(key)) map.delete(key)
+  const fields = [root['dshConfigManagerMcp'],root['dshConfigManagerConfig']]
+  if (fields.some(value => value !== null && typeof value === 'object' && !Array.isArray(value))) {
     const result = new BundleCredentials(map)
-    for (const [key, value] of Object.entries(privateValues)) addRef(result.mcp, key, value)
+    for (const group of fields) if (group && typeof group === 'object' && !Array.isArray(group))
+      for (const [key, value] of Object.entries(group)) addRef(result.mcp, key, value)
     return result
   }
   return map

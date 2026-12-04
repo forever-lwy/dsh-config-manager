@@ -20,6 +20,7 @@
 import type { ConfigAdapter, ExportOptions, ExportSection, HostContext, SecretScanner } from '../core/types.ts';
 import type { MsgFunc } from '../core/messages.ts';
 import { sanitizeSectionData } from '../core/section-sanitize.ts';
+import { hasPluginConfigValues } from '../security/plugin-config-values.ts';
 import { isFileSection } from '../schema/config.ts';
 import type { FilesSection, SectionData, SectionId } from '../schema/types.ts';
 import { refsOfLogBytes, resetAttachmentsScanCache } from '../adapters/attachments.ts';
@@ -276,12 +277,12 @@ export class SectionExporter {
       }
       if (adapter.id === 'sessions') sessionsExport = section;
       warnings.push(...section.warnings);
-      // includeSecrets=true：凭据值保留（随后整体加密）；否则过 SecretScanner 剥离（默认安全）
+      // Plugin settings stay redacted even inside the encrypted snapshot. Their values go in the credential envelope.
       // issue #136 C：与 exporter 同走 `sanitizeSectionData`（脱敏 + 归属标注一次完成），
       // 否则推送载荷里没有 `redactedPaths`，目标机无从判断哪一行被剥空。
-      const data = isFileSection(adapter.id) || opts.includeSecrets
+      const data = isFileSection(adapter.id) || (opts.includeSecrets && !hasPluginConfigValues(adapter.id))
         ? section.data
-        : sanitizeSectionData(adapter, this.env.scanner, section.data).sanitized;
+        : sanitizeSectionData(adapter, this.env.scanner, section.data, opts.mcpSecrets).sanitized;
       sections[adapter.id] = data as SectionData;
     }
     return { sections, warnings, failed };
@@ -315,7 +316,7 @@ export class SectionExporter {
         //（一份受限、一份全量），既多导一次，又让「本地侧字节」与「白名单」不同源。
         section = await this.forTarget(
           adapter,
-          { ...(mcpSecrets && (adapter.id === 'mcp' || adapter.id === 'workspaces') ? { includeSecrets: true, mcpSecrets } : { includeSecrets: false }),
+          { ...(mcpSecrets && ['mcp','workspaces','settings','ui','plugins','providers'].includes(adapter.id) ? { includeSecrets: true, mcpSecrets } : { includeSecrets: false }),
             ...SectionExporter.sessionOptions(adapter.id, sessions) },
           sessionsSource,
           false,
@@ -326,7 +327,7 @@ export class SectionExporter {
       }
       sections[adapter.id] = (isFileSection(adapter.id)
         ? section.data
-        : sanitizeSectionData(adapter, this.env.scanner, section.data).sanitized) as SectionData;
+        : sanitizeSectionData(adapter, this.env.scanner, section.data, mcpSecrets).sanitized) as SectionData;
       const droppedCount = section.droppedUnits?.length ?? 0;
       if (droppedCount > 0) dropped[adapter.id] = droppedCount;
     }

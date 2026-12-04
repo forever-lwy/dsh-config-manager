@@ -202,7 +202,7 @@ export const name = 'config-manager'
 export const inject = ['settings', 'credentials']
 
 /** Plugin version, kept in sync with package.json ("version"). */
-export const PLUGIN_VERSION = '0.13.1'
+export const PLUGIN_VERSION = '0.13.2'
 
 /** Plugin own package name — excluded from its own exported plugins list. */
 const PLUGIN_NAME = '@forever-lwy/dsh-config-manager'
@@ -1327,6 +1327,21 @@ export class DshFileSystemFacade implements FileSystemFacade {
     return fs.readFile(this.abs(relPath))
   }
 
+  async checkConfinedFile(relPath: string): Promise<void> {
+    this.abs(relPath)
+    let parent = this.homeDir
+    const segments = relPath.split('/')
+    for (const [index, segment] of segments.entries()) {
+      parent = join(parent, segment)
+      const entry = await fs.lstat(parent).catch((e: NodeJS.ErrnoException) => {
+        if (e.code !== 'ENOENT') throw e
+        return null
+      })
+      if (!entry) return
+      if (index === segments.length - 1 ? !entry.isFile() : !entry.isDirectory()) throw new Error('Invalid plugin settings path')
+    }
+  }
+
   async writeFile(relPath: string, data: Uint8Array): Promise<void> {
     await writeHostFile(this.abs(relPath), relPath, data)
   }
@@ -1560,6 +1575,7 @@ export class ConfigManagerHostContext implements HostContext {
   readonly credentials: CredentialsFacade
   readonly plugins: PluginsFacade
   readonly projectFiles: WorkspaceProjectFiles
+  readonly savePluginConfig: NonNullable<HostContext['savePluginConfig']>
   readonly workspace: WorkspaceFacade
   readonly patchFile: PatchFileFacade
   readonly fs: FileSystemFacade
@@ -1656,6 +1672,14 @@ export class ConfigManagerHostContext implements HostContext {
     this.plugins = new DshPluginsFacade(homeDir, profile, this.patchFile, undefined, this.msg)
     this.workspace = new DshWorkspaceFacade(ctx, this.msg)
     this.projectFiles = new WorkspaceProjectFiles(this.workspace)
+    this.savePluginConfig = async (id, config, expectedRevision) => {
+      type ServiceSave = (request: { config: unknown; expectedRevision: number }, signal: AbortSignal) => Promise<unknown>
+      const service = readService<{ save?: ServiceSave; saveSettings?: ServiceSave }>(ctx,id)
+      const save = id === 'contextRecall' ? service?.save : service?.saveSettings
+      if (typeof save !== 'function') return false
+      await save.call(service,{config,expectedRevision},new AbortController().signal)
+      return true
+    }
     this.fs = new DshFileSystemFacade(homeDir, this.msg)
     // 系统 home：一部分第三方插件把数据放在 $DSH_HOME 之外（~/.dsh-wallpaper-engine、~/.mnemon …），
     // 那两个分区必须换根读写；门面本身与 $DSH_HOME 门面同一实现、同样被限制在它自己的根内。

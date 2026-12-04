@@ -583,6 +583,8 @@ export interface SkillStoreFacade {
 }
 
 export interface FileSystemFacade {
+  /** Reject symbolic links in a registered plugin settings file or any of its parent directories. */
+  checkConfinedFile?(relPath: string): Promise<void>;
   readFile(relPath: string): Promise<Uint8Array>;
   writeFile(relPath: string, data: Uint8Array): Promise<void>;
   exists(relPath: string): Promise<boolean>;
@@ -692,6 +694,7 @@ export interface SessionFormatProbeResult {
 
 /** DSH 运行时门面：m3 只依赖此接口；m5 用真实 ctx.settings/credentials/… 实现 */
 export interface HostContext {
+  savePluginConfig?(service: 'contextRecall' | 'instabox', config: unknown, expectedRevision: number): Promise<boolean>;
   projectFiles?: import('./workspace-project-files.ts').WorkspaceProjectFiles;
   platform: string;
   arch: string;
