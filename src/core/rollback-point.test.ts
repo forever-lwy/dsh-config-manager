@@ -2993,7 +2993,7 @@ test('R-47 自适应预算：被截断 ⇒ 下次翻倍；提前收工 ⇒ 下�
     captureBudgetMs: 1_000,
     captureBudgetMinMs: 500,
     captureBudgetMaxMs: 4_000,
-    now: () => (stepped ? (tick += 1_000) : Date.now()),
+    now: () => (tick += stepped ? 1_000 : 1),
   })
   const budgetOf = (): number => (engine as unknown as { captureBudgetMs: number }).captureBudgetMs
   assert.equal(budgetOf(), 1_000, '初值 = 选项值')

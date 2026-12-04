@@ -14,7 +14,7 @@
  *    RunState.result 回填 store 与控制器；无活跃 run 时如实提示不可恢复；
  *  - subscribe/notify 语义。
  */
-import test from 'node:test'
+import test, { mock } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
@@ -306,8 +306,45 @@ test('m2-refresh: ImportWizard 从持久化快照 rehydrate（decisions 恢复�
   // secretInputs 不暴露于 snapshot，但 execute 时会以空补录值执行（刷新后要求重输）
 })
 
-test('m2-refresh: conflicts 阶段刷新后 ConflictCollector 由 plan + 决策重建', () => {
-  const plan = makePlan({
+test('m2-refresh: 刷新恢复时不带回「进行中」与上一次的错误（真机：确认页顶着失败红字）', () => {
+  const plan = makePlan()
+  const analysis = makeAnalysis()
+  const { storage } = makeStorage()
+  const first = new RunStore({ storage })
+  first.patch({
+    import: {
+      step: 'preview',
+      phase: 'confirm',
+      zipPath: '/tmp/x.zip',
+      analysis,
+      plan,
+      // 上一次失败的当场反馈 + 假装还在跑的瞬态字段
+      error: { kind: 'unknown', title: '操作失败', message: '尚未完成分析，请先选择备份文件' },
+      running: true,
+      uploading: true,
+      progress: { done: 3, total: 9 },
+      runId: 'run-1',
+    } as never,
+  })
+  // progress 走 saveSoon（500ms 合并）；再补一次不带 progress 的 patch 触发同步落盘，
+  // 让「含 progress 的完整状态」真的写进存储，验证恢复侧会清它
+  first.patch({ import: { phase: 'confirm' } })
+  assert.ok(storage.getItem(STATE_KEY)?.includes('"progress"'), '前提：progress 确实落过盘')
+
+  const restored = new RunStore({ storage }).getSnapshot().import
+  assert.equal(restored.error, null, '错误是当场反馈，刷新后不得残留（否则会挂在无关阶段上）')
+  assert.equal(restored.running, false, '刷新后不能假装还在跑')
+  assert.equal(restored.uploading, false)
+  assert.equal(restored.progress, null)
+  assert.equal(restored.runId, null)
+  // 该留的照样留下：计划与分析是「已经算出来的事实」，恢复即可继续
+  assert.deepEqual(restored.plan, plan)
+  assert.deepEqual(restored.analysis, analysis)
+  assert.equal(restored.step, 'preview')
+  assert.equal(restored.zipPath, '/tmp/x.zip')
+})
+
+test('m2-refresh: conflicts 阶段刷新后 ConflictCollector 由 plan + 决策重建', () => {  const plan = makePlan({
     items: [makePlanItem({ id: 'conf:1', kind: 'Conflict', description: '冲突项' })],
   })
   const { storage } = makeStorage()
@@ -668,33 +705,62 @@ test('m3-poll: 同一 kind 重复 watchRunning 不重复启动', async () => {
 })
 
 test('m3-poll: stop→start 不留孤儿发现链（审计 P8-1）', async () => {
-  let runsCalls = 0
-  const api = makeApi({
-    runs: async () => {
-      runsCalls += 1
-      return []
-    },
-  })
-  const store = new RunStore({ storage: null, pollIntervalMs: 5 })
-  store.exportFlow(api)
-  // 基线：一条链在 60ms 内的请求数
-  store.watchRunning('export', 5)
-  await sleep(60)
-  const oneChain = runsCalls
-  assert.ok(oneChain >= 3, `基线窗口内确实发生了轮询（实测 ${oneChain}）`)
-  // 取消后立刻重启（RecoveryPanel 被 423 拒绝后用户重试就是这条路径）：
-  // 只删标记不撤定时器时，旧链在集合重新 add 后复活，与新链并发 ⇒ 计数逼近链数倍数
-  store.stopRunWatch('export')
-  runsCalls = 0
-  store.watchRunning('export', 5)
-  store.stopRunWatch('export')
-  store.watchRunning('export', 5)
-  await sleep(60)
-  store.stopRunWatch('export')
-  assert.ok(
-    runsCalls <= Math.ceil(oneChain * 1.5),
-    `stop→start 不得叠加链（单链 ${oneChain} 次，实测 ${runsCalls} 次）`,
-  )
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    let runsCalls = 0
+    const api = makeApi({
+      runs: async () => {
+        runsCalls += 1
+        return []
+      },
+    })
+    const store = new RunStore({ storage: null, pollIntervalMs: 5 })
+    store.exportFlow(api)
+    // 判据不看「单位时间内的请求数」：Windows runner 上 5ms 定时器被压到 3× 以上，
+    // 用两个窗口的吞吐比做上限，正常链也会被判成叠加链（2026-11-29 #161 的 CI 即如此挂过：
+    // 基线窗口 4 次、第二轮 8 次）。改为**虚拟时钟**逐拍推进，结果与机器负载无关：
+    // 只删标记不撤定时器的实现会让旧链与新链同拍触发 ⇒ 每拍请求数翻倍。
+    const flush = async (): Promise<void> => {
+      for (let i = 0; i < 4; i++) await Promise.resolve()
+    }
+    const advance = async (steps: number): Promise<void> => {
+      for (let i = 0; i < steps; i++) {
+        mock.timers.tick(5)
+        await flush()
+      }
+    }
+
+    store.watchRunning('export', 5)
+    await advance(4)
+    const oneChain = runsCalls
+    assert.ok(oneChain >= 2, `首链确实在轮询（4 拍实测 ${oneChain} 次）`)
+
+    store.stopRunWatch('export')
+    await advance(4)
+    assert.equal(runsCalls, oneChain, `stop 后不得再发发现请求（又发了 ${runsCalls - oneChain} 次）`)
+
+    store.watchRunning('export', 5)
+    await advance(4)
+    const afterRestart = runsCalls - oneChain
+    assert.equal(afterRestart, oneChain, `重启后只有一条链（单链 ${oneChain} 次，实测 ${afterRestart} 次）`)
+
+    // 423 重试路径：挂起 timer 还在时 stop→start（只删标记的实现会让旧链复活）
+    for (let i = 0; i < 3; i++) {
+      store.stopRunWatch('export')
+      store.watchRunning('export', 5)
+    }
+    const beforeFlip = runsCalls
+    await advance(4)
+    const afterFlip = runsCalls - beforeFlip
+    assert.equal(afterFlip, oneChain, `stop→start 不得叠加链（单链 ${oneChain} 次，实测 ${afterFlip} 次）`)
+
+    store.stopRunWatch('export')
+    const frozen = runsCalls
+    await advance(4)
+    assert.equal(runsCalls, frozen, '收尾 stop 后必须彻底静止')
+  } finally {
+    mock.timers.reset()
+  }
 })
 
 /* ------------------------------------------------------------- 订阅语义 */
@@ -1646,12 +1712,13 @@ test('P0-9: 持久化字段清单显式化（键集合断言 —— 新增字段
   ])
   assert.deepEqual(keys(p.sync), [
     'byChannel', 'channel', 'confirmDecisions', 'confirmSession', 'error', 'gitSubdir', 'lastRestoreId',
-    'loadError', 'pullReport', 'pushPreview', 'pushReport', 'repoUrl', 'webdavUrl', 'webdavUsername',
+    'loadError', 'pullReport', 'pushPreview', 'pushReport', 'repoUrl', 'rollbackOnError', 'webdavUrl',
+    'webdavUsername',
   ])
   assert.deepEqual(keys(p.sync.byChannel.git), [
     'autosync', 'autosyncEnabled', 'autosyncInterval', 'autosyncRealtime', 'deletePlugins', 'encrypt',
-    'includeSecrets', 'loadingSnapshots', 'selectedSnapshotId', 'sessionsInclude', 'sessionsLimit',
-    'snapshots', 'syncMode', 'syncSections',
+    'includeSecrets', 'installPlugins', 'loadingSnapshots', 'selectedSnapshotId', 'sessionsInclude',
+    'sessionsLimit', 'snapshots', 'syncMode', 'syncSections',
   ])
   assert.deepEqual(keys(p.market), [
     'category', 'conflictResolutions', 'detail', 'error', 'importResult', 'items', 'loadError',
@@ -1678,6 +1745,40 @@ test('P0-9: 持久化字段清单显式化（键集合断言 —— 新增字段
   assert.equal(p.snapshots.running, false)
   assert.equal(p.library.pendingZip, null, '一键导入请求恒不落盘（一次性瞬态剔除）')
   assert.equal(p.recovery.running, false)
+})
+
+test('install-plugins-persisted: 落盘白名单放行（关掉后跨刷新仍是关），旧载荷缺字段 = 开', () => {
+  const { storage, raw } = makeStorage()
+  // 1) 白名单：用户配置、非敏感 —— 不放行的话，关掉开关的用户刷新后会静默回到「装插件」
+  const first = new RunStore({ storage })
+  const channels = channelMapOf(() => defaultChannelSyncState())
+  channels.git = { ...defaultChannelSyncState(), installPlugins: false, deletePlugins: true }
+  first.patch({ sync: { byChannel: channels } })
+  const persisted = JSON.parse(raw() ?? '{}') as {
+    sync?: { byChannel?: { git?: Record<string, unknown> } }
+  }
+  assert.equal(persisted.sync?.byChannel?.git?.['installPlugins'], false, 'installPlugins 必须在落盘白名单里')
+  assert.equal(persisted.sync?.byChannel?.git?.['deletePlugins'], true, '同一切片的 deletePlugins 照常落盘')
+  assert.equal(new RunStore({ storage }).getSnapshot().sync.byChannel.git.installPlugins, false, '读回仍是关')
+
+  // 2) 旧载荷（升级前顶层 sync 形状）没有该字段 → 缺省**开**；同一份载荷里 deletePlugins 仍缺省关
+  storage.setItem(STATE_KEY, JSON.stringify({
+    v: 3,
+    export: {
+      mode: 'quick', selection: [], includeSecrets: false, encrypt: false, running: false,
+      progress: null, result: null, error: null, downloaded: false, runId: null,
+    },
+    import: {
+      step: 'select', zipPath: null, selectedFileName: null, containerEncrypted: false,
+      analysis: null, plan: null, result: null, rollbackOnError: true, errors: [],
+      phase: 'preview', conflictStrategy: 'merge', conflictResolutions: {}, pathMappings: [],
+      uploading: false, running: false, progress: null, error: null, runId: null,
+    },
+    sync: { syncMode: 'default', syncSections: [] },
+  }))
+  const migrated = new RunStore({ storage }).getSnapshot().sync.byChannel.git
+  assert.equal(migrated.installPlugins, true, '旧载荷缺字段 = 开（改造前恢复就尽力装/升级插件）')
+  assert.equal(migrated.deletePlugins, false, '同一份旧载荷里的删除开关仍缺省关 —— 两个方向的回落必须相反')
 })
 
 /* ----------------- 档案面板：进行中态随模块级单例跨挂载存活（真机 bug 回归） */

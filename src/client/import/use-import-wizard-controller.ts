@@ -20,6 +20,7 @@ import type { ConsultReport } from '../../core/migration-consult.ts'
 import type { ConfigManagerApi, UploadResponse } from '../api.ts'
 import type { TranslateNS } from '../client-types.ts'
 import { runStore } from '../run-store.ts'
+import { beginFlight, isInFlight, useFlight } from '../in-flight.ts'
 import {
   buildSelectedPlan, defaultSelectionFromPlan, effectiveImportPlan, effectiveImportSelection, excludedPlanItems,
   planWriteSections, sectionsFromPlan, selectionHasItems, type Selection,
@@ -147,14 +148,19 @@ export function useImportWizardController(api: ConfigManagerApi, t: TranslateNS<
    * 防止「取消后旧请求仍把向导推进/写错误」的竞态。
    */
   const pickGeneration = useRef(0)
-  /** decrypt-archive 阶段（解锁加密容器）的本地状态（不持久化） */
-  const [unlocking, setUnlocking] = useState(false)
+  /**
+   * decrypt-archive 阶段（解锁加密容器）：一次「解密整套备份 + 接着分析」的宿主请求。
+   * 用 `in-flight`（跨挂载保留）而不是本地 state —— 切页会以 `key={panel}` 重建整棵页面，
+   * 而请求在宿主侧照跑；本地 state 一随卸载消失，用户切回来就能对着同一份容器再点一次解锁。
+   */
+  const unlocking = useFlight('import.unlock')
   const [archiveUnlockError, setArchiveUnlockError] = useState<string | null>(null)
   /** 解锁阶段密码输入（本地 state，不上报 store 的敏感持久化键） */
   const [archivePassword, setArchivePassword] = useState('')
   /** Phase 7 迁移前咨询：预览步的咨询报告（本地 state，非敏感） */
   const [consultReport, setConsultReport] = useState<ConsultReport | null>(null)
-  const [consultLoading, setConsultLoading] = useState(false)
+  /** 咨询请求本身可能跑几十秒（要读快照内容打分）：跨挂载保留，理由同 `unlocking` */
+  const consultLoading = useFlight('import.consult')
   /**
    * 预览步的两页：先「迁移前咨询」（只读结论 + 依据），点下一步才是「选择要导入的内容」。
    * 本地 state（不持久化）：换备份或重走流程时回到咨询页（见下方 zipPath effect）。
@@ -166,6 +172,20 @@ export function useImportWizardController(api: ConfigManagerApi, t: TranslateNS<
    * 本地 state（非持久化）：它描述的是「这一次 /plan 被拒了」，刷新后按当前选择重新请求即可。
    */
   const [sessionFormatBlocked, setSessionFormatBlocked] = useState(false)
+  /**
+   * 「生成导入计划」的 in-flight 信号（`in-flight` 模块：跨挂载保留，刷新即清）。
+   *
+   * 为什么必须有：兼容性页的「下一步」= 一次 `/plan`，它要跑全量 adapter 比对。
+   * 真机实测（470 MB 备份、9231 条目）该请求耗时 **104 秒**，期间宿主主线程被占满、
+   * 页面上的其它请求一起排队 —— 而此前这一步**没有任何忙碌态**：按钮不变、无 spinner、
+   * 无文案，用户看到的就是「点了没反应」，还会连点触发多份并发重活。
+   *
+   * 为什么跨挂载保留（而不是本地 state）：切页会以 `key={panel}` 重建整棵页面，`/plan`
+   * 却仍在宿主侧跑 —— 本地态一随卸载消失，用户切回来看到的就是「还没点」，再点一次
+   * 又是第二份 104 秒的重活。store 里的同一份真相同时充当重入防线（`isInFlight`），
+   * 所以不再需要 `useState` 之外的 ref 副本（两份真相迟早对不上）。
+   */
+  const planning = useFlight('import.plan')
   /** 当前处置（持久化在 run 切片里：切页签/刷新都必须保留用户的这个决定） */
   const sessionFormatDisposition: SessionFormatDisposition = imp.sessionFormatDisposition
   const setSessionFormatDisposition = (next: SessionFormatDisposition): void => {
@@ -176,7 +196,11 @@ export function useImportWizardController(api: ConfigManagerApi, t: TranslateNS<
   const sessionFormatFacts = sessionFormatFactsFromAnalysis(imp.analysis)
 
   const setPhase = (next: FlowPhase): void => {
-    runStore.patch({ import: { phase: next } })
+    // 阶段推进 = 上一阶段的失败已成过去，必须把 import.error 一起清掉。
+    // 不清的话，那条错误会跟着用户走过 conflicts / path-mapping / secrets，最后挂在确认页上
+    // ——真机现场：一个 plan 完好的确认页顶着「操作失败 尚未完成分析，请先选择备份文件」，
+    // 用户以为当前这份备份不能用（错误属于**已过去的那次动作**，不是页面状态）。
+    runStore.patch({ import: { phase: next, error: null } })
   }
 
   /* ---------- 阶段判定（纯逻辑在 src/ui/import-wizard.ts，node 可测） ---------- */
@@ -228,6 +252,11 @@ export function useImportWizardController(api: ConfigManagerApi, t: TranslateNS<
     if (file === undefined) return
     const generation = pickGeneration.current
     const next = applyPickedFile(fileSelectModel(imp.selectedFileName, uploading), file)
+    // 换文件 = 上一份备份的一切作废（含 plan/analysis）：先清内存态并 mirror 到 store，
+    // 再开始上传。否则上传这几十秒里界面还挂着上一份备份的计划，而实例已经指向新文件
+    // —— 对着幽灵计划点「下一步」会得到「尚未完成分析」（同 pendingZip 那条路径）。
+    wizard.reset()
+    runStore.syncWizard()
     // 换文件：清空上一份备份的仅内存解密状态（密码/凭据覆盖清单/容器解锁）
     runStore.patch({
       import: {
@@ -305,6 +334,11 @@ export function useImportWizardController(api: ConfigManagerApi, t: TranslateNS<
     pickGeneration.current += 1
     const generation = pickGeneration.current
     wizard.reset()
+    // reset() 只清内存态：不同步的话，store 里上一份备份的 step/zipPath/analysis/plan
+    // 会原样留着，界面上继续展示**上一份**备份的计划 —— 而实例已经被清空。用户对着这份
+    // 幽灵计划点「下一步 / 确认导入」就会撞上「尚未完成分析」。这里补一次 mirror，
+    // 让「展示的」与「能执行的」在换包的第一帧就一致（随后 selectZip 会再 mirror 新结果）。
+    runStore.syncWizard()
     runStore.patch({
       import: {
         phase: 'preview',
@@ -374,7 +408,7 @@ export function useImportWizardController(api: ConfigManagerApi, t: TranslateNS<
   useEffect(() => {
     if (step !== 'preview' || imp.zipPath === null) return
     let cancelled = false
-    setConsultLoading(true)
+    const endConsult = beginFlight('import.consult')
     api.consult({ type: 'export-zip', id: imp.zipPath })
       .then((report) => { if (!cancelled) setConsultReport(report) })
       .catch((err: unknown) => {
@@ -386,7 +420,9 @@ export function useImportWizardController(api: ConfigManagerApi, t: TranslateNS<
           runStore.syncWizard()
         }
       })
-      .finally(() => { if (!cancelled) setConsultLoading(false) })
+      // 收尾不判 cancelled：请求本身已经结束，离页那次也必须把在途标记放掉，
+      // 否则切回来的按钮永远停在「咨询中」
+      .finally(() => { endConsult() })
     return () => { cancelled = true }
   }, [step, imp.zipPath, api])
 
@@ -403,6 +439,12 @@ export function useImportWizardController(api: ConfigManagerApi, t: TranslateNS<
    * 用户改选 skip/guide 后再点同一按钮重试即可。
    */
   const goPreview = async (): Promise<void> => {
+    if (isInFlight('import.plan')) return
+    // 自愈：界面上的 analysis/zipPath 来自 store（刷新恢复、换包窗口期都可能与实例不同步），
+    // 动作入口先把缺失的补进实例，否则会对着一个「有 plan、无 analysis」的实例抛
+    // 「尚未完成分析」，而用户眼前的页面明明已经分析完了。
+    wizard.adopt({ zipPath: imp.zipPath, analysis: imp.analysis, plan: imp.plan })
+    const endPlan = beginFlight('import.plan')
     runStore.patch({ import: { error: null } })
     try {
       const plan = await wizard.confirmCompatibility()
@@ -433,15 +475,17 @@ export function useImportWizardController(api: ConfigManagerApi, t: TranslateNS<
       }
       runStore.patch({ import: { error: err instanceof Error ? err.message : String(err) } })
       runStore.syncWizard()
+    } finally {
+      endPlan()
     }
   }
 
   /** 进入 conflicts 阶段（先创建 collector） */
   const enterConflicts = (): void => {
-    // Phase 2：基于**裁剪后**的计划 —— 用户没勾的项不该把他拖进冲突解决
-    const plan = selectedPlan
-    if (plan !== null && imp.conflictCollector === null) {
-      runStore.patch({ import: { conflictCollector: new ConflictCollector(plan) } })
+    // Phase 2：基于**裁剪后**的计划 —— 用户没勾的项不该把他拖进冲突解决。
+    // 危险目标（`Conflict` + `severity:'error'`）不再就地降级：它们由决策页单独成组、逐项选边。
+    if (selectedPlan !== null && imp.conflictCollector === null) {
+      runStore.patch({ import: { plan: selectedPlan, conflictCollector: new ConflictCollector(selectedPlan) } })
     }
     setPhase('conflicts')
   }
@@ -474,12 +518,14 @@ export function useImportWizardController(api: ConfigManagerApi, t: TranslateNS<
    * 解锁请求在 Host 端顺带解出内部凭据覆盖清单（refs）一并返回，此密码直接作为
    * 解密密码交给向导——整个导入只输入这一次密码，没有第二个密码校验页面。 */
   const onUnlockArchive = async (): Promise<void> => {
+    // 与 goPreview 同一条闸门：解锁/继续分析在宿主侧照跑，切页回来再点不得发第二份
+    if (isInFlight('import.unlock')) return
     if (imp.zipPath === null) return
     // 竞态守卫：解锁/继续分析期间用户可能点「重新选择」（resetWizard 递增 pickGeneration），
     // 此时丢弃在途结果，防止晚到的 selectZip 把已重置的向导推进到 compatibility。
     const generation = pickGeneration.current
     const encryptedPath = imp.zipPath
-    setUnlocking(true)
+    const endUnlock = beginFlight('import.unlock')
     setArchiveUnlockError(null)
     try {
       const outcome = await unlockArchiveThenAnalyze({
@@ -528,12 +574,16 @@ export function useImportWizardController(api: ConfigManagerApi, t: TranslateNS<
       // 不再适用，nextFlowPhase 取第一项——conflicts、path-mapping、secrets 或 confirm。
       runStore.patch({ import: { phase: 'preview' } })
     } finally {
-      setUnlocking(false)
+      endUnlock()
     }
   }
 
   /** Confirm 执行：confirm=true（安全阀）+ 用户回滚策略 */
   const execute = async (opts?: { retry?: boolean }): Promise<void> => {
+    // 自愈（同 goPreview）：确认页的 plan/analysis 可能只存在于 store 里 —— 例如刷新后
+    // 实例按持久化快照重建失败、或宿主 run 丢失时 reset() 清过实例。先把 store 里
+    // 已有的补回去，再判前置条件，避免「页面有 1224 个条目却报尚未完成分析」。
+    wizard.adopt({ zipPath: imp.zipPath, analysis: imp.analysis, plan: imp.plan })
     runStore.patch({ import: { error: null, running: true, skipRequested: false } })
     // m3：请求进行期间经 /runs 发现 runId 并轮询 /progress（500ms）显示真实进度
     runStore.watchRunning('import', 500)
@@ -623,6 +673,8 @@ export function useImportWizardController(api: ConfigManagerApi, t: TranslateNS<
     progress,
     error,
     uploading,
+    /** 「生成导入计划」的 in-flight（兼容性页按钮的 loading 源，见 goPreview） */
+    planning,
     running,
     rollbackOnError,
     conflictCollector,
@@ -656,7 +708,6 @@ export function useImportWizardController(api: ConfigManagerApi, t: TranslateNS<
     skipCurrent,
     resetWizard,
     unlocking,
-    setUnlocking,
     archiveUnlockError,
     setArchiveUnlockError,
     archivePassword,
@@ -664,7 +715,6 @@ export function useImportWizardController(api: ConfigManagerApi, t: TranslateNS<
     consultReport,
     setConsultReport,
     consultLoading,
-    setConsultLoading,
     previewStage,
     setPreviewStage,
     /** T1：会话格式处置（当前值 / setter / 事实 / 阻断态） */

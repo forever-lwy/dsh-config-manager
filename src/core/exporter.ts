@@ -15,13 +15,17 @@ import { buildChecksums } from '../utils/hashing.ts';
 import { stringifyJsonSafe } from '../utils/json.ts';
 import { buildManifest, CHECKSUMS_FILE, MANIFEST_FILE, EXPORTER_NAME } from '../schema/manifest.ts';
 import { SECTION_JSON_PATHS, SECTION_FILE_PREFIXES, isFileSection } from '../schema/config.ts';
+import { PACKAGE_META_PREFIX } from '../schema/coverage-map.ts';
 import { DEFAULT_SENSITIVE_RELS, refreshVault } from '../security/vault.ts';
 import { isSensitiveHomeRel } from '../utils/paths.ts';
-import { writeZip } from '../utils/zip.ts';
+import { planZipWrite, writeZip, BUNDLE_ZIP_LIMITS, type ZipSafetyLimits } from '../utils/zip.ts';
+import { assertBundlePeakBytes, estimateExportPeakBytes, maxSectionEntryBytes, sectionBytesOf, type BundleMemoryBudget } from './bundle-memory.ts';
 import { formatDateOnly } from '../utils/time.ts';
 import { msgOf } from './messages.ts';
+import { packMcpValues } from '../security/mcp-values.ts';
 import { sanitizeSectionData } from './section-sanitize.ts';
 import { engineMsg } from './messages-core.ts';
+import { clearCoverageAuditCache } from './coverage-audit.ts';
 import { declareBundledSessionsInWorkspaces, normalizeSessionLimit, sessionIdKey } from './session-select.ts';
 // issue #45 连带匹配的第二判据：工作区 path 的 cwd 目录键（DSH 的 sessionIds 覆盖率很低，见 coupleSessionWorkspaces）
 import { projectKeyOf } from './session-meta.ts';
@@ -57,6 +61,10 @@ export interface ExporterOptions {
   encryption?: EncryptionProvider | null;
   /** 插件自身版本（manifest.exporter.version） */
   exporterVersion?: string;
+  /** 整包内存预算闸门（缺省读 os.freemem()；测试注入小阈值，见 core/bundle-memory.ts） */
+  memoryBudget?: BundleMemoryBudget;
+  /** 写侧整包限额（缺省 BUNDLE_ZIP_LIMITS；测试注入小值构造「两分区合计超限」） */
+  bundleLimits?: ZipSafetyLimits;
   now?: () => Date;
   /** 消息翻译器（缺省 ctx.msg ?? zh） */
   msg?: MsgFunc;
@@ -196,6 +204,8 @@ export class Exporter {
   private readonly msg: MsgFunc;
   private readonly onSection: ((info: SectionProgress) => void) | undefined;
   private readonly vaultDataDir: string;
+  private readonly memoryBudget: BundleMemoryBudget | undefined;
+  private readonly bundleLimits: ZipSafetyLimits;
 
   constructor(opts: ExporterOptions) {
     this.ctx = opts.ctx;
@@ -207,6 +217,8 @@ export class Exporter {
     this.msg = opts.msg ?? msgOf(opts.ctx);
     this.onSection = opts.onSection;
     this.vaultDataDir = opts.vaultDataDir ?? path.join(opts.ctx.homeDir, 'dsh-config-manager');
+    this.memoryBudget = opts.memoryBudget;
+    this.bundleLimits = opts.bundleLimits ?? BUNDLE_ZIP_LIMITS;
   }
 
   /**
@@ -311,6 +323,7 @@ export class Exporter {
 
     // 2. 逐 adapter 收集（导出数据）
     const sections: ExportSection[] = [];
+    const mcpSecrets = new Map<string, string>();
     const effectiveOptions: ExportOptions = effectiveIncludeItems === options.includeItems
       ? options
       : { ...options, includeItems: effectiveIncludeItems };
@@ -328,6 +341,9 @@ export class Exporter {
 
     // m1 埋点：每导出一个分区前上报真实进度（onSection 抛错不得中断导出）
     let sectionIndex = 0;
+    /** 已驻留的分区数据字节（内存闸门用；只加不减，见 core/bundle-memory.ts） */
+    let residentBytes = 0;
+    let maxEntryBytes = 0;
     for (const adapter of this.adapters) {
       if (!selected.includes(adapter.id)) continue;
       sectionIndex += 1;
@@ -338,7 +354,9 @@ export class Exporter {
       }
       let section: ExportSection;
       try {
-        section = await adapter.export(this.ctx, effectiveOptions);
+        const values = includeSecrets ? new Map<string, string>() : undefined;
+        section = await adapter.export(this.ctx, values ? { ...effectiveOptions, mcpSecrets: values } : effectiveOptions);
+        for (const [key, value] of values ?? []) mcpSecrets.set(key, value);
       } catch (err) {
         // 单个分区失败不拖垮整体（§34.17）；如实告警并跳过
         warnings.push(this.msg('export.sectionFailed', { adapter: adapter.id, reason: err instanceof Error ? err.message : String(err) }));
@@ -386,6 +404,10 @@ export class Exporter {
       sections.push({ ...section, data: sanitized });
       included.push({ section: adapter.id, counts: section.counts });
       warnings.push(...section.warnings);
+      // 3b. 内存闸门：每收一个分区复核一次（写盘还要 deflate 输出，越早停手越少拖后续分区进内存）。
+      residentBytes += sectionBytesOf(sanitized);
+      maxEntryBytes = Math.max(maxEntryBytes, maxSectionEntryBytes(sanitized));
+      assertBundlePeakBytes(estimateExportPeakBytes(residentBytes, maxEntryBytes), this.memoryBudget, this.msg, 'export');
     }
 
     // issue #45 ③（真机事故加固）：导出会话时让包**自洽** —— 把本次真正带走的会话 id 声明进所属工作区记录。
@@ -437,6 +459,13 @@ export class Exporter {
             count: String(droppedSensitive), sample: droppedSample,
           }));
         }
+        // 包内元数据（extras 的 symlinks.json / excluded.json）：**不**放进分区前缀，而是 zip 根
+        // `meta/<sectionId>/<name>`（见 `coverage-map.ts` 的 `PACKAGE_META_PREFIX`）。理由：extras 的
+        // 包内相对路径与 home 相对路径 1:1，若载体也落在 `extras/` 下，用户 home 里真有一个顶层
+        // `symlinks.json` 就会撞成同名 zip 条目。放在 `meta/` 下既不撞名，也仍被 checksums 逐条校验。
+        for (const meta of section.metaFiles ?? []) {
+          entries.push({ name: `${PACKAGE_META_PREFIX}${section.sectionId}/${meta.relativePath}`, data: meta.data });
+        }
         continue;
       }
       const jsonPath = SECTION_JSON_PATHS[section.sectionId];
@@ -446,6 +475,40 @@ export class Exporter {
         data: Buffer.from(stringifyJsonSafe(section.data, { space: 2 }), 'utf8'),
       });
     }
+
+    // 4a. extras 写侧体积复核（计划 §3h / RT4-2）：压缩比只有压完才知道，而 manifest 与 checksums
+    //     必须在写盘前定稿（读侧按 checksums 逐条校验，缺一条就是坏包）。所以在**生成 checksums 之前**
+    //     先度量一遍，把「本包读侧限额（BUNDLE_ZIP_LIMITS）必然拒绝」的 extras 单元整块剔掉，清单交给 manifest.extrasSkipped。
+    //     既有分区（unitOf 返回 undefined）永不剔除，但仍然计入累计量（`planZipWrite` 的边界语义）。
+    //     代价：仅当本包含 extras 条目时，被复核条目压缩两遍（度量 + 写出）；其余分区零开销。
+    const extrasPrefix = SECTION_FILE_PREFIXES.extras ?? 'extras/';
+    // 包内元数据不是单元：它们落在 `meta/` 下（`PACKAGE_META_PREFIX`），永不命中 `extrasPrefix`，
+    // 所以不需要额外排除；预算复核只按 extras 单元判。
+    const extrasPlan = entries.some((e) => e.name.startsWith(extrasPrefix))
+      ? await planZipWrite(entries, this.bundleLimits, (name) => (name.startsWith(extrasPrefix) ? name : undefined))
+      : null;
+    if (extrasPlan !== null && extrasPlan.skipped.length > 0) {
+      entries.splice(0, entries.length, ...extrasPlan.kept);
+    }
+    // 4b. 写侧整包总量闸（t36 的第二半）：分区闸是 **per-adapter** 的，两分区各 1.9 GiB 合计 3.8 GiB 也放行；
+    //     而读侧 maxTotalBytes 只认 2 GiB ⇒ 不在这里硬失败，就会产出一个「自家导入必拒」的包。
+    //     不做静默剔除：宁可明确失败，也不给用户半个包。
+    const bundleTotalBytes = entries.reduce((sum, e) => sum + e.data.length, 0);
+    const bundleMaxTotal = this.bundleLimits.maxTotalBytes ?? (BUNDLE_ZIP_LIMITS.maxTotalBytes as number);
+    if (bundleTotalBytes > bundleMaxTotal) {
+      const mib = (n: number): number => Math.max(1, Math.round(n / (1024 * 1024)));
+      throw new Error(this.msg('export.bundleTooLarge', { actual: mib(bundleTotalBytes), limit: mib(bundleMaxTotal) }));
+    }
+
+    // 预算跳过清单：收集侧（单文件/累计/条目/长路径）+ 写侧（压缩比）= 同一份 `manifest.extrasSkipped`
+    const extrasSkipped: NonNullable<Manifest['extrasSkipped']> = [
+      ...sections.flatMap((section) => section.extrasSkipped ?? []),
+      ...(extrasPlan?.skipped ?? []).map((skip) => ({
+        path: skip.name.slice(extrasPrefix.length),
+        bytes: skip.bytes,
+        reason: skip.reason,
+      })),
+    ];
 
     // secrets.enc：有加密提供者即生成。includeSecrets=true 时加密真实的凭据原文；
     // 只勾选加密（不导出密钥）时加密空内容占位，备份仍标记 encrypted（导入需密码），
@@ -464,6 +527,7 @@ export class Exporter {
       } else {
         plaintext = '';
       }
+      plaintext = packMcpValues(plaintext, mcpSecrets);
       const result = await this.encryption.encrypt(plaintext);
       entries.push({ name: 'security/secrets.enc', data: result.blob });
       encryption = result.info;
@@ -508,11 +572,16 @@ export class Exporter {
       encryption,
       exportedAt: this.now().toISOString(),
     });
+    // 预算超限清单是「可缺省」字段（计划 §5）：为空即不写，旧包/无 extras 的包字节不变。
+    if (extrasSkipped.length > 0) manifest.extrasSkipped = extrasSkipped;
     entries.push({ name: MANIFEST_FILE, data: Buffer.from(stringifyJsonSafe(manifest, { space: 2 }), 'utf8') });
 
     // 7. 落盘
     const outPath = options.outPath ?? defaultOutPath(this.now());
     await writeZip(outPath, entries);
+    // 体检缓存失效（计划 D11 三处之一）：导出会在 vault 刷新 / 快照落盘后改变盘面事实，
+    // 之前算出的覆盖率结论可能已过期 —— 成功写出包即失效一次，下一次查询重算。
+    clearCoverageAuditCache();
     const stat = await fs.stat(outPath);
 
     // 日志不泄值：只记分区与命中数量

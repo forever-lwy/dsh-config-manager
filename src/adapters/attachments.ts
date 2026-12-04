@@ -19,9 +19,10 @@
  * 失败方向：会话日志读不出来 / zstd 解不开 ⇒ **退回整库 + 明确告警**（keep=null）。
  * 宁可多带 233 MB，也不静默交出一个「备份成功但图片全丢」的包。
  */
-import { FileCollectionAdapter } from './file-collection.ts';
+import { FileCollectionAdapter, formatBytes } from './file-collection.ts';
 import { listFilesDetailed } from './link-report.ts';
 import { msgOf } from '../core/messages.ts';
+import { iterateLogTextFromFile } from '../core/session-stream.ts';
 import './messages.ts';
 import { isSessionLogFileName, normalizeSessionLimit, sessionIdKey } from '../core/session-select.ts';
 import { attachmentIdOfRelPath, extractAttachmentRefs, type AttachmentRefMeta } from '../utils/attachment-refs.ts';
@@ -31,12 +32,43 @@ import {
   saveAttachmentRefCache,
   type AttachmentRefCache,
 } from './attachment-index-cache.ts';
-import type { ExportOptions, ExportUnit, HostContext, ImportContext, PlanItem } from '../core/types.ts';
+import type {
+  ExportOptions,
+  ExportSection,
+  ExportUnit,
+  HostContext,
+  ImportContext,
+  PlanItem,
+  SectionPreview,
+} from '../core/types.ts';
 import type { FilesSection } from '../schema/types.ts';
 import { toPosixRel } from './units.ts';
 
 /** 逐批并发读日志的批大小：会话库可能有上千个日志，一次性开满会打爆 libuv 线程池。 */
 const READ_BATCH = 8;
+
+/**
+ * 单对象体积**可见性**阈值（计划 §4 D4：不设硬上限，只加可见性）。
+ *
+ * 为什么是 100 MiB：附件库里绝大多数是几十 KB 的截图，单个对象破 100 MiB 只可能是视频/大压缩包，
+ * 它会让整包体积与导出耗时明显跳一档，用户值得提前知道。
+ * 为什么不设硬闸：附件是「会话引用过的用户数据」，静默丢掉一个 200 MiB 的视频比慢更糟 ——
+ * 这里只保证「慢」是可知的。
+ */
+export const ATTACHMENT_WARN_UNIT_BYTES = 100 * 1024 * 1024;
+
+/** 附件总量可见性阈值（同 D4：只可见、不阻断）。500 MiB ≈ 常规附件库的 2 倍，超过即提示收窄范围。 */
+export const ATTACHMENT_WARN_TOTAL_BYTES = 500 * 1024 * 1024;
+
+/** 体积告警里最多列出的对象数（与闸门告警 `MAX_UNITS_PER_GATE_WARNING` 同口径，避免把报告撑爆）。 */
+const MAX_OVER_UNITS_SHOWN = 5;
+
+/** `FilesSection.files` 的字节合计（`data` 已是入包字节，零额外 I/O）。 */
+function totalFileBytes(files: readonly { data: Uint8Array }[]): number {
+  let total = 0;
+  for (const file of files) total += file.data.byteLength;
+  return total;
+}
 
 /**
  * 附件单元的短展示名：`sha256:abcd1234…`。
@@ -85,6 +117,26 @@ interface ScanCache {
 let scanCache: ScanCache | null = null;
 
 /**
+ * 宿主 fs 门面的进程内身份（WeakMap 自增号）。
+ *
+ * 为什么缓存键除了 `homeDir` 还要它：同一个 `homeDir` 字符串可以配不同门面（单测的内存 fs、
+ * 宿主按分区给出的不同视图），而不同档案也可能出现同一段文本形态。把门面身份并进键，命中就只
+ * 发生在「确实是同一份物理存储」时 —— 缓存是加速器，宁可少命中，绝不能答错人。
+ */
+const fsIdentities = new WeakMap<object, number>();
+let nextFsIdentity = 0;
+function identityOf(fs: object): number {
+  const known = fsIdentities.get(fs);
+  if (known !== undefined) return known;
+  nextFsIdentity += 1;
+  fsIdentities.set(fs, nextFsIdentity);
+  return nextFsIdentity;
+}
+
+/** 预热只排期一次（见 `scheduleAttachmentRefWarmup`）：多档案/多实例共享同一进程时不叠加。 */
+let warmupScheduled = false;
+
+/**
  * 归属扫描的日志条数上限（预览富化用）。
  *
  * 富化必须**有界**：它挂在只读预览端点上，超出上限就放弃归属（界面退回扁平渲染），
@@ -94,29 +146,82 @@ const ENRICH_MAX_LOGS = 2000;
 
 async function scanKeyOf(ctx: HostContext, logs: readonly string[]): Promise<string | null> {
   const mtime = ctx.fs.mtimeMs;
-  if (mtime === undefined) return null;
+  const statInfo = ctx.fs.statInfo;
+  /**
+   * 键的取法（同一份语义，两条通道）：`mtimeMs` 优先，缺它就退回 `statInfo` 的 `mtime+size`。
+   *
+   * 为什么必须有退路：宿主门面的 `mtimeMs` 是**可选**能力（types.ts 的 FileSystemFacade）。
+   * 它缺席时旧实现直接返回 `null` ⇒ 进程内 TTL 记忆与「mtime 未变就跳过解码」同时失效，
+   * 于是**每次**预览都要重新解压整库日志（本机实测 8.7 s，用户报障「历史对话分区加载慢」）。
+   * `statInfo` 是另一条可选能力，绝大多数宿主都有；两条都没有才真的没法算键。
+   *
+   * 键里**必须**带 home 维度：`logs` 是 home 相对路径，`scanCache` 却是进程级单例 ——
+   * 两套 home 下同名日志的「相对路径 + mtime + size」可以逐项相同（复制档案后尤其常见），
+   * 只按相对路径拼键会让第二个 home 直接复用第一个 home 的索引，把「谁引用哪个附件」答成
+   * 别人的（引用面会因此整分区空掉）。落盘缓存不受影响：它在 home 内的
+   * `dsh-config-manager/cache/` 下，天然按 home 隔离。
+   */
+  if (mtime === undefined && statInfo === undefined) return null;
   const parts: string[] = [];
+  const keyOf = async (posix: string): Promise<string | null> => {
+    try {
+      if (statInfo !== undefined) {
+        const info = await statInfo.call(ctx.fs, posix);
+        return info === null ? null : `${posix}:${String(info.mtimeMs)}:${String(info.size)}`;
+      }
+      return `${posix}:${String(await mtime!.call(ctx.fs, posix))}`;
+    } catch {
+      return null;
+    }
+  };
   for (let i = 0; i < logs.length; i += READ_BATCH) {
     const batch = logs.slice(i, i + READ_BATCH);
-    const times = await Promise.all(batch.map(async (rel) => {
-      const posix = toPosixRel(rel);
-      try {
-        return `${posix}:${String(await mtime.call(ctx.fs, posix))}`;
-      } catch {
-        return null;
-      }
-    }));
+    const times = await Promise.all(batch.map(async (rel) => keyOf(toPosixRel(rel))));
     for (const part of times) {
       if (part === null) return null;
       parts.push(part);
     }
   }
-  return parts.join('|');
+  return `${ctx.homeDir}\u0000${String(identityOf(ctx.fs))}\u0000${parts.join('|')}`;
 }
 
 /** 测试用：清空引用面缓存。生产失效只靠 mtime 键与 TTL，不靠这里。 */
 export function resetAttachmentsScanCache(): void {
   scanCache = null;
+}
+
+/**
+ * 挂载后在**后台**把引用面索引建好（一次会话库全扫），让用户第一次点开预览就走增量通道。
+ *
+ * 为什么需要：抽引用面必须整份解压日志（本机 301 MB / 42 万帧约 7–9 s，纯 CPU），
+ * 而这份索引恰恰是预览里最慢的一段 —— 用户第一次打开「历史对话」要等它。落盘缓存只保证
+ * **第二次**起变快，第一次仍要等；在挂载后空闲时先算一遍，就把这 7–9 s 挪到了用户看不见的地方。
+ *
+ * 四条纪律：
+ * 1. **延后 + 让路**：延迟 `delayMs`（缺省 10 s）才动手，避开插件挂载时的启动高峰；
+ *    `timer.unref()` 不让它拖住进程退出。
+ * 2. **只做一次**：进程内一个布尔锁；重复挂载（多档案/多实例）不叠加。
+ * 3. **绝不失败**：任何异常都吞掉（缓存只是加速，不是事实来源）；读不到日志就什么也不做。
+ * 4. **可关**：`DCM_DISABLE_PREVIEW_WARMUP=1` 直接不排期（测试与排查时用）。
+ */
+export function scheduleAttachmentRefWarmup(ctx: HostContext, delayMs = 10_000): void {
+  if (warmupScheduled) return;
+  warmupScheduled = true;
+  if (process.env['DCM_DISABLE_PREVIEW_WARMUP'] === '1') return;
+  const timer = setTimeout(() => {
+    void (async () => {
+      try {
+        const listing = await listFilesDetailed(ctx.fs, 'sessions');
+        const logs = listing.paths.filter((rel) => isSessionLogFileName(toPosixRel(rel).split('/').pop() ?? ''));
+        if (logs.length === 0 || logs.length > ENRICH_MAX_LOGS) return;
+        await loadRefIndex(ctx, logs);
+      } catch {
+        /* 预热失败不影响任何功能：预览仍会自己扫一遍 */
+      }
+    })();
+  }, delayMs);
+  // 不让排队中的预热拖住建进程退出（Node 与宿主都不该等它）
+  (timer as unknown as { unref?: () => void }).unref?.();
 }
 
 /**
@@ -128,6 +233,16 @@ export function resetAttachmentsScanCache(): void {
  */
 export function refsOfLogBytes(bytes: Uint8Array): Map<string, AttachmentRefMeta> | null {
   const out = new Map<string, AttachmentRefMeta>();
+  // 「有没有 zstd 魔数」必须**先判**、再决定走哪条解析：`scanZstdFrames` 对非空、非 zstd 的
+  // 输入直接抛 `invalid frame magic`（它别处也吃这个契约，不改），于是下面那层 catch 会把
+  // 任何历史明文的会话日志判成「读不出」⇒ 引用面整库降级（不丢对象但载荷虚高，还多一条
+  // `sync.attachmentsRefUnreadable` 告警）。魔数在 = 交帧扫描；不在 = 明文层级，直接按文本抽。
+  if (!hasZstdMagic(bytes)) {
+    for (const [id, meta] of extractAttachmentRefs(Buffer.from(bytes).toString('utf8'))) {
+      out.set(id, { ...meta });
+    }
+    return out;
+  }
   let scan: ReturnType<typeof scanZstdFrames>;
   try {
     scan = scanZstdFrames(bytes);
@@ -138,12 +253,7 @@ export function refsOfLogBytes(bytes: Uint8Array): Map<string, AttachmentRefMeta
   if (frames.length === 0) {
     // 有 zstd 魔数却一帧都切不出来 = 日志损坏。**不能**当成「零引用」：
     // 那会让一次坏日志静默缩小备份范围（用户看到「成功」而图片没进包）。
-    if (hasZstdMagic(bytes)) return null;
-    // 非 zstd 会话日志（历史明文层级）：直接按文本抽，不用解压。
-    for (const [id, meta] of extractAttachmentRefs(Buffer.from(bytes).toString('utf8'))) {
-      out.set(id, { ...meta });
-    }
-    return out;
+    return null;
   }
   for (const frame of frames) {
     try {
@@ -176,6 +286,29 @@ async function refsOfLog(ctx: HostContext, homeRel: string): Promise<Map<string,
   return refsOfLogBytes(bytes);
 }
 
+/** 日志文件（旁路临时文件）→ 引用附件：逐帧流式解析，不把整份日志读进内存。
+ *
+ * 与 refsOfLogBytes 的合并语义逐条对齐（同一附件保留首个非空声明）；解不开返回 null ——
+ * 调用方必须按「归属不可知」降级，绝不把一次失败当成「零引用」。
+ */
+async function refsOfLogFile(filePath: string): Promise<Map<string, AttachmentRefMeta> | null> {
+  const out = new Map<string, AttachmentRefMeta>();
+  try {
+    for await (const text of iterateLogTextFromFile(filePath)) {
+      for (const [id, meta] of extractAttachmentRefs(text)) {
+        const prev = out.get(id);
+        out.set(id, {
+          ...(prev?.mediaType !== undefined ? { mediaType: prev.mediaType } : meta.mediaType !== undefined ? { mediaType: meta.mediaType } : {}),
+          ...(prev?.bytes !== undefined ? { bytes: prev.bytes } : meta.bytes !== undefined ? { bytes: meta.bytes } : {}),
+          ...(prev?.name !== undefined ? { name: prev.name } : meta.name !== undefined ? { name: meta.name } : {}),
+        });
+      }
+    }
+  } catch {
+    return null;
+  }
+  return out;
+}
 /** 日志的相对路径 → 会话单元裸键（`<projectKey>/<sessionDir>`，与 sessions 单元的 id 同构）。 */
 function unitKeyOfLog(rel: string): string | null {
   const parts = toPosixRel(rel).split('/');
@@ -295,6 +428,78 @@ export class AttachmentsAdapter extends FileCollectionAdapter {
   }
 
   /**
+   * 附件单元的剔除清单必须带**全部** relativePath（`ExportSection.droppedUnits[].paths`，计划 §4 D4）。
+   *
+   * 为什么只有这里要填：同一 `sha256:<hex>` 在附件库里可能折叠多条相对路径
+   * （`v1/file-objects/<sha>` 与 `v1/files/<sha>/<name>`，字节还不同），单元 id 反推不出成员；
+   * 会话/技能这类单元 id 本身就是路径前缀，再抄一遍成员没有新信息。
+   */
+  protected override droppedUnitPaths(_unitId: string, relPaths: readonly string[]): string[] {
+    return [...relPaths];
+  }
+
+  /** 单对象体积可见性阈值（生产不覆写；测试用子类压低，同 `sectionByteLimit()` 的理由）。 */
+  protected attachmentWarnUnitBytes(): number {
+    return ATTACHMENT_WARN_UNIT_BYTES;
+  }
+
+  /** 附件总量可见性阈值（同上）。 */
+  protected attachmentWarnTotalBytes(): number {
+    return ATTACHMENT_WARN_TOTAL_BYTES;
+  }
+
+  /**
+   * 体积可见性告警（D4：**不设硬上限，只让体积可见**）。
+   *
+   * 统计口径 = **将入包**的对象（`units` 来自导出产物本身），不扫全库：库里还有大量本轮不进包的
+   * 孤儿对象（没有任何会话引用），把它们算进来只会让告警失真。
+   */
+  private sizeWarnings(ctx: HostContext, units: readonly ExportUnit[], totalBytes: number): string[] {
+    const msg = msgOf(ctx);
+    const out: string[] = [];
+    const unitLimit = this.attachmentWarnUnitBytes();
+    const over = units
+      .filter((unit) => unit.sizeBytes > unitLimit)
+      .sort((a, b) => b.sizeBytes - a.sizeBytes);
+    if (over.length > 0) {
+      const shown = over
+        .slice(0, MAX_OVER_UNITS_SHOWN)
+        .map((unit) => `${unit.label} (${formatBytes(unit.sizeBytes)})`);
+      const rest = over.length - shown.length;
+      out.push(msg('export.attachmentsLargeUnit', {
+        count: String(over.length),
+        limit: formatBytes(unitLimit),
+        max: formatBytes(over[0]?.sizeBytes ?? 0),
+        detail: (rest > 0 ? [...shown, `(+ ${rest})`] : shown).join(', '),
+      }));
+    }
+    const totalLimit = this.attachmentWarnTotalBytes();
+    if (totalBytes > totalLimit) {
+      out.push(msg('export.attachmentsLargeTotal', {
+        total: formatBytes(totalBytes),
+        limit: formatBytes(totalLimit),
+      }));
+    }
+    return out;
+  }
+
+  /** 导出：补体积可见性告警（`super.export` 的单元与字节数就是入包口径，不重复读盘）。 */
+  override async export(ctx: HostContext, options: ExportOptions): Promise<ExportSection<FilesSection>> {
+    const section = await super.export(ctx, options);
+    const extra = this.sizeWarnings(ctx, this.listUnits(section), totalFileBytes(section.data.files ?? []));
+    if (extra.length === 0) return section;
+    return { ...section, warnings: [...section.warnings, ...extra] };
+  }
+
+  /** 预览：告警必须与导出逐字相同 —— 预览说的「会带多大」就是用户勾选的依据。 */
+  override async preview(ctx: HostContext, options: ExportOptions): Promise<SectionPreview<FilesSection>> {
+    const view = await super.preview(ctx, options);
+    const extra = this.sizeWarnings(ctx, view.items, view.sizeBytes);
+    if (extra.length === 0) return view;
+    return { ...view, section: { ...view.section, warnings: [...view.section.warnings, ...extra] } };
+  }
+
+  /**
    * 导入侧富化（2026-11-21 用户要求「导入功能也适配」）：把包内附件对象挂到**引用它的会话**
    * 下面，并显示会话日志里记下的真实文件名。
    *
@@ -309,7 +514,7 @@ export class AttachmentsAdapter extends FileCollectionAdapter {
   override async analyzeImport(data: FilesSection, ctx: ImportContext): Promise<PlanItem[]> {
     const items = await super.analyzeImport(data, ctx);
     if (items.length === 0) return items;
-    const index = this.refsFromPackage(ctx);
+    const index = await this.refsFromPackage(ctx);
     if (index === null) return items;
     const prefix = this.id + ':';
     return items.map((item) => {
@@ -335,19 +540,26 @@ export class AttachmentsAdapter extends FileCollectionAdapter {
    * 返回 null = 归属不可知，调用方退回扁平：任一引用了附件的日志解不开（半份引用当不得完整），
    * 或日志条数超出预览上限。降级方向只能往「少嵌套」，绝不能往「少显示」。
    */
-  private refsFromPackage(ctx: ImportContext): AttachmentRefIndex | null {
+  private async refsFromPackage(ctx: ImportContext): Promise<AttachmentRefIndex | null> {
     const sessions = ctx.sections.get('sessions');
     if (!isFilesSection(sessions)) return null;
-    const logs: Array<{ key: string; data: Uint8Array }> = [];
+    const logs: Array<{ key: string; rel: string; data: Uint8Array; external?: { path: string; size: number } }> = [];
     for (const file of sessions.files) {
       // 分区内相对路径不带 `sessions/` 前缀，补上再走 unitKeyOfLog —— 与导出侧（homeRel）同构。
-      const key = unitKeyOfLog(`sessions/${toPosixRel(file.relativePath)}`);
-      if (key !== null) logs.push({ key, data: file.data });
+      const rel = toPosixRel(file.relativePath);
+      const key = unitKeyOfLog(`sessions/${rel}`);
+      if (key !== null) logs.push({ key, rel, data: file.data, external: ctx.externalEntries?.get(rel) });
     }
     if (logs.length === 0 || logs.length > ENRICH_MAX_LOGS) return null;
     const index: AttachmentRefIndex = new Map();
     for (const log of logs) {
-      const refs = refsOfLogBytes(log.data);
+      // 命中会话扫描摘要、且摘要说这条日志**零引用** ⇒ 结果与「解出来得到空表」逐字相同，
+      // 不必再解一遍（同一份日志在一次分析里被第三遍解码，实测 6.28 s）。
+      // 只在「零引用」时短路：摘要里没有每个引用的 mediaType/name，有引用时仍要自己解，
+      // 否则导入树上的真名会退化成 sha 短哈希。未命中 / 没有摘要一律照旧解码 ——
+      // 没有共享数据 ≠ 这条日志没有引用。
+      if (ctx.sharedLogScan?.get(log.rel)?.attachmentIds.size === 0) continue;
+      const refs = log.external !== undefined ? await refsOfLogFile(log.external.path) : refsOfLogBytes(log.data);
       if (refs === null) return null;
       addRefs(index, log.key, refs);
     }

@@ -6,6 +6,7 @@
  * 回滚时 existed=true 的条目如实标记「值需人工补录」。
  */
 import { engineMsg } from './messages-core.ts';
+import { splitRootRef } from './plugin-data-registry.ts';
 import fs from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -16,6 +17,7 @@ import { normalizePath } from '../utils/paths.ts';
 import { atomicWriteFile } from '../utils/atomic-write.ts';
 import { SECTION_IDS, isFileSection } from '../schema/config.ts';
 import { isPatchLayerRel, PROFILE_PATCH_FILENAME, USER_PATCH_FILE } from './patch-layers.ts';
+import { isArmoryTokenRef } from './armory-tokens.ts';
 import { MCP_CONNECTOR_STORE_REL } from './mcp-connector-store.ts';
 import type { SectionId } from '../schema/types.ts';
 import type {
@@ -148,6 +150,9 @@ const FILE_BASES: Partial<Record<SectionId, string>> = {
   sessions: 'sessions',
   // P1：附件库（宿主 attachments 服务的存储根，$DSH_HOME 内）
   attachments: 'attachments',
+  // 附加文件：baseDir '' = home 根，ref 是**完整的 home 相对路径**
+  // （未被其它分区归属的顶层条目，如 notes/ 或 todo.md）
+  extras: '',
   self: 'dsh-config-manager',
 };
 
@@ -214,11 +219,20 @@ export function fsForSection(ctx: HostContext, adapter: SectionId): FileSystemFa
   return ctx.homeFs;
 }
 
-/** 解析文件类目标的绝对路径（引擎通用快照与回滚共用） */
+/**
+ * 解析文件类目标的绝对路径（引擎通用快照与回滚共用）。
+ *
+ * 必须与适配器共用同一份 ref 编解码（@$/ 前缀 = $DSH_HOME 内路径）：只按「系统 home 相对
+ * 路径」拼会把 @$/storages/x.json 解析成 <osHome>/@$/storages/x.json —— 那个路径必然不存在，
+ * 于是导入前快照记成 existed:false（既有文件一个字节都没备份）、失败回滚去删不存在的路径
+ * （真实文件留在导入后的新值上）。审计 AU-2 就是这个形状。
+ */
 export function resolveFileTarget(ctx: HostContext, adapter: SectionId, ref: string): string {
   // 系统 home 根的分区：整体换根（plugins 的两个 profile 特例与它们互不相干）
   if (sectionFileRoot(adapter) === 'osHome') {
-    return path.join(osHomeDirOf(ctx), FILE_BASES[adapter] ?? '', ref);
+    const parsed = splitRootRef(ref);
+    if (parsed !== null && parsed.root === 'dshHome') return path.join(ctx.homeDir, parsed.rel);
+    return path.join(osHomeDirOf(ctx), FILE_BASES[adapter] ?? '', parsed !== null ? parsed.rel : ref);
   }
   // plugins 分区的 pnpm-workspace.yaml：位于 profiles/<profile>/ 下（非 FILE_BASES 静态基准）
   if (adapter === 'plugins' && ref === 'pnpm-workspace.yaml') {
@@ -235,6 +249,26 @@ export function resolveFileTarget(ctx: HostContext, adapter: SectionId, ref: str
   }
   const base = FILE_BASES[adapter] ?? '';
   return path.join(ctx.homeDir, base, ref);
+}
+
+/**
+ * 文件类目标的「绝对路径 + 该用的门面 + 根内相对路径」。
+ *
+ * 门面必须跟着 ref 的根走，不能只看分区：同一分区里 @$/ 前缀落在 $DSH_HOME（门面 ctx.fs），
+ * 裸路径落在系统 home（门面 homeFs）。用错门面的后果是「读不到 → 静默降级」或「写错根」。
+ */
+export function resolveFileTargetWithFs(
+  ctx: HostContext, adapter: SectionId, ref: string,
+): { fs: FileSystemFacade; abs: string; rel: string } {
+  const parsed = sectionFileRoot(adapter) === 'osHome' ? splitRootRef(ref) : null;
+  if (parsed !== null && parsed.root === 'dshHome') {
+    return { fs: ctx.fs, abs: path.join(ctx.homeDir, parsed.rel), rel: parsed.rel };
+  }
+  return {
+    fs: fsForSection(ctx, adapter),
+    abs: resolveFileTarget(ctx, adapter, ref),
+    rel: parsed !== null ? parsed.rel : ref,
+  };
 }
 
 /**
@@ -318,7 +352,7 @@ function collectTargets(plan: ImportPlan): SnapshotTarget[] {
     if (!planItemWritesTarget(item) || item.target === undefined) continue;
     // issue #71：patch 行目标带层（同一 lineId 可能在两层各有一行）→ 去重键必须含层，
     // 否则 profile 层的行会被 home 层的同名行吞掉，快照少记一条、回滚少还原一条。
-    const key = `${item.target.adapter}\u0000${item.target.file ?? ''}\u0000${item.target.ref}`;
+    const key = `${item.target.adapter}\u0000${item.target.workspacePath ?? item.target.file ?? ''}\u0000${item.target.ref}`;
     if (seen.has(key)) continue;
     seen.add(key);
     targets.push(item.target);
@@ -345,9 +379,15 @@ async function engineSnapshotEntry(ctx: HostContext, target: SnapshotTarget): Pr
       return { kind: 'credential', adapter: target.adapter, ref: target.ref, before: null, existed: info.configured };
     }
     case 'workspaces': {
+      if (target.workspacePath !== undefined) {
+        if (!ctx.projectFiles) throw new Error('Workspace file service unavailable');
+        const old = await ctx.projectFiles.read(target.workspacePath, target.ref);
+        return { ...target, kind: 'file', existed: old !== null,
+          before: old && { contentHash: sha256Hex(old.bytes), mode: old.mode }, ...(old ? { copiedTo: 'blobs/' + crypto.randomUUID() } : {}) };
+      }
       const records = await ctx.workspace.listRecords();
-      const rec = records.find((r) => r.id === target.ref);
-      return { kind: 'workspaceRecord', adapter: target.adapter, ref: target.ref, before: rec ?? null };
+      const rec = records.find(r => r.id === target.ref) ?? records.find(r => r.path === target.recordPath);
+      return { ...target, kind: 'workspaceRecord', before: rec ?? null };
     }
     case 'mcp':
     case 'plugins':
@@ -371,7 +411,7 @@ async function engineSnapshotEntry(ctx: HostContext, target: SnapshotTarget): Pr
       // mcp 分区的第二个数据源（连接器插件的 storage domain 文件）：整文件快照。
       // 没有这条分支时，连接器导入的写入撤不回来（该文件不在 patch 层里，走 patchLine 语义会
       // 变成「读过一行 patch」→ 回滚时不还原文件 → 用户的 4 个 MCP 连接被永久改掉）。
-      if (target.adapter === 'mcp' && target.ref === MCP_CONNECTOR_STORE_REL) {
+      if (target.adapter === 'mcp' && (target.ref === MCP_CONNECTOR_STORE_REL || isArmoryTokenRef(target.ref))) {
         const fsFacade = fsForSection(ctx, target.adapter);
         const abs = resolveFileTarget(ctx, target.adapter, target.ref);
         if (!(await fsFacade.exists(abs))) {
@@ -403,10 +443,12 @@ async function engineSnapshotEntry(ctx: HostContext, target: SnapshotTarget): Pr
     case 'pluginAssets':
     case 'sessions':
     case 'attachments':
+    case 'extras':
     case 'self': {
-      // 门面按分区选：pluginData / pluginAssets 在系统 home 根（见 fsForSection 的说明）
-      const fsFacade = fsForSection(ctx, target.adapter);
-      const abs = resolveFileTarget(ctx, target.adapter, target.ref);
+      // 门面跟 ref 的根走（pluginData 的 @$/ 在 $DSH_HOME、裸路径在系统 home，见 resolveFileTargetWithFs）
+      const fileTarget = resolveFileTargetWithFs(ctx, target.adapter, target.ref);
+      const fsFacade = fileTarget.fs;
+      const abs = fileTarget.abs;
       if (!(await fsFacade.exists(abs))) {
         return { kind: 'file', adapter: target.adapter, ref: target.ref, before: null, existed: false };
       }
@@ -516,9 +558,16 @@ export async function createSnapshot(opts: CreateSnapshotOptions): Promise<Snaps
       const entry = await engineSnapshotEntry(ctx, target);
       // 文件字节：文件类条目在引擎快照里读出内容 → blobs
       if (entry.kind === 'file' && entry.copiedTo && entry.existed) {
-        const abs = resolveFileTarget(ctx, adapterId, target.ref);
+        if (entry.workspacePath !== undefined) {
+          const file = await ctx.projectFiles!.read(entry.workspacePath, entry.ref);
+          if (!file || sha256Hex(file.bytes) !== (entry.before as { contentHash: string }).contentHash) throw new Error('Workspace file changed during snapshot');
+          blobs.set(entry.copiedTo, file.bytes);
+          entries.push(entry);
+          continue;
+        }
+        const fileTarget = resolveFileTargetWithFs(ctx, adapterId, target.ref);
         // 与改动前**完全相同的读调用**，只是延后到被消费时执行（路径语义与异常传播不变）
-        lazyBlobSources.push({ blobPath: entry.copiedTo, read: () => fsForSection(ctx, adapterId).readFile(abs) });
+        lazyBlobSources.push({ blobPath: entry.copiedTo, read: () => fileTarget.fs.readFile(fileTarget.abs) });
       }
       entries.push(entry);
     }

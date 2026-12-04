@@ -26,6 +26,7 @@
  *  - 本文件不 import 任何 node 模块（纯浏览器 bundle）。
  */
 
+import type { ImportAnalysisPortResult } from '../core/executable-entries.ts';
 import type { ImportAnalysis, ImportDecisions, ImportPlan, ImportResult } from '../core/types.ts';
 import type { ExportOptions, ExportReport, ExportUnit } from '../core/types.ts';
 import type { RestorePlan, RestoreReport, SnapshotMeta } from '../core/restore.ts';
@@ -37,7 +38,7 @@ import type { ConsultReport } from '../core/migration-consult.ts';
 import type { Manifest, SectionId } from '../schema/types.ts';
 import type { BackupScheduleStatus, BackupRunResult, BackupScheduleDraft } from '../ui/backup-schedule.ts';
 import type { BackupFileMeta } from '../sync/backup-files.ts';
-import type { DiskUsageCleanupResult, PluginUpdateApplyResult, PluginUpdateCheckResult } from '../ui/types.ts';
+import type { CoverageAuditRequest, CoverageAuditResponse, DiskUsageCleanupResult, PluginUpdateApplyResult, PluginUpdateCheckResult } from '../ui/types.ts';
 import type { SessionExportProbe } from './session-export/session-export-view.ts';
 import type { ForeignSkip } from '../foreign/types.ts';
 import type { ForeignSourcesResponse as ForeignSourcesViewInput } from '../ui/foreign-view.ts';
@@ -289,7 +290,7 @@ export interface ReleaseNotesPromptSaveResponse {
 export { CONFIG_MANAGER_API };
 export { ConfigManagerApiError } from './common/http.ts';
 
-/** 长操作请求选项（5 分钟；超时文案走默认键 `error.requestTimeout`，导出族另有专属键）。 */
+/** 长操作请求选项（15 分钟 = LONG_REQUEST_TIMEOUT_MS；超时文案走默认键 `error.requestTimeout`，导出族另有专属键）。 */
 const LONG_OPTS: RequestOptions = { timeoutMs: LONG_REQUEST_TIMEOUT_MS };
 
 /** 插件自更新请求的超时：宿主侧安装上限 15 分钟，客户端留出余量（16 分钟）避免误报「请求超时」。 */
@@ -425,13 +426,13 @@ export class ConfigManagerApi {
 
   // ------------------------------------------------------------- export
   /** ExportPort.export：调用 Host 侧导出编排（core Exporter）。加密密码随请求体传输（仅内存）。
-   * 带 5 分钟超时（AbortController 在 common/http.ts）：宿主若卡死，客户端得到明确错误而不是永远停在进度条。 */
+   * 带 15 分钟超时（LONG_REQUEST_TIMEOUT_MS，AbortController 在 common/http.ts）：宿主若卡死，客户端得到明确错误而不是永远停在进度条。 */
   async export(options: ExportOptions): Promise<ExportResponse> {
     const body: ExportOptions & { password?: string } = {
       ...options,
       password: this.exportPassword ?? undefined,
     };
-    // 长操作（5 分钟）：超时文案沿用 error.exportTimeout（分钟插值），与改造前一致。
+    // 长操作（15 分钟）：超时文案沿用 error.exportTimeout（分钟插值），与改造前一致。
     return postJson<ExportResponse>(CONFIG_MANAGER_API.export, body, this.t, {
       timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       timeoutKey: 'error.exportTimeout',
@@ -536,7 +537,7 @@ export class ConfigManagerApi {
   // ------------------------------------------------------------- import
   /** 上传用户选择的 ZIP 到 Host 受控临时目录，返回可引用的 zipPath（dsh-ssh 同款原始字节上传） */
   async upload(file: File): Promise<UploadResponse> {
-    // 上传大 ZIP 可能较慢：长操作档位（5 分钟）。
+    // 上传大 ZIP 可能较慢：长操作档位（15 分钟）。
     return requestJson<UploadResponse>(
       CONFIG_MANAGER_API.upload + query({ name: file.name }),
       { method: 'POST', body: file },
@@ -552,8 +553,8 @@ export class ConfigManagerApi {
    * `analysis.credentials`（仅 ref 名）一并回传（issue #39 Feature 2）——
    * 客户端不必自己解析 .credentials.yaml。不传 = refs 为空数组。
    */
-  async analyzeImport(zipPath: string, opts: { decryptPassword?: string } = {}): Promise<ImportAnalysis> {
-    return postJson<ImportAnalysis>(
+  async analyzeImport(zipPath: string, opts: { decryptPassword?: string } = {}): Promise<ImportAnalysisPortResult> {
+    return postJson<ImportAnalysisPortResult>(
       CONFIG_MANAGER_API.analyze,
       {
         zipPath,
@@ -872,6 +873,31 @@ export class ConfigManagerApi {
    */
   async cleanupDiskUsage(categories: Array<'tmp' | 'expired-exports'>): Promise<DiskUsageCleanupResult> {
     return postJson<DiskUsageCleanupResult>(CONFIG_MANAGER_API.diskUsageCleanup, { categories }, this.t);
+  }
+
+  // ------------------------------------------------- 覆盖面体检（S7）
+  /**
+   * CoverageAuditPort.runCoverageAudit：跑一次覆盖面体检（`POST /coverage-audit`）。
+   *
+   * 与 `/disk-usage` 同属**只读**体检：宿主侧 `core/coverage-audit.ts` 的 `AuditFs` 没有写入口，
+   * 这份报告永远不会修改任何文件。分页参数进 body（`offset`/`limit`）—— 条目可能上万条，
+   * 首页只回摘要 + 前 `limit` 条（§3b/§3d）；续页由调用方带新 offset 再来一次，
+   * 视图模型（`src/ui/coverage-audit-view.ts`）只计算「该请求哪一段」，自己不发请求。
+   *
+   * 业务失败（体检跑不完 / 报告不合法）以 `{ ok: false, code }` 回传而不是抛异常：
+   * 那是「这次体检没得出可信结论」这一正常结果，界面要显示原因而不是错误横幅。
+   * 传输层失败（断网 / 非 2xx）仍走 `postJson` → `ConfigManagerApiError` → `toActionableError`。
+   */
+  async runCoverageAudit(params: CoverageAuditRequest = {}): Promise<CoverageAuditResponse> {
+    return postJson<CoverageAuditResponse>(
+      CONFIG_MANAGER_API.coverageAudit,
+      {
+        ...(params.offset !== undefined ? { offset: params.offset } : {}),
+        ...(params.limit !== undefined ? { limit: params.limit } : {}),
+      },
+      this.t,
+      LONG_OPTS,
+    );
   }
 
   // ------------------------------------------------- 插件版本更新检查（关于 tab）

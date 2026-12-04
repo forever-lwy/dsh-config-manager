@@ -84,6 +84,14 @@ const RENDER_POINTS: RenderPoint[] = [
     why: '分析告警（含 ZIP 条目名等攻击者可控字符串）',
   },
   {
+    // T2：可执行文件清单从 warnings 提升为结构化块后，路径仍然是包内条目名（攻击者可控）
+    id: 'import-executable-entries',
+    file: 'src/client/import/ExecutableEntriesBlock.tsx',
+    redacted: R('>{redact(entry.path)}</div>'),
+    bare: R('>{entry.path}</div>'),
+    why: '可执行条目路径（ZIP 条目名，来自备份包内）',
+  },
+  {
     id: 'import-log-item-line',
     file: 'src/client/import/ImportLogPanel.tsx',
     redacted: R('className={css.logLine} data-level={entry.level}>{redact(logEntryTitle(entry))}</div>'),
@@ -96,6 +104,21 @@ const RENDER_POINTS: RenderPoint[] = [
     redacted: R('className={css.logDetail} data-kind={detail.kind}>{redact(detail.text)}</div>'),
     bare: R('className={css.logDetail} data-kind={detail.kind}>{detail.text}</div>'),
     why: '导入日志的明细行（子进程命令行 / 引擎说明文本）',
+  },
+  /* ---------------- 导入：extras 只读面 / 缺口清单（S9） ---------------- */
+  {
+    id: 'import-extras-readonly-text',
+    file: 'src/client/import/import-gap-panels.tsx',
+    redacted: R('{redact(readOnlyItemText(item))}'),
+    bare: R('{readOnlyItemText(item)}'),
+    why: '只读面的路径/原因（宿主按包内条目拼装，可能内联 home 路径与嵌套目录名）',
+  },
+  {
+    id: 'import-gaps-path',
+    file: 'src/client/import/import-gap-panels.tsx',
+    redacted: R('<div className={`${css.mono} ${css.reportItemPath}`}>{redact(item.path)}</div>'),
+    bare: R('<div className={`${css.mono} ${css.reportItemPath}`}>{item.path}</div>'),
+    why: '缺口清单的路径（extras 目标相对路径来自归档条目名）',
   },
   /* ---------------- 导入结果报告（2026-09 结构化结果页） ---------------- */
   {

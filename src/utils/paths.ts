@@ -29,8 +29,16 @@ export function isAbsolutePath(p: string): boolean {
 }
 
 /** ZIP 条目名安全检查（Zip Slip / 绝对路径 / 盘符 / NUL，规范 §19.1-2）。
- * 规则与 node:path 解耦：纯分段校验，跨平台无歧义。 */
-export function isPathSafe(entryName: string): boolean {
+ * 规则与 node:path 解耦：纯分段校验，跨平台无歧义。
+ *
+ * `strict` 缺省关闭 ⇒ 语义与历史版本**逐字节相同**（既有分区/导入路径不受影响）。
+ * 只有新分区 `extras` 传 `{ strict: true }` —— 它的载荷是「任意 home 文件」，要按**目标机
+ * 文件系统**（当前实现口径 = Windows）判定可写性：`con.txt`、`x.`、`x `、`a:b`、`PROGRA~1`
+ * 在 Linux 上合法，落到 Windows 会被静默重命名或直接写失败。规则表与判据见
+ * `tests/conformance/paths-tightening.test.ts`。
+ */
+export function isPathSafe(entryName: string, options: ArchivePathSafeOptions = {}): boolean {
+  if (options.strict === true) return pathRuleViolations(entryName).length === 0;
   if (entryName === '') return false;
   if (entryName.includes('\0')) return false;
   if (entryName.startsWith('/') || entryName.startsWith('\\')) return false; // 绝对路径
@@ -39,6 +47,58 @@ export function isPathSafe(entryName: string): boolean {
   const segments = entryName.split(/[\\/]+/);
   if (segments.some((s) => s === '..')) return false; // 目录穿越
   return true;
+}
+
+/** `isPathSafe` 的选项。`strict` 缺省 false（历史语义）。 */
+export interface ArchivePathSafeOptions {
+  /** 目标机可写性口径（Windows 保留名/尾点尾空格/ADS/8.3/超长）。仅 `extras` 使用。 */
+  strict?: boolean;
+}
+
+/** 严格规则命中项（稳定枚举；顺序 = 检查顺序，同一规则只报一次）。 */
+export type PathRuleViolation =
+  | 'empty' | 'nul' | 'control-char' | 'absolute' | 'drive' | 'unc'
+  | 'too-long' | 'empty-segment' | 'dot-segment' | 'parent-segment'
+  | 'ads' | 'trailing-dot' | 'trailing-space' | 'reserved-name' | 'short-name';
+
+/** Windows 保留设备名：全表 + `CONIN$`/`CONOUT$` + `COM0..9`/`LPT0..9`。
+ * 保留名的判定看**第一个点之前**的基名（`CON.txt`、`con.tar.gz` 一样被拒）。 */
+const WINDOWS_RESERVED_BASE_RE = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9]|lpt[0-9])$/i;
+/** 8.3 短名：`PROGRA~1`、`X~12`（`~` + 1..6 位数字收尾）。 */
+const SHORT_NAME_RE = /~\d{1,6}$/;
+/** 单段长度上限（NTFS 255 个字符）与整条相对路径上限（Win32 长路径留余量）。 */
+const MAX_SEGMENT_CHARS = 255;
+const MAX_REL_PATH_CHARS = 4096;
+
+/**
+ * 逐条吐出「落到 Windows 不可写」的规则命中项（空数组 = 合法）。
+ *
+ * 纯字符串、纯函数、无 IO：调用方拿到的是**可复现的判据**，不是「猜这台机器能不能写」。
+ * 与 `isPathSafe(..., { strict: true })` 同一份规则（后者只是它的布尔投影）。
+ */
+export function pathRuleViolations(entryName: string): PathRuleViolation[] {
+  const out = new Set<PathRuleViolation>();
+  if (entryName === '') return ['empty'];
+  if (entryName.includes('\0')) out.add('nul');
+  // 控制字符（含 DEL 之前）：ZIP 里合法，落盘到任何平台都不合法
+  if (/[\u0001-\u001f\u007f]/.test(entryName)) out.add('control-char');
+  if (entryName.startsWith('/') || entryName.startsWith('\\')) out.add('absolute');
+  else if (/^[a-zA-Z]:[\\/]/.test(entryName)) out.add('drive');
+  else if (/^\\\\/.test(entryName)) out.add('unc'); // 前置已吃掉单反斜杠，这里只剩 UNC
+  if (entryName.length > MAX_REL_PATH_CHARS) out.add('too-long');
+  for (const segment of entryName.split(/[\\/]/)) {
+    if (segment === '') { out.add('empty-segment'); continue; }
+    if (segment === '.') { out.add('dot-segment'); continue; }
+    if (segment === '..') { out.add('parent-segment'); continue; }
+    if (segment.includes(':')) out.add('ads'); // NTFS 备用数据流
+    if (segment.endsWith('.')) out.add('trailing-dot'); // Win32 会吃掉尾点
+    if (segment.endsWith(' ')) out.add('trailing-space'); // 同理吃尾空格
+    if (segment.length > MAX_SEGMENT_CHARS) out.add('too-long');
+    const base = segment.split('.')[0] ?? '';
+    if (WINDOWS_RESERVED_BASE_RE.test(base)) out.add('reserved-name');
+    if (SHORT_NAME_RE.test(base)) out.add('short-name');
+  }
+  return [...out];
 }
 
 /** 越界判定选项。 */
@@ -150,7 +210,7 @@ export function isSensitiveHomeRel(relPath: string): boolean {
   if (norm === '') return false;
   const segments = norm.split('/');
   // vault 目录本身即凭据明文镜像（<dataDir>/vault），任何形态都不得进归档
-  if (segments.includes('vault')) return true;
+  if (segments.includes('vault') || segments.includes('armory-oauth')) return true;
   const base = segments[segments.length - 1] ?? '';
   return SENSITIVE_HOME_BASENAMES.some((re) => re.test(base));
 }
@@ -162,7 +222,63 @@ const SENSITIVE_HOME_BASENAMES: readonly RegExp[] = [
   /^secrets\.(ya?ml|json)$/,
   /^auth\.json$/,
   /^\.env(\..*)?$/,
+  // 令牌类：`agent-token.txt`（opencode2dsh 的 sidecar 令牌）、`tokens.json`、`my_token.yaml`、`a.token`。
+  // 前缀必须以分隔符收尾，否则 `tokenizer.json` 这类普通文件会被误判（真机：dsh-mnemon 的语料里就有）。
+  /^(.*[._-])?tokens?\.(txt|json|ya?ml|ini|conf|cfg)$/,
+  /\.token$/,
 ];
+
+/**
+ * extras 高风险目标的原因码（计划 §3p.1 第二类「可写但危险」）。
+ *
+ * 为什么放在 paths.ts 而不是适配器里：这条判据有两个消费者 —— 写侧（`ExtrasAdapter.applyItem`
+ * 兜底拒绝）与计划侧（`analyzeImport` 产出 `severity:'error'` 的 Conflict 项），而 `src/core/**`
+ * 不得反向 import `src/adapters/**`。放这里 = 两侧共用一份表，不会漂移。
+ *
+ * 边界：本函数**只判路径形态**，不判内容。`plugins/<name>/package.json` 是否含 `scripts` 由调用方读
+ * 字节后再定性（内容判定需要 IO，不属于纯路径判据）；启动关键文件（`BOOT_CRITICAL_RELS`）也由
+ * 调用方补判（那份清单在 core/boot-paths.ts，utils 层不得依赖 core）。
+ */
+export type ExtrasRiskReason =
+  /** `.env` / `.env.*`：可注入 NODE_OPTIONS / NODE_PATH / PATH */
+  | 'env'
+  /** `.npmrc`：可注入 registry / 认证 / 生命周期脚本行为 */
+  | 'npmrc'
+  /** `*.pem` / `*.key` / `*.keystore`：私钥与签名材料 */
+  | 'secret-key'
+  /** `plugins/<name>/package.json`：`scripts` 会在安装期执行（调用方读字节后定性） */
+  | 'plugin-manifest'
+  /** `*.bat` / `*.cmd` / `*.ps1` / `*.exe`：可执行文件 */
+  | 'executable-script';
+
+const EXTRAS_RISK_EXTENSIONS: readonly { suffix: string; reason: ExtrasRiskReason }[] = [
+  { suffix: '.pem', reason: 'secret-key' },
+  { suffix: '.key', reason: 'secret-key' },
+  { suffix: '.keystore', reason: 'secret-key' },
+  { suffix: '.bat', reason: 'executable-script' },
+  { suffix: '.cmd', reason: 'executable-script' },
+  { suffix: '.ps1', reason: 'executable-script' },
+  { suffix: '.exe', reason: 'executable-script' },
+];
+
+/** `plugins/<name>/package.json`（恰好三段：plugins 根下的直接子目录 → 该插件清单） */
+const PLUGIN_MANIFEST_RE = /^plugins\/[^/]+\/package\.json$/;
+
+/** 见 {@link ExtrasRiskReason}：命中返回原因码，否则 null（纯函数、只判路径形态） */
+export function extrasRiskReason(relPath: string): ExtrasRiskReason | null {
+  const norm = normalizePathCollapsed(relPath);
+  if (norm === '') return null;
+  const lower = norm.toLowerCase();
+  const segments = lower.split('/');
+  const base = segments[segments.length - 1] ?? '';
+  if (/^\.env(\..*)?$/.test(base)) return 'env';
+  if (base === '.npmrc') return 'npmrc';
+  for (const { suffix, reason } of EXTRAS_RISK_EXTENSIONS) {
+    if (base.endsWith(suffix)) return reason;
+  }
+  if (PLUGIN_MANIFEST_RE.test(lower)) return 'plugin-manifest';
+  return null;
+}
 
 /**
  * Windows 语义路径（盘符 "C:/"、"C:\\"；UNC 以两个斜杠或两个反斜杠开头）。

@@ -787,7 +787,7 @@ export async function planRestore(opts: RestoreOptions): Promise<RestorePlan> {
   for (const entry of snapshotEntries(snapshot)) {
     switch (entry.kind) {
       case 'file': {
-        const rel = toRelPath(homeDir, resolveFileAbs(homeDir, entry.adapter, entry.ref));
+        const rel = entry.adapter === 'workspaces' ? '' : toRelPath(homeDir, resolveFileAbs(homeDir, entry.adapter, entry.ref));
         if (rel === '') {
           actions.push({
             kind: 'skip',

@@ -3,7 +3,7 @@
  *
  * 顺序对匹配无影响：DSH webServer 的契约是「命名路由必须互不相同，注册顺序不影响请求」
  * （见 @deepseek-ai/dsh-host-webserver 的 WebServer 文档）。src/index.ts 保留的 7 条被源码级
- * 守卫按文件窗口钉住，其余 75 条在这里组装（总数 82：含 path-browse）。
+ * 守卫按文件窗口钉住，其余 77 条在这里组装（总数 84：含 path-browse 与 coverage-audit）。
  */
 import type { WebRoute } from './kit.ts'
 import type { RoutesEnv } from './context.ts'
@@ -21,8 +21,14 @@ import { historyRoutes } from './history.ts'
 import { recoveryRoutes } from './recovery.ts'
 import { sessionExportRoutes } from './session-export.ts'
 import { pathBrowseRoutes } from './path-browse.ts'
+import { auditRoutes } from './audit.ts'
+import { scheduleAttachmentRefWarmup } from '../adapters/attachments.ts'
 
 export function buildRoutes(env: RoutesEnv): WebRoute[] {
+  // 挂载时在后台预热「附件引用面」索引（见 adapters/attachments.ts 的 scheduleAttachmentRefWarmup）：
+  // 它是预览里唯一要整份解压会话日志的一段（本机约 7–9 s），落在用户第一次打开「历史对话」时
+  // 就是一次明显的卡顿。这里只排期、不等待，失败静默；`DCM_DISABLE_PREVIEW_WARMUP=1` 可关。
+  scheduleAttachmentRefWarmup(env.host)
   return [
     ...importRoutes(env),
     ...snapshotRoutes(env),
@@ -38,5 +44,6 @@ export function buildRoutes(env: RoutesEnv): WebRoute[] {
     ...recoveryRoutes(env),
     ...sessionExportRoutes(env),
     ...pathBrowseRoutes(env),
+    ...auditRoutes(env),
   ]
 }

@@ -41,9 +41,10 @@ import { DEFAULT_AUTOSYNC_AUTO_APPLY_TIER, DEFAULT_AUTOSYNC_CONFLICT_POLICY, DEF
 import type { AutosyncAutoApplyTier, AutosyncConflictPolicy, AutosyncInterval, AutosyncRunStatus } from '../sync/autosync-config.ts'
 import { SYNC_CHANNELS } from '../sync/sync-config.ts'
 import { normalizeSessionsInclude } from '../sync/sync-selection.ts'
+import { loadSyncState } from '../sync/sync-state.ts'
 import { resolveProfileDir, runDshPlugin } from '../core/plugin-cli.ts'
 import { isSameOrChild } from '../utils/paths.ts'
-import { parseZip } from '../utils/zip.ts'
+import { parseZip, BUNDLE_ZIP_LIMITS } from '../utils/zip.ts'
 
 /**
  * 同步凭据槽位名与 per-profile 作用域：**唯一声明处已迁到 `src/sync/sync-scope.ts`**
@@ -120,9 +121,25 @@ export function isControlledPath(target: string, roots: string[]): boolean {
   return roots.some((root) => isSameOrChild(t, resolve(root)))
 }
 
-/** 导出/导入执行超时（ms）。正常导出秒级完成；此上限只兜底「宿主卡死」场景，
- * 让客户端拿到明确错误而不是永远停在进度条。 */
-export const ROUTE_TIMEOUT_MS = 5 * 60 * 1000
+/**
+ * 导出/导入执行超时（ms）。正常导出秒级完成，本上限只兜底「宿主卡死」场景，
+ * 让客户端拿到明确错误而不是永远停在进度条。
+ *
+ * 2026-11 整包上限 256 MiB → 2 GiB 后改为 15 分钟：真机 2 GiB 包导出 67–83 秒、导入
+ * 70–92 秒、300 MiB 约 9 秒（见 docs/evidence/sessions-import-export.md），15 分钟留
+ * ≈10 倍余量，同时仍是「卡死」的可判定上限。**必须**与客户端
+ * `src/client/common/http.ts` 的 `LONG_REQUEST_TIMEOUT_MS` 保持同一值（tests/route-timeout-parity.test.ts 钉住），
+ * 否则客户端先弃等、宿主还在写盘（ADV-2 时序）。
+ */
+export const ROUTE_TIMEOUT_MS = 15 * 60 * 1000;
+
+/**
+ * 只读导入（/analyze、/plan）的宿主墙钟。导入**执行**不设宿主超时：它由 runId + /runs/cancel
+ * 驱动，加 withTimeout 只会重演 ADV-2 竞态（超时后引擎仍在写盘）。
+ */
+export function withImportReadTimeout<T>(pending: Promise<T>, msg: MsgFunc): Promise<T> {
+  return withTimeout(pending, ROUTE_TIMEOUT_MS, msg('host.importTimeout', { minutes: Math.round(ROUTE_TIMEOUT_MS / 60_000) }));
+}
 
 /** 带超时的 Promise：超时以明确错误拒绝（promise 自身由调用方负责，此处只计时）。 */
 export async function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
@@ -137,6 +154,27 @@ export async function withTimeout<T>(promise: Promise<T>, ms: number, message: s
   }
 }
 
+/**
+ * 等后台任务落地再删临时明文文件（配合 `withTimeout` 使用）。
+ *
+ * 为什么必须等：超时只放弃等待、后台导出还在跑，它内部的「写 tmp → rename」会在
+ * 我们先删之后把文件**重新落回**（实测超时后 3 s 复活一个 304,508 B 的含明文包，
+ * 串行超时还会累积到 tmp 保留期）。
+ * 为什么要兜底：后台永远挂死时，不能把「超时」变成「永久等待」——`graceMs` 到点照删。
+ */
+export async function settleThenRemove(pending: Promise<unknown>, filePath: string, graceMs = 2000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const grace = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, graceMs)
+  })
+  try {
+    await Promise.race([pending.catch(() => undefined), grace])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+  await fs.rm(filePath, { force: true }).catch(() => undefined)
+}
+
 /** Decrypt an encrypted backup's credentials (in-memory only; undefined when not applicable). */
 export async function tryDecryptCredentials(
   zipPath: string,
@@ -144,7 +182,9 @@ export async function tryDecryptCredentials(
 ): Promise<Map<string, string> | undefined> {
   if (password === undefined || password === '') return undefined
   const raw = await fs.readFile(zipPath)
-  const archive = parseZip(raw)
+  // 本插件备份包按 BUNDLE_ZIP_LIMITS 读（2 GiB）；外部来源 ZIP 的默认限额不在这里生效，
+  // 因为本函数的唯一用途是解**自己导出的**加密备份（analyze/plan/execute 三处同一入口）。
+  const archive = parseZip(raw, BUNDLE_ZIP_LIMITS)
   if (!archive.has(MANIFEST_FILE)) return undefined
   let manifest: Manifest
   try {
@@ -452,6 +492,22 @@ export function isAutosyncInterval(v: unknown): v is AutosyncInterval {
   return v === '5m' || v === '15m' || v === '30m' || v === '60m' || v === '6h' || v === '12h' || v === '24h'
 }
 
+/**
+ * 状态回填用的「未落地分区」（`sync-state.json` 的 `unlandedSections`）。
+ *
+ * 只读 + 失败即空：status 是高频只读端点，状态文件缺失/损坏绝不能让整张卡片失败；
+ * 也刻意不打印 —— 读不到是常态，日志留给调度器。读坏与「没有」在这里同义（都不上徽章）。
+ * 判据与调度器默认实现同源：`loadSyncState(...).unlandedSections ?? []`（S2 可抽成公共函数）。
+ */
+async function readUnlandedSections(dir: string): Promise<SectionId[]> {
+  try {
+    const state = await loadSyncState(dir)
+    return [...(state.unlandedSections ?? [])]
+  } catch {
+    return []
+  }
+}
+
 /** 自动同步状态响应（GET /sync/autosync 与 POST 回填；读盘计算 elapsedMs）。 */
 export async function buildAutosyncStatus(dir: string, channel: SyncTransportType): Promise<AutosyncStatusResponse> {
   const cfg = await readAutosyncConfig(dir, channel)
@@ -460,6 +516,7 @@ export async function buildAutosyncStatus(dir: string, channel: SyncTransportTyp
     : Math.max(0, Date.now() - Date.parse(cfg.lastRunAt))
   // issue #105：只有本轮真的失败才回传错误原文（success/skipped/partial 不得带上一轮的旧错误）
   const failureMessage = lastRunFailureMessage(cfg)
+  const unlandedSections = await readUnlandedSections(dir)
   return {
     enabled: cfg.enabled,
     interval: cfg.interval,
@@ -468,6 +525,10 @@ export async function buildAutosyncStatus(dir: string, channel: SyncTransportTyp
     remoteCheckMs: cfg.remoteCheckMs ?? DEFAULT_AUTOSYNC_REMOTE_CHECK_MS,
     autoApplyTier: cfg.autoApplyTier ?? DEFAULT_AUTOSYNC_AUTO_APPLY_TIER,
     conflictPolicy: cfg.conflictPolicy ?? DEFAULT_AUTOSYNC_CONFLICT_POLICY,
+    // 自动应用白名单（undefined = 仍按 autoApplyTier 分流）/ 失败回滚开关 / 未落地分区
+    autoApplySections: cfg.autoApplySections,
+    rollbackOnError: cfg.rollbackOnError ?? true,
+    unlandedSections,
     ...(cfg.lastRunAt !== undefined ? { lastRunAt: cfg.lastRunAt } : {}),
     ...(cfg.lastCheckStatus !== undefined ? { lastCheckStatus: cfg.lastCheckStatus } : {}),
     ...(cfg.lastSyncAt !== undefined ? { lastSyncAt: cfg.lastSyncAt } : {}),
@@ -486,6 +547,8 @@ export async function buildAutosyncStatus(dir: string, channel: SyncTransportTyp
 /** 全部通道的自动同步状态（status 路由一次返回；UI 按当前 tab 取对应通道）。 */
 export async function buildAutosyncStatusByChannel(dir: string): Promise<Record<SyncTransportType, AutosyncStatusResponse>> {
   const all = await readAllAutosyncConfigs(dir)
+  // 未落地分区与通道无关（同一份 sync-state.json）→ 整个响应只读一次
+  const unlandedSections = await readUnlandedSections(dir)
   const build = async (channel: SyncTransportType): Promise<AutosyncStatusResponse> => {
     const cfg = all[channel]
     const elapsedMs = cfg.lastRunAt === undefined || cfg.lastRunAt === ''
@@ -500,6 +563,9 @@ export async function buildAutosyncStatusByChannel(dir: string): Promise<Record<
       remoteCheckMs: cfg.remoteCheckMs ?? DEFAULT_AUTOSYNC_REMOTE_CHECK_MS,
       autoApplyTier: cfg.autoApplyTier ?? DEFAULT_AUTOSYNC_AUTO_APPLY_TIER,
       conflictPolicy: cfg.conflictPolicy ?? DEFAULT_AUTOSYNC_CONFLICT_POLICY,
+      autoApplySections: cfg.autoApplySections,
+      rollbackOnError: cfg.rollbackOnError ?? true,
+      unlandedSections,
       ...(cfg.lastRunAt !== undefined ? { lastRunAt: cfg.lastRunAt } : {}),
       ...(cfg.lastCheckStatus !== undefined ? { lastCheckStatus: cfg.lastCheckStatus } : {}),
       ...(cfg.lastSyncAt !== undefined ? { lastSyncAt: cfg.lastSyncAt } : {}),
@@ -531,6 +597,16 @@ export interface AutosyncStatusResponse {
   autoApplyTier: AutosyncAutoApplyTier
   /** 双侧都改时的策略（缺省 local：保留本机并推上去） */
   conflictPolicy: AutosyncConflictPolicy
+  /**
+   * 自动应用分区白名单（逐条点名）。
+   *
+   * 缺省 undefined = 仍按 `autoApplyTier` 的等级分流（旧行为）；`[]` = 一个都不自动应用。
+   */
+  autoApplySections?: SectionId[]
+  /** 自动应用失败是否整体回滚（缺省 true = 既有行为） */
+  rollbackOnError?: boolean
+  /** 尚未落地到本机的分区（`sync-state.json` 的 unlandedSections；读不到 = []） */
+  unlandedSections?: SectionId[]
   lastRunAt?: string
   lastCheckStatus?: 'upToDate' | AutosyncRunStatus
   lastSyncAt?: string

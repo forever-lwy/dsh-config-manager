@@ -11,16 +11,18 @@
  *  ⑦ validate 的样板收敛：object 守卫并入共享骨架 validateJsonSection（走可选 objectMessageKey）后，
  *     5 个文件类分区的用户可见报错文案与改造前逐字相同（zh / en / 缺省三条路径）。
  *
- * 阈值：测试用探针把闸门降到几十~几百字节 —— 真实阈值 MAX_FILE_SECTION_BYTES = 256 MiB
+ * 阈值：测试用探针把闸门降到几十~几百字节 —— 真实阈值 MAX_FILE_SECTION_BYTES = 2 GiB
  * 无法在单测里构造而不吃掉 256 MiB 内存（这正是闸门要防的东西）。
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 
 import { FileCollectionAdapter, MAX_FILE_SECTION_BYTES } from './file-collection.ts';
+import { BUNDLE_MAX_BYTES } from '../utils/zip.ts';
 import { SkillsAdapter } from './skills.ts';
 import { listFilesDetailed } from './link-report.ts';
-import { makeContext, MemFs, sha256Hex } from './test-helpers.ts';
+import { makeContext, makeImportContext, MemFs, sha256Hex } from './test-helpers.ts';
 import { AgentPresetsAdapter } from './agent-presets.ts';
 import { AgentInstructionsAdapter } from './agent-instructions.ts';
 import { SessionsAdapter } from './sessions.ts';
@@ -28,7 +30,10 @@ import { SelfAdapter } from './self.ts';
 import { makeMsg, zhMsg } from '../core/messages.ts';
 import { validateJsonSection } from './json-section.ts';
 import { defaultUnitId, unitsFromEntries, unitsFromFiles } from './units.ts';
-import type { FileEntry } from '../schema/types.ts';
+import { planItemWritesTarget } from '../core/backup.ts';
+import { normalizePath } from '../utils/paths.ts';
+import type { FileEntry, FilesSection } from '../schema/types.ts';
+import type { PlanItem } from '../core/types.ts';
 import type { MockHostContext } from './test-helpers.ts';
 
 /** 探针：与 skills 同构，但把闸门降到 `limit` 字节（生产代码不覆写 sectionByteLimit） */
@@ -199,9 +204,9 @@ test('字节闸门：被剔除单元很多时告警只列前 5 个，剩余折�
 
 /* ---------------- 默认阈值 ---------------- */
 
-test('字节闸门：默认阈值 = 256 MiB（与导入侧上传硬上限对齐），且普通内容不触发', async () => {
-  assert.equal(MAX_FILE_SECTION_BYTES, 256 * 1024 * 1024);
-  assert.equal(MAX_FILE_SECTION_BYTES, 268435456);
+test('字节闸门：默认阈值 = 2 GiB（与整包上限同源），且普通内容不触发', async () => {
+  assert.equal(MAX_FILE_SECTION_BYTES, 2 * 1024 * 1024 * 1024);
+  assert.equal(MAX_FILE_SECTION_BYTES, 2147483648);
 
   const ctx = makeContext('win32', 'C:\\Users\\alice');
   await writeSized(ctx, 'skills/big/a.md', 2 * 1024 * 1024);   // 2 MiB：远低于阈值
@@ -422,3 +427,390 @@ test('unitsFromEntries：与 unitsFromFiles 对同一批文件给出逐项相同
   );
 });
 
+
+/* ------------------------------------------- 读失败口径（ADV-1：读不出 ≠ 不存在） */
+
+const UNREADABLE_HOME = 'C:\\Users\\fixture-unreadable';
+
+/** 让目标 fs 的 readFile 按给定 errno 失败（EACCES / EPERM / EBUSY / EIO）。 */
+function failingRead(ctx: MockHostContext, code: string): void {
+  ctx.fs.readFile = async () => {
+    throw Object.assign(new Error(`${code}: simulated`), { code });
+  };
+}
+
+function filesSectionOf(rel: string, data: Uint8Array): FilesSection {
+  return { version: 1, files: [{ relativePath: rel, data, contentHash: sha256Hex(data) }] };
+}
+
+test('读失败（ADV-1）：EACCES 判 Error、不带 target、写入闸门为 false —— 绝不当成「不存在」去覆盖', async () => {
+  const target = makeContext('win32', UNREADABLE_HOME);
+  const data = new TextEncoder().encode('包内的技能内容');
+  const section = filesSectionOf('bundle-a/SKILL.md', data);
+  failingRead(target, 'EACCES');
+
+  const items = await new SkillsAdapter().analyzeImport(section, makeImportContext(target, new Map()));
+  assert.equal(items.length, 1);
+  const item = items[0] as PlanItem;
+  assert.equal(item.kind, 'Error');
+  assert.equal(item.severity, 'error');
+  assert.equal(item.target, undefined, '读失败项不得带 target（否则执行期会覆盖）');
+  assert.ok(item.description.includes('EACCES'), '文案要带 errno 码：' + item.description);
+  assert.ok(item.description.includes('bundle-a/SKILL.md'), '文案要带相对路径：' + item.description);
+  assert.equal(planItemWritesTarget(item), false);
+});
+
+test('读失败（ADV-1）：EPERM / EBUSY / EIO 同样判 Error（只有 ENOENT 才允许继续判 Create）', async () => {
+  const data = new TextEncoder().encode('x');
+  const section = filesSectionOf('bundle-a/SKILL.md', data);
+  for (const code of ['EPERM', 'EBUSY', 'EIO']) {
+    const target = makeContext('win32', UNREADABLE_HOME);
+    failingRead(target, code);
+    const items = await new SkillsAdapter().analyzeImport(section, makeImportContext(target, new Map()));
+    const item = items[0] as PlanItem;
+    assert.equal(item.kind, 'Error', `${code} 必须判 Error`);
+    assert.equal(item.target, undefined, `${code} 不得带 target`);
+    assert.ok(item.description.includes(code), `${code} 要出现在文案里`);
+  }
+});
+
+test('读失败（ADV-1）：ENOENT 仍是 Create 带 target（既有语义不许变）', async () => {
+  const target = makeContext('win32', UNREADABLE_HOME);
+  const data = new TextEncoder().encode('x');
+  const items = await new SkillsAdapter().analyzeImport(
+    filesSectionOf('bundle-a/SKILL.md', data), makeImportContext(target, new Map()),
+  );
+  const item = items[0] as PlanItem;
+  assert.equal(item.kind, 'Create');
+  assert.equal(item.target?.ref, 'bundle-a/SKILL.md');
+  assert.equal(planItemWritesTarget(item), true);
+});
+
+test('读失败（ADV-1）：能读但内容不同仍是 Conflict（成功路径没被改坏）', async () => {
+  const target = makeContext('win32', UNREADABLE_HOME);
+  await target.fs.writeFile('skills/bundle-a/SKILL.md', new TextEncoder().encode('本机版本'));
+  const items = await new SkillsAdapter().analyzeImport(
+    filesSectionOf('bundle-a/SKILL.md', new TextEncoder().encode('包内版本')),
+    makeImportContext(target, new Map()),
+  );
+  const item = items[0] as PlanItem;
+  assert.equal(item.kind, 'Conflict');
+  assert.equal(planItemWritesTarget(item), false, '未裁决的 Conflict 不写');
+});
+
+test('读失败（ADV-1）：sessions 分区同样拒绝覆盖，applyItem 零写入', async () => {
+  const target = makeContext('win32', UNREADABLE_HOME);
+  const rel = '--p--/session-1/session.v4.jsonl';
+  const existing = new TextEncoder().encode('本机已有内容');
+  await target.fs.writeFile(`sessions/${rel}`, existing);
+  const before = await target.fs.readFile(`sessions/${rel}`);
+  const realRead = target.fs.readFile.bind(target.fs);
+  failingRead(target, 'EACCES');
+
+  const data = new TextEncoder().encode('包内内容');
+  const section = filesSectionOf(rel, data);
+  const adapter = new SessionsAdapter();
+  const ctx = makeImportContext(target, new Map([['sessions', section]]));
+  const items = await adapter.analyzeImport(section, ctx);
+
+  const item = items[0] as PlanItem;
+  assert.equal(item.kind, 'Error');
+  assert.equal(item.target, undefined);
+  assert.equal(planItemWritesTarget(item), false);
+
+  // 引擎真实写入路径：Error 项没有 target ⇒ applyItem 直接拒绝，盘面零变化
+  const applied = await adapter.applyItem(item, ctx);
+  assert.equal(applied.ok, false);
+  target.fs.readFile = realRead; // 验盘面时恢复真实读，避免读到注入的 errno
+  assert.deepEqual(await target.fs.readFile(`sessions/${rel}`), before);
+});
+
+test('读失败（ADV-1）：errno 取不到时文案回落到 EIO（不吞成「不存在」）', async () => {
+  const target = makeContext('win32', UNREADABLE_HOME);
+  target.fs.readFile = async () => {
+    throw new Error('boom'); // 无 code 的非 errno 错误
+  };
+  const items = await new SkillsAdapter().analyzeImport(
+    filesSectionOf('bundle-a/SKILL.md', new TextEncoder().encode('x')), makeImportContext(target, new Map()),
+  );
+  const item = items[0] as PlanItem;
+  assert.equal(item.kind, 'Error');
+  assert.ok(item.description.includes('EIO'), '无 errno 时用 EIO：' + item.description);
+});
+
+/* ---------------- 整包上限 2 GiB（2026-11）：闸门边界 ---------------- */
+
+const GIB = 1024 * 1024 * 1024;
+
+/**
+ * 闸门在 2 GiB 边界上的三档行为（不真读 2 GiB：内容只写 1 字节，体积由 `statInfo` 伪造）。
+ *
+ * 生产阈值是 `MAX_FILE_SECTION_BYTES = BUNDLE_MAX_BYTES = 2 GiB`；预览路径（size 模式）只 stat
+ * 不读内容，正是「预算判定不需要把字节驻留内存」的那条链路，所以用它驱动真实阈值。
+ */
+test('字节闸门（2 GiB）：恰好 2 GiB 通过 / 2 GiB+1 剔除 / 跨单元累加越界', async () => {
+  assert.equal(MAX_FILE_SECTION_BYTES, 2 * GIB, '生产闸门必须是 2 GiB');
+  assert.equal(MAX_FILE_SECTION_BYTES, BUNDLE_MAX_BYTES, '分区闸门与整包限额必须同源（同一常量）');
+
+  const build = async (sizes: Record<string, number>) => {
+    const ctx = makeContext('win32', 'C:\\Users\\alice');
+    for (const unit of Object.keys(sizes)) await writeSized(ctx, `skills/${unit}/f.md`, 1);
+    // 伪造体积：真实文件只有 1 字节，`statInfo` 报告 1 GiB 级大小 ⇒ 单测不吞内存
+    ctx.fs.statInfo = async (rel: string) => {
+      for (const [unit, size] of Object.entries(sizes)) {
+        if (rel === `skills/${unit}/f.md`) return { size, mtimeMs: 1_000 };
+      }
+      return null;
+    };
+    return ctx;
+  };
+
+  // ① 恰好 2 GiB：两个 1 GiB 单元全部入选，之后再无余量 ⇒ 第三个单元整块剔除
+  const exact = await new SkillsAdapter().preview(await build({ alpha: GIB, beta: GIB, gamma: 1 }), { includeSecrets: false });
+  assert.deepEqual(paths(exact.section).sort(), ['alpha/f.md', 'beta/f.md'], '恰好 2 GiB 必须全部保留');
+  assert.equal(exact.sizeBytes, 2 * GIB, '累计字节数必须正好 2 GiB');
+  assert.equal(exact.section.warnings.length, 1, '剔除必须留一条告警（绝不静默）');
+  assert.match(exact.section.warnings[0] ?? '', /gamma/, '告警必须点名被剔除的单元');
+
+  // ② 2 GiB + 1：单个单元越界 1 字节即整块剔除（单元不可拆分）
+  const overSingle = await new SkillsAdapter().preview(await build({ alpha: 2 * GIB + 1 }), { includeSecrets: false });
+  assert.deepEqual(paths(overSingle.section), [], '2 GiB + 1 字节的单元必须整块剔除');
+  assert.equal(overSingle.sizeBytes, 0);
+
+  // ②' 先放满 1 GiB，再来一个 1 GiB + 1 的单元：余量不足 ⇒ 后者剔除，已入选的不动
+  const overRest = await new SkillsAdapter().preview(await build({ alpha: GIB, beta: GIB + 1 }), { includeSecrets: false });
+  assert.deepEqual(paths(overRest.section), ['alpha/f.md'], '余量 1 GiB 装不下 1 GiB + 1 字节');
+  assert.equal(overRest.sizeBytes, GIB);
+
+  // ③ 跨单元累加：三个 0.75 GiB 单元，累计到 1.5 GiB 后第三个放不下（0.75 > 0.5 余量）
+  const cross = await new SkillsAdapter().preview(
+    await build({ alpha: 0.75 * GIB, beta: 0.75 * GIB, gamma: 0.75 * GIB }),
+    { includeSecrets: false },
+  );
+  assert.deepEqual(paths(cross.section).sort(), ['alpha/f.md', 'beta/f.md'], '累加到上限为止，第三个单元必须剔除');
+  assert.equal(cross.sizeBytes, 1.5 * GIB);
+  assert.match(cross.section.warnings[0] ?? '', /gamma/);
+});
+
+/* ---------------- ⑨ analyzeImport 并发预读（T5）：保序 + 内存闸门 ---------------- */
+
+/**
+ * 预读探针 fs：记录起读顺序 / 完成顺序 / 起读瞬间的在飞数，并可用**微任务阶梯**制造确定的
+ * 乱序完成 —— 不用计时器，慢机器或 CI 高负载都不会翻转结论。
+ *
+ * `ladder(callIndex)` = 该次读返回前先 `await Promise.resolve()` 的次数：链越长完成越晚，
+ * 于是「越靠前的条目越晚完成」，完成顺序与输入顺序严格相反。
+ */
+class PrefetchProbeFs extends MemFs {
+  readonly starts: string[] = [];
+  readonly completions: string[] = [];
+  /** 每次读起手那一刻的在飞数（1 = 串行，>1 = 并发） */
+  readonly startLevels: number[] = [];
+  readonly failOn = new Map<string, string>();
+  inFlight = 0;
+  maxInFlight = 0;
+  ladder: (callIndex: number) => number = () => 0;
+
+  override async readFile(relPath: string): Promise<Uint8Array> {
+    const key = normalizePath(relPath);
+    const callIndex = this.starts.length;
+    this.starts.push(key);
+    this.startLevels.push(this.inFlight + 1);
+    this.inFlight += 1;
+    this.maxInFlight = Math.max(this.maxInFlight, this.inFlight);
+    try {
+      for (let i = this.ladder(callIndex); i > 0; i -= 1) await Promise.resolve();
+      const code = this.failOn.get(key);
+      if (code !== undefined) throw Object.assign(new Error(`${code}: simulated`), { code });
+      return await super.readFile(relPath);
+    } finally {
+      this.inFlight -= 1;
+      this.completions.push(key);
+    }
+  }
+}
+
+/** 预读探针：把并发预读的累计字节阈值降到 `prefetchBytes`（生产代码不覆写，同 sectionByteLimit） */
+class PrefetchAdapter extends ProbeAdapter {
+  private readonly prefetchBytes: number;
+  constructor(sectionLimit: number, prefetchBytes: number) {
+    super(sectionLimit);
+    this.prefetchBytes = prefetchBytes;
+  }
+  protected override analyzeReadPrefetchBytes(): number {
+    return this.prefetchBytes;
+  }
+}
+
+/** 造 `count` 条 `prefetch/f-NN.md`，每条 `bytesAt(i)` 字节（内容随条目变化，避免同字节误判） */
+function prefetchSection(count: number, bytesAt: (i: number) => number): FilesSection {
+  return {
+    version: 1,
+    files: Array.from({ length: count }, (_, i) => {
+      const data = new Uint8Array(bytesAt(i)).fill(i % 251);
+      return { relativePath: `prefetch/f-${String(i).padStart(2, '0')}.md`, data, contentHash: sha256Hex(data) };
+    }),
+  };
+}
+
+/** 按 `modeOf(i)` 预置本机状态：same=同字节、diff=不同字节、missing=不写（ENOENT） */
+async function seedLocalFiles(
+  target: MockHostContext,
+  section: FilesSection,
+  modeOf: (i: number) => 'same' | 'diff' | 'missing',
+): Promise<void> {
+  for (let i = 0; i < section.files.length; i += 1) {
+    const file = section.files[i] as FileEntry;
+    const mode = modeOf(i);
+    if (mode === 'missing') continue;
+    const data = mode === 'same' ? file.data : new TextEncoder().encode(`本机版本 ${i}`);
+    await target.fs.writeFile(path.join('skills', file.relativePath), data);
+  }
+}
+
+test('并发预读（T5）：读的完成顺序被打乱也不改变判定顺序（与串行版逐字一致）', async () => {
+  const COUNT = 20;
+  const section = prefetchSection(COUNT, (i) => 8 + i);
+  // 期望 kinds 只由「本机状态」决定：同字节 Skip / 不同字节 Conflict / 缺失 Create / EACCES Error
+  const expectedKinds = section.files.map((file, i) => {
+    if (file.relativePath === 'prefetch/f-07.md') return 'Error';
+    if (i % 4 === 2) return 'Create';
+    if (i % 4 === 0) return 'Skip';
+    return 'Conflict';
+  });
+
+  const run = async (ladder: (callIndex: number) => number) => {
+    const target = makeContext('win32', 'C:\\Users\\alice');
+    const fs = new PrefetchProbeFs(target.homeDir);
+    fs.ladder = ladder;
+    // 只有第 7 条读不出（errno 从预读槽位原样带回，不是被当成「不存在」）
+    fs.failOn.set('skills/prefetch/f-07.md', 'EACCES');
+    target.fs = fs;
+    await seedLocalFiles(target, section, (i) => (i % 4 === 2 ? 'missing' : i % 4 === 0 ? 'same' : 'diff'));
+    const items = await new ProbeAdapter(1024 * 1024).analyzeImport(section, makeImportContext(target, new Map()));
+    return { items, fs };
+  };
+
+  // ① 完成顺序严格倒序（越靠前完成越晚）② 完成顺序与输入顺序一致 ③ 不设阶梯（自然微任务顺序）
+  const reversed = await run((callIndex) => COUNT - callIndex);
+  const ascending = await run((callIndex) => callIndex);
+  const natural = await run(() => 0);
+
+  // 前提自检：倒序那轮必须真的乱序完成，否则这条用例什么也没验证到
+  assert.notDeepEqual(reversed.fs.completions, reversed.fs.starts, '倒序阶梯必须让完成顺序偏离起读顺序');
+  assert.deepEqual(ascending.fs.completions, ascending.fs.starts, '升序阶梯的完成顺序应与起读顺序一致');
+
+  // 核心断言：三次的判定结果逐项相同（顺序 + 内容），且顺序 = 原输入顺序
+  assert.deepEqual(reversed.items, natural.items, '乱序完成不得改变任何一项（顺序语义与串行版一致）');
+  assert.deepEqual(ascending.items, natural.items, '完成顺序不同但结果必须逐项相同');
+  assert.deepEqual(
+    natural.items.map((item) => item.id),
+    section.files.map((file) => `skills:${file.relativePath}`),
+    '计划项顺序必须与 data.files 的原顺序严格一致（归位按输入 index，不按完成先后）',
+  );
+  assert.deepEqual(natural.items.map((item) => item.kind), expectedKinds, '每一项的判定必须由本机状态决定');
+  assert.ok(
+    natural.items[7]?.description.includes('EACCES'),
+    'errno 必须从预读槽位原样带回：' + (natural.items[7]?.description ?? ''),
+  );
+
+  // 并发确实在用，且有上限（上限 = previewStatConcurrency = 16，见下一条用例的精确断言；
+  // 本用例有 1 条 EACCES 在读之前就失败、不占在飞名额，故峰值只会 ≤ 16）
+  assert.ok(
+    natural.fs.maxInFlight > 1 && natural.fs.maxInFlight <= 16,
+    `并发必须真的发生且不超过 16：实测峰值 ${natural.fs.maxInFlight}`,
+  );
+  assert.equal(natural.fs.starts.length, COUNT, '每条只读一次（预读不重复读）');
+});
+
+test('并发预读（T5）：累计字节超阈值后退回串行 —— 仍全部读完、顺序不变、不再并发', async () => {
+  const COUNT = 40;
+  const BYTES = 64;
+  const section = prefetchSection(COUNT, () => BYTES);
+  const CONCURRENCY = 16; // previewStatConcurrency
+  const expectedIds = section.files.map((file) => `skills:${file.relativePath}`);
+
+  const run = async (prefetchBytes: number) => {
+    const target = makeContext('win32', 'C:\\Users\\alice');
+    const fs = new PrefetchProbeFs(target.homeDir);
+    target.fs = fs;
+    // 全部与本机同字节 ⇒ 每条都应判 Skip（顺带证明「读到了」而不只是「没报错」）
+    await seedLocalFiles(target, section, () => 'same');
+    const items = await new PrefetchAdapter(1024 * 1024, prefetchBytes)
+      .analyzeImport(section, makeImportContext(target, new Map()));
+    return { items, fs };
+  };
+
+  // 阈值 64 B ≈ 一条：第一个窗口（16 × 64 B = 1024 B）就超阈值 ⇒ 第 16 条起退回串行
+  const limited = await run(64);
+  assert.deepEqual(limited.items.map((item) => item.id), expectedIds, '越阈值后顺序仍必须与原顺序一致');
+  assert.deepEqual(limited.items.map((item) => item.kind), section.files.map(() => 'Skip'), '越阈值不是放弃：每条都要读完并判定');
+  assert.equal(limited.fs.starts.length, COUNT, '每条读且只读一次（串行回退不重复读）');
+  assert.equal(limited.fs.maxInFlight, CONCURRENCY, '第一个窗口仍是并发（否则测的不是「回退」而是「一开始就串行」）');
+  assert.deepEqual(
+    limited.fs.startLevels.slice(CONCURRENCY),
+    section.files.slice(CONCURRENCY).map(() => 1),
+    '超出驻留预算后必须严格串行（每次起读时在飞数恒为 1）',
+  );
+  assert.deepEqual(
+    limited.fs.starts.slice(CONCURRENCY),
+    section.files.slice(CONCURRENCY).map((file) => `skills/${file.relativePath}`),
+    '串行回退段按原输入顺序逐条读',
+  );
+
+  // 对照组：同一批夹具、只把阈值放大到总量之上 ⇒ 不再回退（证明上面的串行是阈值触发的）
+  const unlimited = await run(1024 * 1024);
+  assert.deepEqual(unlimited.items, limited.items, '阈值只影响怎么读，不影响判定结果');
+  assert.ok(
+    unlimited.fs.startLevels.slice(CONCURRENCY).some((level) => level > 1),
+    '阈值足够时后面的批次仍在并发（对照组成立）',
+  );
+});
+
+/* ---------------- ⑧ 列举失败：只有 ENOENT 才是「空目录」（ADV-2） ---------------- */
+
+/** 让 `listRecursive(dir)` 抛带 errno 码的错误（模拟「存在但读不出」/「真的不存在」） */
+function breakListing(ctx: MockHostContext, dir: string, code: string): void {
+  const real = ctx.fs.listRecursive.bind(ctx.fs);
+  Object.defineProperty(ctx.fs, 'listRecursive', {
+    configurable: true,
+    value: async (target: string): Promise<string[]> => {
+      if (target.replace(/\\/g, '/').replace(/\/+$/, '') === dir) {
+        throw Object.assign(new Error(`${code}: simulated`), { code });
+      }
+      return real(target);
+    },
+  });
+}
+
+/**
+ * 审计 ADV-2（medium）：`catch {}` 把「读不出」当成「空目录」。
+ *
+ * 后果不是少带文件，而是**用空分区覆盖远端**：files=0 进包 ⇒ 目标机按「本机删光了」处理。
+ * 所以判据只有一条：ENOENT（真的不存在）= 空；其余 errno = 该分区导出失败（由既有
+ * `sync.sectionFailed` 通道兜住，失败分区不进载荷）。这条同时保护 sessions 等所有文件类分区。
+ */
+test('ADV-2-⑧：列举抛 EACCES 必须失败（不得当作空分区），ENOENT 才是空目录', async () => {
+  // EACCES：导出必须抛错，且文案说「读不出」+ 给出 errno 码与分区名
+  const denied = makeContext('linux', '/home/alice');
+  await writeSized(denied, 'skills/alpha/a.txt', 4);
+  breakListing(denied, 'skills', 'EACCES');
+  await assert.rejects(
+    () => new ProbeAdapter(1024).export(denied, { includeSecrets: false }),
+    (err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      assert.match(message, /读不出/, '文案必须说「读不出」，不得说成「空」');
+      assert.match(message, /EACCES/, '必须带上 errno 码（这不是一句泛泛的「失败」）');
+      assert.match(message, /Skills/, '必须点名分区');
+      return true;
+    },
+  );
+
+  // ENOENT：本机真的没有该分区 ⇒ 仍然是「空库」正常路径（零错误、只报空目录）
+  const missing = makeContext('linux', '/home/alice');
+  breakListing(missing, 'skills', 'ENOENT');
+  const out = await new ProbeAdapter(1024).export(missing, { includeSecrets: false });
+  assert.deepEqual(paths(out), [], 'ENOENT 仍是空分区');
+  assert.ok(out.warnings.includes(zhMsg('adapter.dirEmpty', { type: 'Skills' })), '空目录告警照旧');
+  assert.ok(!out.warnings.some((w) => w.includes('读不出')), 'ENOENT 不该触发「读不出」');
+});

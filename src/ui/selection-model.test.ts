@@ -996,6 +996,32 @@ test('按插件看：注册表说有、磁盘上没有 = absent；分区没读 =
   assert.deepEqual(pluginEntryUnreadSections(alpha), ['pluginAssets'])
 })
 
+test('按插件看：区域显示名来自声明 label（缺省时只有 home 相对路径），搜索也命中显示名', () => {
+  const nodes = treeNodes()
+  nodes[0]!.units[0] = {
+    ...nodes[0]!.units[0]!,
+    relatedAreas: [
+      { section: 'pluginData', relPath: '.alpha/runtime', role: 'config', label: '运行设置',
+        source: { packageName: 'alpha', profile: 'web' } },
+      { section: 'pluginData', relPath: '.alpha/media', role: 'config' },
+    ],
+  }
+  const tree = pluginTree(nodes)
+  const alpha = tree.entries.find((e) => e.name === 'alpha')!
+  const areas = alpha.areas
+  assert.equal(areas[0]!.name, '运行设置', '显示名直出到叶子')
+  assert.equal(areas[0]!.label, '.alpha/runtime', 'label 仍是 home 相对路径：身份与文案分开')
+  assert.equal(areas[1]!.name, undefined, '没写 label 就不补文案（界面回落显示路径，不发明泛称）')
+  assert.deepEqual(areas.map((l) => l.unitId), ['pluginData:.alpha/runtime', 'pluginData:.alpha/media'],
+    '显示名不进单元 id')
+  assert.equal(filterPluginTree(tree, '运行设置').entries.length, 1, '搜索命中显示名')
+  assert.equal(filterPluginTree(tree, '.alpha/media').entries.length, 1, '搜索仍命中路径')
+  assert.equal(filterPluginTree(tree, '无关词').entries.length, 0)
+  assert.deepEqual(areas[0]!.source, { packageName: 'alpha', profile: 'web' },
+    '声明来源（档案 + 包名）随叶子上行：界面要能说清这份数据是哪个档案装的插件声明的')
+  assert.equal(areas[1]!.source, undefined, '内置来源没有 source，界面上不编一个档案名')
+})
+
 test('按插件看不猜归属：只有 pluginFiles（无包名信息）与补丁行进桶；遗留数据不单列（用户要求不看）', () => {
   const tree = pluginTree(treeNodes())
   const bySection = new Map(tree.buckets.map((b) => [b.section, b]))
@@ -1363,4 +1389,21 @@ test('A6-4 取消一条对话 ⇒ 只被它引用的附件随之退出请求', (
   const sel: Selection = { sections: ['sessions'], excluded: [SESS_1] }
   // ATT_A 仍被 sess-2 引用（共用），ATT_B 只属于 sess-1 ⇒ 只剩 ATT_A
   assert.deepEqual(buildExportRequest(sel, nodes).includeItems?.attachments, [ATT_A])
+});
+
+test('按插件看：声明给了稳定 id 时单元 id 用它（目录改名不换身份），否则回退 root+路径', () => {
+  const nodes = treeNodes()
+  nodes[0]!.units[0] = {
+    ...nodes[0]!.units[0]!,
+    relatedAreas: [
+      { section: 'pluginData', relPath: '.alpha/runtime', role: 'config', areaId: 'runtime' },
+      { section: 'pluginData', relPath: '.alpha/media', role: 'config' },
+      { section: 'pluginData', relPath: 'bot', role: 'config', root: 'dshHome' },
+    ],
+  }
+  const areas = pluginTree(nodes).entries.find((e) => e.name === 'alpha')!.areas
+  assert.equal(areas[0]!.unitId, 'pluginData:id:runtime')
+  assert.equal(areas[1]!.unitId, 'pluginData:.alpha/media', '没有 id 时回退到根 + 相对路径')
+  assert.equal(areas[2]!.unitId, 'pluginData:@$bot', 'dshHome 区域带根前缀，否则永远显示「不在本机」')
+  assert.equal(areas[0]!.label, '.alpha/runtime', '显示仍用路径：身份与文案分开')
 });

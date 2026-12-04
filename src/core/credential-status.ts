@@ -7,6 +7,9 @@
  *
  * 安全：只回布尔，永不读取/回传凭据值（HostContext.credentials 本身不回读值）。
  */
+import { privateMcpValues } from '../security/mcp-values.ts';
+import type { Manifest } from '../schema/types.ts';
+import type { MsgFunc } from './messages.ts';
 import type { HostContext } from './types.ts';
 
 /**
@@ -22,4 +25,15 @@ export async function isCredentialConfigured(
   } catch {
     return false;
   }
+}
+
+/**
+ * e2e-F1 的第二道门（**不得放宽**）：归档声明携带凭据值（`containsSecrets=true` —— 导出侧只在
+ * 凭据原文非空时才置位，见 exporter.ts:449）却一条 ref 都解不出来时，必须显式告警：
+ * 「读不到 ≠ 没有凭据」。没给密码的情形由安全阀拒绝（`import.encryptedPasswordRequired`），不重复告警。
+ */
+export function secretsPayloadWarnings(msg: MsgFunc, manifest: Manifest, decrypted: Map<string, string> | undefined): string[] {
+  if (manifest.security.containsSecrets !== true) return [];
+  if (decrypted === undefined || decrypted.size > 0 || privateMcpValues(decrypted)?.size) return [];
+  return [msg('import.secretsPayloadEmpty')];
 }

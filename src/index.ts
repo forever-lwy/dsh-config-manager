@@ -50,11 +50,12 @@ import type SettingsProvider from '@deepseek-ai/dsh-settings'
 import type { SettingsDescriptor } from '@deepseek-ai/dsh-settings'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import { dshHomePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
-// Type-only: pull the Cordis Context augmentations (webServer / workspaceRegistry)
-// and the WebRoute contract without any runtime import.
+// Type-only: pull the Cordis Context augmentations (webServer / workspaceRegistry) and the WebRoute contract without any runtime import.
 import type { WebRoute, WebServer } from '@deepseek-ai/dsh-host-webserver'
 
 import { endpoint, registerRoutes, requireJsonObject, writeJson, readJsonBody, errorMessage, writeMutationError } from './routes/kit.ts'
+// 备份包专用 ZIP 限额（2 GiB）：只有本插件自己的备份包走它，外部来源 ZIP 仍守 DEFAULT（utils/zip.ts）
+import { BUNDLE_ZIP_LIMITS, type ZipSafetyLimits } from './utils/zip.ts'
 import { installHostRequestTrust } from './routes/request-trust.ts'
 import { buildRoutes } from './routes/index.ts'
 import { createAgentToolDeps } from './routes/model-tools-deps.ts'
@@ -73,19 +74,20 @@ import {
 } from './core/host-schedulers/market-cache.ts'
 import { isValidSnapshotId, planRestore } from './core/restore.ts'
 import { rollback as performRollback } from './core/rollback.ts'
-// Phase 1 P0-1/P0-2：配置生命周期（自动快照 / 撤销 / 重做）与 P0-5 崩溃归因。
-// 监听工厂用真 fs.watch 注入（core 侧只依赖抽象，便于测试驱动时序）。
+import { beginExportRead, openExportRun } from './routes/export-gate.ts'
+// Phase 1 P0-1/P0-2：配置生命周期（自动快照 / 撤销 / 重做）与 P0-5 崩溃归因；监听工厂用真 fs.watch 注入（core 侧只依赖抽象，便于测试驱动时序）。
 import { BOOT_STATE_DIR_NAME, LEGACY_BOOT_STATE_DIR_NAME, adoptLegacyBootState, adviceFor, beginBoot, computeBootAlert, listCandidateLogs, markBootOk, readBootState, readCrashLogTail, writeBootState } from './core/crash-report.ts'
 // Phase 1 P0-3：启动救援模式（备份 patch/package.json → 写最小 patch → 中和 bundles）
 import { enterRescueMode, exitRescueMode, rescueAppliedInThisProcess, rescueModeStatus } from './core/boot-rescue.ts'
 import { auditBootSafety, type BootSafetyReport } from './core/boot-safety.ts'
 import { createRecoveryOrchestrator, type RecoveryExecutorFns, type RecoveryOrchestrator } from './core/recovery-orchestrator.ts'
 import { JournalStore } from './core/journal.ts'
-import { RunRegistry, type RunState } from './core/run-registry.ts'
+import { RunRegistry } from './core/run-registry.ts'
 import { registerModelTools } from './core/model-tools.ts'
 import { msgOf, zhMsg, type MsgFunc } from './core/messages.ts'
 import { readService } from './core/host-service.ts'
 import { enrichExportUnits, previewActivityTimes } from './core/unit-enrichment.ts'
+import { WorkspaceProjectFiles } from './core/workspace-project-files.ts'
 import { DshWorkspaceFacade } from './core/host-workspace-facade.ts'
 import {
   ANCESTOR_LOOKUP_MAX_DEPTH, PARENT_RELATIONS_CACHE_TTL_MS, SESSION_STORE_PURPOSE_KEY,
@@ -123,7 +125,7 @@ import { projectKeyOf, sessionIdKey } from './core/session-select.ts'
 import { PROJECT_KEY_RE, readLogCwdFromBytes, rewriteSessionLogDir } from './utils/session-log.ts'
 import { probeSessionFormats, resolveSessionFormatVersion } from './utils/session-format.ts'
 import { loadPatchDocument } from './utils/patch-yaml.ts'
-import { atomicCopyFile, atomicWriteFile } from './utils/atomic-write.ts'
+import { atomicCopyFile, atomicWriteFile, writeHostFile } from './utils/atomic-write.ts'
 import { removeTree } from './utils/remove-tree.ts'
 import { isENOENT } from './utils/guards.ts'
 import { EnvironmentLockManager, runWithMutationLock, type MutationLockContext, type MutationLockPort } from './utils/env-lock.ts'
@@ -173,7 +175,7 @@ import { parseGitHubRepoUrl } from './market/repo-url.ts'
 import { StarCache } from './market/star-cache.ts'
 import { createConfiguredSecretScanner, type ConfiguredSecretPatterns } from './security/secret-scanner.ts'
 import { createTtlAsyncCache } from './utils/ttl-cache.ts'
-import { isFileSection, SECTION_IDS } from './schema/config.ts'
+import { isFileSection, SECTION_IDS } from './schema/config.ts'; import { buildSyncSectionCatalog } from './schema/section-catalog.ts'; import { type SectionRiskTier } from './sync/auto-apply-sections.ts'  // 体量棘轮（3796）只剩 1 行余量：新 import 一律并入本行，别新起一行
 import { stringifyJsonSafe } from './utils/json.ts'
 import type { SectionId } from './schema/types.ts'
 import { isSameOrChild } from './utils/paths.ts'
@@ -184,7 +186,7 @@ import { createLogger, parseLogLevel, type Logger } from './utils/logger.ts'
 import { sessionActiveDenied, sessionActiveGateApplies } from './routes/recovery.ts'
 
 // P4：路由组共享的纯工具已下沉到 routes/route-support.ts —— 组文件不再反向 import 本文件。
-import { ROUTE_TIMEOUT_MS, credentialRef, decryptErrorText, executeRestorePlan, isControlledPath, makeRestoreExecutor, safeCredentialRef, syncPasswordRef, tryDecryptCredentials, withTimeout } from './routes/route-support.ts'
+import { ROUTE_TIMEOUT_MS, credentialRef, decryptErrorText, executeRestorePlan, isControlledPath, makeRestoreExecutor, safeCredentialRef, settleThenRemove, syncPasswordRef, tryDecryptCredentials, withImportReadTimeout, withTimeout } from './routes/route-support.ts'
 // per-profile 同步作用域：单一实现见 src/sync/sync-scope.ts
 import { syncScopeFor, type SyncScope } from './sync/sync-scope.ts'
 import { bootSyncScope, makeSyncCredentialViews } from './sync/sync-scope-boot.ts'
@@ -200,7 +202,7 @@ export const name = 'config-manager'
 export const inject = ['settings', 'credentials']
 
 /** Plugin version, kept in sync with package.json ("version"). */
-export const PLUGIN_VERSION = '0.12.1'
+export const PLUGIN_VERSION = '0.13.1'
 
 /** Plugin own package name — excluded from its own exported plugins list. */
 const PLUGIN_NAME = '@forever-lwy/dsh-config-manager'
@@ -265,7 +267,7 @@ export interface Config {
 /**
  * 本文件保留的 7 条路由的路径（被源码级守卫按文件窗口钉住，见下方 routesList 注释）。
  *
- * 其余 75 条路由的路径**声明在各自的组文件里**（src/routes/*.ts 的 endpoint({ path, methods })）——
+ * 其余 77 条路由的路径**声明在各自的组文件里**（src/routes/*.ts 的 endpoint({ path, methods })）——
  * 新增一条 API 只需那一条声明，不再有「常量表 + 路由对象」两处要同步。
  */
 export const API = {
@@ -378,8 +380,7 @@ function resolveSkillStore(ctx: Context): SkillStoreFacade | undefined {
     return undefined
   }
   return {
-    // 不传 scope：外壳自身的技能 provider 都在 global 层（插件 apply 时注册、无 scope），
-    // 传 scope 反而会丢掉它们。范围参数只在调用方明确要「某次会话/某个 preset 的视图」时才需要。
+    // 不传 scope：外壳自身的技能 provider 都在 global 层（插件 apply 时注册、无 scope），传 scope 反而会丢掉它们；范围参数只在调用方明确要「某次会话/某个 preset 的视图」时才需要。
     async list(): Promise<SkillSummaryView[]> {
       const raw = await service.list?.({})
       if (!Array.isArray(raw)) return []
@@ -453,6 +454,7 @@ class DshSettingsFacade implements SettingsFacade {
   private toNamespaceInfo(descriptor: SettingsDescriptor): NamespaceInfo {
     return {
       value: descriptor.value,
+      user: descriptor.user,
       base: descriptor.base,
       revision: descriptor.revision,
       // Real service reports a single applies value; the core contract is an array.
@@ -1326,8 +1328,7 @@ export class DshFileSystemFacade implements FileSystemFacade {
   }
 
   async writeFile(relPath: string, data: Uint8Array): Promise<void> {
-    // 原子写（Phase 1）：同目录 tmp + fsync + rename，覆盖所有经 HostContext.fs 的配置写
-    await atomicWriteFile(this.abs(relPath), data)
+    await writeHostFile(this.abs(relPath), relPath, data)
   }
 
   async exists(relPath: string): Promise<boolean> {
@@ -1558,6 +1559,7 @@ export class ConfigManagerHostContext implements HostContext {
   readonly settings: SettingsFacade
   readonly credentials: CredentialsFacade
   readonly plugins: PluginsFacade
+  readonly projectFiles: WorkspaceProjectFiles
   readonly workspace: WorkspaceFacade
   readonly patchFile: PatchFileFacade
   readonly fs: FileSystemFacade
@@ -1653,6 +1655,7 @@ export class ConfigManagerHostContext implements HostContext {
     })
     this.plugins = new DshPluginsFacade(homeDir, profile, this.patchFile, undefined, this.msg)
     this.workspace = new DshWorkspaceFacade(ctx, this.msg)
+    this.projectFiles = new WorkspaceProjectFiles(this.workspace)
     this.fs = new DshFileSystemFacade(homeDir, this.msg)
     // 系统 home：一部分第三方插件把数据放在 $DSH_HOME 之外（~/.dsh-wallpaper-engine、~/.mnemon …），
     // 那两个分区必须换根读写；门面本身与 $DSH_HOME 门面同一实现、同样被限制在它自己的根内。
@@ -1708,7 +1711,7 @@ const WEBDAV_TIMEOUT_MS = 120_000
  * （见 W1 报告的重测配方），把结果落到这里；makeRoutes 里的 const routeEnv: RouteEnvInferred =
  * 注解保证两侧不漂移（新增依赖漏登记会在构造点报错）。
  */
-export type RouteEnvInferred = { sessionExportFetch: ((input: string, init: RequestInit) => Promise<Response>) | undefined; sessionExportPort: number | undefined; adapters: ConfigAdapter<unknown>[]; sessionHealth: { homeDir: string; targetFormatVersion: () => number | undefined; workspaceKeys: () => Promise<ReadonlySet<string>>; knownSessionIds: () => Promise<ReadonlySet<string>>; sessionMeta: (ids: readonly string[]) => Promise<SessionMetaIndex>; }; backupScheduler: BackupScheduler; bootSafetyAudit: () => Promise<BootSafetyReport>; cancelDecisionTimeoutMs: number; buildMarketSummary: (e: { url: string; addedAt: string; }) => Promise<MarketSummary>; credentials: CredentialProvider; dataDir: string; exportsDir: string; syncRootDir: string; syncScope: SyncScope; githubAuth: GitHubAuthClient; githubClientId: string | undefined; githubClientSecret: string | undefined; githubFlows: DeviceFlowStore; history: MigrationStore; host: ConfigManagerHostContext; itemCached: (url: string, itemId: string) => Promise<boolean>; knownSyncSectionIds: Set<SectionId>; makeImporter: () => Importer; makeMarketReader: () => GitMarketReader; makeRecoveryExecutors: (runId: string) => RecoveryExecutorFns; makeSyncEngine: (cfg: SyncConfig, engineOpts?: { optInSections?: readonly SectionId[]; }) => SyncEngine; marketBootAutoRefreshed: { value: boolean; }; marketCacheIndex: (url: string) => string; marketDir: string; marketCacheItemDir: (url: string) => string; marketStarCache: StarCache; marketWorkDir: (url: string) => string; meGitHubRest: GitHubAuthRest; meService: MyRepoService; meTokenProvider: () => Promise<string>; msg: MsgFunc; prepareSync: (body: Record<string, unknown>) => Promise<SyncConfig>; pluginVersion: string; profileLauncher: DshProfileLauncher; profileRuntime: DshProfileRuntimeRegistry; profiles: DshProfileManager; pruneStagedMarketZips: () => Promise<void>; readCachedIndexObj: (url: string) => Promise<MarketIndex | null>; recoveryOrchestrator: RecoveryOrchestrator; resolveSyncPassword: (ref: string) => Promise<string | undefined>; roots: string[]; runAbortControllers: Map<string, AbortController>; runCancels: Map<string, { signal: AbortController; settle: (d: 'rollback' | 'keep') => void; decided: boolean }>; runs: RunRegistry; scheduler: AutoSyncScheduler; selectionCache: Partial<Record<SyncTransportType, SyncSelection>>; selectionOptInSections: (channel: SyncTransportType, onlyAuto?: boolean) => SectionId[]; selectionView: (channel: SyncTransportType) => Promise<SelectionView>; selectionViewByChannel: () => Promise<Record<SyncTransportType, SelectionView>>; snapshotEntrySections: (snapshotDir: string) => Promise<string[]>; snapshotsDir: string; starPromptRepoUrl: string; syncCredentialsByChannelView: () => Promise<Record<SyncTransportType, { encryptPasswordConfigured: boolean; decryptPasswordConfigured: boolean; }>>; syncDir: string; syncPasswordConfigured: (ref: string) => Promise<boolean>; syncWorkDir: { inspect: (repoUrl: string, opts?: { detail?: boolean; subdir?: string; }) => Promise<{ facts: GitWorkDirFacts; } | { error: string; }>; rebuild: (repoUrl: string, mode: 'relink' | 'adopt' | 'reclone', subdir?: string) => Promise<GitWorkDirFacts>; }; syncSectionCatalog: { id: SectionId; displayName: string; portability: Portability; defaultIncluded: boolean; }[]; syncSessions: SyncSessionStore; tmpDir: string; tryAppendHistory: (raw: { kind: MigrationKind; result: MigrationResult; sections: string[]; operationId?: string; snapshotId?: string; runId?: string; source: 'api' | 'autosync' | 'backup-scheduler' | 'recovery' | 'cli' | 'internal'; summary: string; error?: string; }) => Promise<string | undefined>; withMutationGate: (op: string, handler: (req: IncomingMessage, res: ServerResponse, lockCtx?: MutationLockContext, journalCtx?: JournalRunContext) => Promise<void>, opts?: { journaled?: boolean; deferredSnapshot?: boolean; }) => ((req: IncomingMessage, res: ServerResponse) => Promise<void>); selfUpdate: (targetVersion: string) => Promise<SelfUpdateOutcome>; writeItemCache: (url: string, itemId: string, manifestRaw: string, zipBytes: Uint8Array) => Promise<void>; }
+export type RouteEnvInferred = { sessionExportFetch: ((input: string, init: RequestInit) => Promise<Response>) | undefined; sessionExportPort: number | undefined; adapters: ConfigAdapter<unknown>[]; sessionHealth: { homeDir: string; targetFormatVersion: () => number | undefined; workspaceKeys: () => Promise<ReadonlySet<string>>; knownSessionIds: () => Promise<ReadonlySet<string>>; sessionMeta: (ids: readonly string[]) => Promise<SessionMetaIndex>; }; backupScheduler: BackupScheduler; bootSafetyAudit: () => Promise<BootSafetyReport>; cancelDecisionTimeoutMs: number; buildMarketSummary: (e: { url: string; addedAt: string; }) => Promise<MarketSummary>; credentials: CredentialProvider; dataDir: string; exportsDir: string; syncRootDir: string; syncScope: SyncScope; githubAuth: GitHubAuthClient; githubClientId: string | undefined; githubClientSecret: string | undefined; githubFlows: DeviceFlowStore; history: MigrationStore; host: ConfigManagerHostContext; itemCached: (url: string, itemId: string) => Promise<boolean>; knownSyncSectionIds: Set<SectionId>; makeImporter: (limits?: ZipSafetyLimits) => Importer; makeMarketReader: () => GitMarketReader; makeRecoveryExecutors: (runId: string) => RecoveryExecutorFns; makeSyncEngine: (cfg: SyncConfig, engineOpts?: { optInSections?: readonly SectionId[]; }) => SyncEngine; marketBootAutoRefreshed: { value: boolean; }; marketCacheIndex: (url: string) => string; marketDir: string; marketCacheItemDir: (url: string) => string; marketStarCache: StarCache; marketWorkDir: (url: string) => string; meGitHubRest: GitHubAuthRest; meService: MyRepoService; meTokenProvider: () => Promise<string>; msg: MsgFunc; prepareSync: (body: Record<string, unknown>) => Promise<SyncConfig>; pluginVersion: string; profileLauncher: DshProfileLauncher; profileRuntime: DshProfileRuntimeRegistry; profiles: DshProfileManager; pruneStagedMarketZips: () => Promise<void>; readCachedIndexObj: (url: string) => Promise<MarketIndex | null>; recoveryOrchestrator: RecoveryOrchestrator; resolveSyncPassword: (ref: string) => Promise<string | undefined>; roots: string[]; runAbortControllers: Map<string, AbortController>; runCancels: Map<string, { signal: AbortController; settle: (d: 'rollback' | 'keep') => void; decided: boolean }>; runs: RunRegistry; scheduler: AutoSyncScheduler; selectionCache: Partial<Record<SyncTransportType, SyncSelection>>; selectionOptInSections: (channel: SyncTransportType, onlyAuto?: boolean) => SectionId[]; selectionView: (channel: SyncTransportType) => Promise<SelectionView>; selectionViewByChannel: () => Promise<Record<SyncTransportType, SelectionView>>; snapshotEntrySections: (snapshotDir: string) => Promise<string[]>; snapshotsDir: string; starPromptRepoUrl: string; syncCredentialsByChannelView: () => Promise<Record<SyncTransportType, { encryptPasswordConfigured: boolean; decryptPasswordConfigured: boolean; }>>; syncDir: string; syncPasswordConfigured: (ref: string) => Promise<boolean>; syncWorkDir: { inspect: (repoUrl: string, opts?: { detail?: boolean; subdir?: string; }) => Promise<{ facts: GitWorkDirFacts; } | { error: string; }>; rebuild: (repoUrl: string, mode: 'relink' | 'adopt' | 'reclone', subdir?: string) => Promise<GitWorkDirFacts>; }; syncSectionCatalog: { id: SectionId; displayName: string; portability: Portability; defaultIncluded: boolean; riskTier: SectionRiskTier; autoSyncEligible: boolean; }[]; syncSessions: SyncSessionStore; tmpDir: string; tryAppendHistory: (raw: { kind: MigrationKind; result: MigrationResult; sections: string[]; operationId?: string; snapshotId?: string; runId?: string; source: 'api' | 'autosync' | 'backup-scheduler' | 'recovery' | 'cli' | 'internal'; summary: string; error?: string; }) => Promise<string | undefined>; withMutationGate: (op: string, handler: (req: IncomingMessage, res: ServerResponse, lockCtx?: MutationLockContext, journalCtx?: JournalRunContext) => Promise<void>, opts?: { journaled?: boolean; deferredSnapshot?: boolean; }) => ((req: IncomingMessage, res: ServerResponse) => Promise<void>); selfUpdate: (targetVersion: string) => Promise<SelfUpdateOutcome>; writeItemCache: (url: string, itemId: string, manifestRaw: string, zipBytes: Uint8Array) => Promise<void>; }
 
 
 interface RoutesDeps {
@@ -1772,7 +1775,7 @@ export interface PluginDiagnostics {
   bundles: string[]
 }
 
-type SelectionView = { mode: SyncSelectionMode; sections: SectionId[]; sessionsLimit: number; sessionsInclude: string[]; encrypt: boolean; includeSecrets: boolean; deletePlugins: boolean }
+type SelectionView = { mode: SyncSelectionMode; sections: SectionId[]; sessionsLimit: number; sessionsInclude: string[]; encrypt: boolean; includeSecrets: boolean; deletePlugins: boolean; installPlugins: boolean }
 
 
 /**
@@ -2017,12 +2020,11 @@ function makeRoutes(deps: RoutesDeps): {
   /** 可同步分区目录（status 回填 UI「同步分区」勾选列表）。
    *  只含 portable + 显式可选项（OPT_IN_SYNC_SECTIONS，当前 mcp / workspaces / sessions）——
    *  后者是 deviceSpecific，UI 必须显示设备相关徽章，且只有用户主动勾选才进同步通道。 */
-  const syncSectionCatalog = adapters
-    .filter((a) => a.portability === 'portable' || OPT_IN_SYNC_SECTIONS.includes(a.id))
-    .map((a) => ({ id: a.id, displayName: a.displayName, portability: a.portability, defaultIncluded: a.defaultIncluded }))
+  const syncSectionCatalog = buildSyncSectionCatalog(adapters)
 
-  const makeImporter = (): Importer => new Importer({
-    ctx: host,
+  // limits 由调用方决定：备份包传 BUNDLE_ZIP_LIMITS（2 GiB），市场包 / 外部来源 dry-run 不传 ⇒ DEFAULT
+  const makeImporter = (limits?: ZipSafetyLimits): Importer => new Importer({
+    ctx: host, limits,
     adapters,
     // 会话格式体检：宿主探针只解**首帧**，成本与分区大小无关（core 只消费数字，不碰存储格式）。
     sessionFormatProbe: (files) => probeSessionFormats(files),
@@ -2177,7 +2179,7 @@ function makeRoutes(deps: RoutesDeps): {
   /** 指定通道的分区选择视图。 */
   /** SyncSelection → SelectionView（字段白名单；密码值永不进视图）。 */
   const toSelectionView = (sel: SyncSelection): SelectionView =>
-    ({ mode: sel.mode, sections: sel.sections, sessionsLimit: sel.sessionsLimit, sessionsInclude: sel.sessionsInclude, encrypt: sel.encrypt, includeSecrets: sel.includeSecrets, deletePlugins: sel.deletePlugins })
+    ({ mode: sel.mode, sections: sel.sections, sessionsLimit: sel.sessionsLimit, sessionsInclude: sel.sessionsInclude, encrypt: sel.encrypt, includeSecrets: sel.includeSecrets, deletePlugins: sel.deletePlugins, installPlugins: sel.installPlugins })
 
   const selectionView = async (channel: SyncTransportType): Promise<SelectionView> => toSelectionView(await ensureSelectionLoaded(channel))
 
@@ -2294,13 +2296,13 @@ function makeRoutes(deps: RoutesDeps): {
       transport,
       stateDir: syncDir,
       adapters,
-      importer: makeImporter(),
+      importer: makeImporter(BUNDLE_ZIP_LIMITS),
       localSnapshotsDir: join(syncDir, 'snapshots'),
       zipDir: tmpDir,
       msg,
       ...(sections === undefined ? {} : { sections }),
-      // issue #132：开关开 = 授权(手动/自动同判据)；self 守卫防同步把自己删掉
-      deletePlugins: selection.deletePlugins, selfPluginName: PLUGIN_NPM_PACKAGE,
+      // issue #132/#152：两个插件环境开关（授权删 / 恢复时装，方向相反、缺省各自归一）；self 守卫防同步把自己删掉
+      deletePlugins: selection.deletePlugins, installPlugins: selection.installPlugins, selfPluginName: PLUGIN_NPM_PACKAGE,
       ...(engineOpts.optInSections?.length ? { optInSections: engineOpts.optInSections } : {}),
       // m-retention：远端裁剪与本地备份共用 GFS 策略（缺省最近 10 个，每次 prune 重读 ⇒ 改完即时生效）。
       retentionPolicy: () => retentionPolicyProvider(),
@@ -2631,7 +2633,7 @@ function makeRoutes(deps: RoutesDeps): {
   /**
    * 路由表：本文件只保留被源码级守卫按**文件窗口**钉住的 7 条（host-entry 审计 F-04 记录的
    * tests/host/**、src/core/model-tools.test.ts、src/core/phase1-wiring.test.ts 的窗口断言）。
-   * 其余 75 条已按域拆到 src/routes/*.ts，由 buildRoutes 组装。
+   * 其余 77 条已按域拆到 src/routes/*.ts，由 buildRoutes 组装。
    * 注册顺序不影响匹配：命名路由必须互不相同（webServer 契约）。
    */
   const routeEnv: RouteEnvInferred = makeRouteEnv()
@@ -2712,17 +2714,13 @@ function makeRoutes(deps: RoutesDeps): {
           : `dsh-config-${formatDateOnly(new Date())}-${randomBytes(3).toString('hex')}.zip`
         const finalFileName = resolveNonCollidingExportName(desiredName, existingExportNames)
         const outPath = join(exportsDir, finalFileName)
-        // m1：执行开始注册 run（同 kind 已有进行中任务 → 409 拒绝，防止重复导出）
-        let run: RunState
-        try {
-          run = runs.register('export')
-        } catch (error) {
-          writeJson(res, 409, { error: error instanceof Error ? error.message : String(error) })
-          return
-        }
-        const runId = run.runId
+        const gate = openExportRun(res, msg, runs)
+        if (gate === null) return
+        const runId = gate.runId
         // 临时明文 ZIP 的路径必须在 try **之外**声明：失败分支也要能清理（见 finally）。
         const plainZipPath = join(tmpDir, `export-plain-${randomBytes(4).toString('hex')}.zip`)
+        // 超时只是「不再等」，导出仍在后台跑；清理必须等它落地（见 finally 的 settleThenRemove）。
+        let exportDone: Promise<unknown> = Promise.resolve()
         try {
           // 先由 Exporter 产出标准明文 ZIP（含 manifest/checksums；若 includeSecrets 需要
           // 加密提供者来生成 secrets.enc —— 整体容器的外层加密再保护整个文件）。core 不感知外层容器。
@@ -2750,19 +2748,17 @@ function makeRoutes(deps: RoutesDeps): {
               })
             },
           })
-          const result = await withTimeout(
-            exporter.export({
-              includeSecrets,
-              only,
-              // 条目级选择：键存在才下发（空对象 = 未启用，与改造前完全一致）
-              ...(Object.keys(includeItems).length > 0 ? { includeItems } : {}),
-              // issue #39 Feature 1：会话按数量筛选（键存在才下发 = 现有行为不变）
-              ...(sessions !== undefined ? { sessions } : {}),
-              outPath: plainZipPath,
-            }),
-            ROUTE_TIMEOUT_MS,
-            msg('host.exportTimeout'),
-          )
+          const exportPromise = exporter.export({
+            includeSecrets, compressSessions: true,
+            only,
+            // 条目级选择：键存在才下发（空对象 = 未启用，与改造前完全一致）
+            ...(Object.keys(includeItems).length > 0 ? { includeItems } : {}),
+            // issue #39 Feature 1：会话按数量筛选（键存在才下发 = 现有行为不变）
+            ...(sessions !== undefined ? { sessions } : {}),
+            outPath: plainZipPath,
+          })
+          exportDone = exportPromise
+          const result = await withTimeout(exportPromise, ROUTE_TIMEOUT_MS, msg('host.exportTimeout', { minutes: Math.round(ROUTE_TIMEOUT_MS / 60_000) }))
           // 若设置了密码 → 用外层容器加密整个明文 ZIP（AES-256-GCM，DCA1 容器）
           if (password !== undefined) {
             const plainZip = await fs.readFile(plainZipPath)
@@ -2794,8 +2790,9 @@ function makeRoutes(deps: RoutesDeps): {
         } finally {
           // 明文临时 ZIP 必须在这里清：失败分支（加密失败 / 磁盘满 / 超时）此前**不清理**，
           // 含全部非敏感配置的明文会留在 <dataDir>/tmp 直到 24h 缓存清理 —— 与「磁盘不残留明文备份」
-          // 的承诺不符。成功路径已 rename 或已原子写入，这里对不存在的路径是 no-op（force: true）。
-          await fs.rm(plainZipPath, { force: true }).catch(() => undefined)
+          // 的承诺不符。超时下后台导出还会写这份文件，所以要先等它落地再删（详见 settleThenRemove）。
+          await settleThenRemove(exportDone, plainZipPath)
+          gate.release()
         }
     }),
     // ---------------------------------------------------- export-preview
@@ -2807,6 +2804,8 @@ function makeRoutes(deps: RoutesDeps): {
         const only = Array.isArray(body?.['only'])
           ? body['only'].filter((x): x is SectionId => typeof x === 'string' && (SECTION_IDS as readonly string[]).includes(x))
           : undefined
+        const releasePreview = beginExportRead(res, msg)
+        if (releasePreview === null) return
         try {
           const selected = adapters
             .filter((a) => (only === undefined ? a.defaultIncluded : only.includes(a.id)))
@@ -2909,6 +2908,8 @@ function makeRoutes(deps: RoutesDeps): {
           })
         } catch (error) {
           writeJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
+        } finally {
+          releasePreview()
         }
     }),
     // ------------------------------------------------------------- analyze
@@ -2942,7 +2943,7 @@ function makeRoutes(deps: RoutesDeps): {
             writeJson(res, 400, { error: decryptErrorText(error, msg) })
             return
           }
-          writeJson(res, 200, await makeImporter().analyzeImport(zipPath, { decryptedCredentials }))
+          writeJson(res, 200, await withImportReadTimeout(makeImporter(BUNDLE_ZIP_LIMITS).analyzeImport(zipPath, { decryptedCredentials }), msg))
         } catch (error) {
           writeJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
         }
@@ -2980,7 +2981,7 @@ function makeRoutes(deps: RoutesDeps): {
             writeJson(res, 400, { error: decryptErrorText(error, msg) })
             return
           }
-          const plan = await makeImporter().createImportPlan(zipPath, decisions, { decryptedCredentials })
+          const plan = await withImportReadTimeout(makeImporter(BUNDLE_ZIP_LIMITS).createImportPlan(zipPath, decisions, { decryptedCredentials }), msg)
           // T1：abort 处置下「本机读不了的会话」在**计划阶段**就阻断（零写入，HTTP 409 +
           // code=sessionFormatUnsupported）。放在补会话标题之前：阻断态既不需要标题，
           // 也不该为一个注定被拒的计划多读一次 storages。

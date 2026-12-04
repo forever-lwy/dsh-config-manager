@@ -39,8 +39,11 @@ import { runSessionsInspect } from './sessions-inspect.ts';
 import { runImportSource } from './import-source.ts';
 import { probeCliRestoreResume, runCliRestore } from './restore-resume.ts';
 import { renderCommandHelp, renderOverview } from './help.ts';
+import { parseCliAudit, runAuditCommand } from './audit.ts';
+import { pathExists, randomHex4 } from './cli-fs.ts';
 import { checkWriteGates, collectVerifyResults, readRunningInstances, SAFE_MODE_REFUSAL_CODE } from './actions.ts';
-import { Phase3Recovery, readSafeModeMarkerSync, safeModeMarkerPath } from '../core/phase3-host.ts';
+import { classifySafeMode } from './write-gates.ts';
+import { Phase3Recovery, safeModeMarkerPath } from '../core/phase3-host.ts';
 import {
   verifyBackupZip, type BackupVerifyResult, type BackupVerifyVerdict,
 } from '../core/backup-verify.ts';
@@ -60,7 +63,7 @@ import { formatDateStamp } from '../utils/time.ts';
 
 export type CliCommand =
   | 'snapshots' | 'restore' | 'reinstall' | 'recover-stale-lock'
-  | 'verify' | 'backup' | 'import' | 'sessions' | 'web' | 'help';
+  | 'verify' | 'backup' | 'import' | 'sessions' | 'web' | 'audit' | 'help';
 
 export interface CliOptions {
   command: CliCommand;
@@ -92,8 +95,12 @@ export interface CliOptions {
   list: boolean;
   /** --wipe-config：reinstall 等价勾选全部数据类（settings/plugins/data） */
   wipeConfig: boolean;
-  /** --json：verify 输出机器可读结果（便于 CI / 定时任务断言） */
+  /** --json：verify / audit 输出机器可读结果（便于 CI / 定时任务断言） */
   json: boolean;
+  /** audit：--deep 读内容算摘要（慢，摘要落 <out>.hashes.json 侧车）；--absolute 输出绝对 home；--compare 对比两份报告 */
+  deep?: boolean;
+  absolute?: boolean;
+  compare?: readonly [string, string];
   /** --sections <a,b,c>：backup 要打包的离线分区白名单（缺省取默认分区） */
   sections?: string;
   /** --out <path>：backup / import 输出 ZIP 路径（缺省写入导出目录，自动去重不覆盖） */
@@ -153,10 +160,13 @@ const FLAG_ALLOWED_COMMANDS = new Map<string, ReadonlySet<CliCommand>>([
   ['--id', new Set<CliCommand>(['restore', 'verify'])],
   // --dry-run：restore（只打印计划）/ reinstall（只打印重装步骤）/ backup（只打印打包清单）。
   ['--dry-run', new Set<CliCommand>(['restore', 'reinstall', 'backup'])],
-  // --profile：restore 要恢复的档案；web 用它决定救急台操作哪个档案（两条都真的在用，故放行）。
-  ['--profile', new Set<CliCommand>(['restore', 'web'])],
+  // --profile：restore 要恢复的档案；web 用它决定救急台操作哪个档案；audit 用它决定被体检的档案（三条都真的在用，故放行）。
+  ['--profile', new Set<CliCommand>(['restore', 'web', 'audit'])],
   // --settings：只有 restore 的「覆盖 settings 文件路径」用得到。
   ['--settings', new Set<CliCommand>(['restore'])],
+  // audit：--compare/--deep/--absolute 只属于它；--out/--home/--profile 与 backup、web、restore 共用。
+  ['--compare', new Set<CliCommand>(['audit'])], ['--deep', new Set<CliCommand>(['audit'])], ['--absolute', new Set<CliCommand>(['audit'])],
+  ['--out', new Set<CliCommand>(['backup', 'audit'])], ['--home', new Set<CliCommand>(['web', 'audit'])],
 ]);
 
 /** 仅 reinstall 子命令允许的参数 */
@@ -277,9 +287,10 @@ export function parseCli(argv: readonly string[]): ParseResult {  const command 
   }
   if (command !== 'snapshots' && command !== 'restore' && command !== 'reinstall' && command !== 'sessions'
     && command !== 'recover-stale-lock' && command !== 'verify' && command !== 'backup' && command !== 'web'
-    && command !== 'import') {
+    && command !== 'import' && command !== 'audit') {
     return { ok: false, error: `未知子命令 / unknown subcommand: ${command}` };
   }
+  if (command === 'audit') return parseCliAudit(argv, (flag) => FLAG_ALLOWED_COMMANDS.get(flag)?.has('audit') === true);
   if (command === 'sessions') return parseCliSessions(argv);
   if (command === 'import') return parseCliImport(argv);
   if (command === 'recover-stale-lock') {
@@ -502,20 +513,20 @@ export function resolveRecoverLocksDir(
  * Phase 3 SAFE MODE 门：任一候选控制面根下存在 durable 标记 → 返回错误文案（调用方必须拒绝执行）。
  * 返回 null = 明确未阻断。
  * fail-closed：标记无法读取 / 无法判定（'unknown'）一律拒绝 —— 「读不到就放行」正是审计 P0-11 的静默旁路。
+ *
+ * 判据只来自 `write-gates.ts` 的 `classifySafeMode`（门的判据必须唯一），本函数只负责双语文案；
+ * marker 路径仍由这里 `safeModeMarkerPath(root)` 现算（分类器只回 root，不回拼好的字符串）。
  */
 export function checkSafeModeBlocked(roots: readonly string[]): string | null {
-  if (roots.length === 0) {
+  const safe = classifySafeMode(roots);
+  if (safe.state === 'no-roots') {
     return '无法确定插件数据目录（控制面根），出于安全考虑拒绝执行 / cannot determine the plugin data root; refusing to run';
   }
-  for (const root of roots) {
-    const marker = safeModeMarkerPath(root);
-    const state = readSafeModeMarkerSync(root);
-    if (state === 'blocked') {
-      return `存在未恢复的配置 transaction（SAFE MODE 激活，标记：${marker}）。destructive 操作被阻断：请先用恢复流程处理（GUI 恢复 / 显式 recover）后再重试。`;
-    }
-    if (state === 'unknown') {
-      return `无法读取 SAFE MODE 标记（${marker}）或无法判定其状态，无法确认是否安全，已拒绝执行 / cannot read or determine the SAFE MODE marker; refusing to run.`;
-    }
+  if (safe.state === 'blocked') {
+    return `存在未恢复的配置 transaction（SAFE MODE 激活，标记：${safeModeMarkerPath(safe.root)}）。destructive 操作被阻断：请先用恢复流程处理（GUI 恢复 / 显式 recover）后再重试。`;
+  }
+  if (safe.state === 'unknown') {
+    return `无法读取 SAFE MODE 标记（${safeModeMarkerPath(safe.root)}）或无法判定其状态，无法确认是否安全，已拒绝执行 / cannot read or determine the SAFE MODE marker; refusing to run.`;
   }
   return null;
 }
@@ -975,6 +986,8 @@ export async function runCli(
   if (options.command === 'verify') {
     return runVerify(options, io, env);
   }
+  // audit：只读体检 / 报告对比（除 --out），不需要环境锁 —— 与 verify/backup 一样在锁之前分派
+  if (options.command === 'audit') return runAuditCommand(options, io, env);
   if (options.command === 'backup') {
     return runBackup(options, io, env);
   }
@@ -1426,22 +1439,6 @@ async function runBackup(
   }
   io.log('自检通过 / self-verification OK');
   return 0;
-}
-
-/** 文件是否存在 */
-async function pathExists(p: string): Promise<boolean> {
-  try {
-    await fsp.stat(p);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** 4 字节随机十六进制（与宿主导出命名风格一致，避免引入额外依赖） */
-async function randomHex4(): Promise<string> {
-  const { randomBytes } = await import('node:crypto');
-  return randomBytes(4).toString('hex');
 }
 
 /** 导出目录内取不冲突的文件名（复用既有去重语义：foo.zip → foo-1.zip） */

@@ -33,6 +33,8 @@ import type { SyncTransportType as HostSyncTransportType } from '../../sync/sync
 import type { CloudGistChannelView, CloudS3ChannelView } from '../../sync/sync-config.ts';
 import type { PathMapping, PlanItemKind, SessionFormatDisposition } from '../../core/types.ts';
 import type { SectionId } from '../../schema/types.ts';
+// 风险等级只在类型位置出现（type-only ⇒ 打包时擦除，不会把注册表实现带进浏览器产物）
+import type { SectionRiskTier } from '../../schema/section-registry.ts';
 import type { ConsultReport } from '../../core/migration-consult.ts';
 import { getJson, LONG_REQUEST_TIMEOUT_MS, postJson, type RequestOptions } from '../common/http.ts';
 import { CONFIG_MANAGER_API, SYNC_API } from '../common/routes.ts';
@@ -55,6 +57,38 @@ export const SYNC_WEBDAV_CREDENTIAL_REF = 'DSH_CONFIG_MANAGER_SYNC_WEBDAV_PASSWO
  * 客户端 bundle 必须自包含，type-only 引用会被完全擦除，不会把宿主的 node:fs 带进浏览器产物）。
  */
 export type SyncTransportType = HostSyncTransportType;
+
+/**
+ * 推送预览的**客户端视图**：`remoteSnapshotCount` 允许缺省。
+ *
+ * 引擎在「同步状态读不出」时返回结构化失败，并**故意**用
+ * `Reflect.deleteProperty(preview, 'remoteSnapshotCount')` 删掉这个键
+ * （`src/sync/push-skip.ts` 的 previewPush 失败分支）—— 那一刻它无法知道远端有几份快照。
+ * 宿主侧 `SyncPushPreview` 仍声明必填 `number`（引擎契约不动），所以诚实性只在消费端表达：
+ * `undefined` = **未知**，`0` = 确知为空（首次推送），正数 = 确知有几份。
+ * 缺键绝不能被读成 0 —— 否则「未知」又被渲染成「远端暂无快照：本次将创建首个同步基线」。
+ *
+ * 计划 §11.3 的沿用 / 窄化两个字段不在这里复制声明，而是随引擎 `extends` 原样带过来（口径只有一份）：
+ *  - `sections[i].preserved?: boolean`（`SyncPushPreviewSection extends PreservedFlagField`）：
+ *    该行不是本轮导出的字节，而是沿用远端最新快照的原样副本 ⇒ 无本轮体积、且不算本轮改动；
+ *  - `droppedRemoteSections?: SectionId[]`（`extends DroppedRemoteSectionsField`）：显式窄化把这些
+ *    分区挤出了本轮载荷 ⇒ 它们这次不会出现在远端**最新**快照里（历史快照仍在）。
+ */
+export type SyncPushPreviewView = Omit<SyncPushPreview, 'remoteSnapshotCount' | 'sections'> & {
+  remoteSnapshotCount?: number;
+  sections: SyncPushPreviewSectionView[];
+};
+
+/**
+ * 预览分区行（镜像 `SyncPushPreview['sections'][number]`，计划 §11.3 的两个字段随引擎 `extends` 而来）：
+ *  - `preserved?: boolean`：这一行不是本轮导出的字节，而是**沿用远端最新快照的原样副本**
+ *    ⇒ 没有本轮体积可报，也不许被渲染成本轮改动（`changed` 恒 false）；
+ *  - 其余（`section` / `count` / `changed` / `sizeBytes`）与引擎逐字一致。
+ */
+export type SyncPushPreviewSectionView = SyncPushPreview['sections'][number];
+
+// 推送/拉取报告：客户端内部统一从本文件取（run-store 换 import 源即可，不新增 import 行）。
+export type { SyncPullReport, SyncPushReport };
 
 /** GET /sync/status 响应：配置/凭据/上次同步的只读事实（无任何 secret 值） */
 export interface SyncStatusResponse {
@@ -182,6 +216,14 @@ export interface SyncSelectionPayload {
   /** 响应/状态回填：密码是否已保存在本机凭据库（只回布尔，绝不回值） */
   encryptPasswordConfigured?: boolean;
   decryptPasswordConfigured?: boolean;
+  /**
+   * 响应回显（ADV-4，2026-11）：两个插件开关**实际落盘**的取值，与请求同名同义。
+   * `POST /sync/selection` 只接受 boolean，非 boolean 一律 400（`invalid-install-plugins` /
+   * `invalid-delete-plugins`）；缺字段按各自缺省（`installPlugins` 开、`deletePlugins` 关）。
+   * 旧宿主不返回本字段 → undefined（界面按同一套缺省渲染）。
+   */
+  installPlugins?: boolean;
+  deletePlugins?: boolean;
 }
 
 /** webdav 通道状态字段（无任何 secret 值；password 只报 passwordConfigured 布尔） */
@@ -233,6 +275,16 @@ export interface SyncSectionInfo {
   displayName: string;
   portability: 'portable' | 'deviceSpecific' | 'platformSpecific';
   defaultIncluded: boolean;
+  /**
+   * 风险等级（host 注册表派生）。可选：旧宿主不返回该字段 ⇒ undefined，
+   * 读取侧必须 `?? 'high'` 或先判存在，绝不按 low 处理。
+   */
+  riskTier?: SectionRiskTier;
+  /**
+   * 能否出现在「自动应用分区」候选面（host 判定：非 manual-only 且非 high）。
+   * 可选：旧宿主不返回 ⇒ undefined，读取侧用 `=== true` 收窄（缺字段 = 不候选）。
+   */
+  autoSyncEligible?: boolean;
 }
 
 /** push 请求体（token 可选：非空则 Host 先写入 DSH credentials 再使用）。
@@ -450,6 +502,11 @@ export interface ApplyItemsPayload {
    * `abort`/`skip`/`guide` 三态校验）。缺省（不传）由宿主按插件配置项 → abort 决定。
    */
   sessionFormatDisposition?: SessionFormatDisposition;
+  /**
+   * 任一项失败时是否整体回滚（需求 2；缺省 true = 旧宿主行为）。
+   * false ⇒ 分区级部分落地：干净落地的分区照常上行，`applied` 只含它们、其余进 `unlandedSections`。
+   */
+  rollbackOnError?: boolean;
 }
 
 /** 单条采纳决策。 */
@@ -461,17 +518,48 @@ export interface SyncItemAdoption {
   resolution?: 'useRemote' | 'keepLocal';
 }
 
+/**
+ * `/sync/apply-items` 回传的「引擎跳过项」两形（ADV-3，2026-11）。
+ *
+ * - 旧宿主 = `string[]`（直接是 itemId）；
+ * - 新宿主 = 与 `/sync/apply-merge` 的 `SkippedApplyItem` 同形的对象数组。
+ *
+ * 现实是：`applyMergePlan` 已回对象数组，`applyItems` 仍是历史字符串形（宿主侧统一留作后续 ——
+ * `src/sync/sync-engine.ts` 正卡在体量棘轮上限）。客户端不赌形状，统一在
+ * `src/client/sync/apply-skipped.ts` 的 `normalizeApplySkipped()` 归一。
+ */
+export type ApplySkippedWire =
+  | string
+  | {
+      itemId: string;
+      /** 展示串（如 `'plugin'`）；客户端归一不使用（展示 key 不在提示行里） */
+      adapter?: string;
+      /** 真正所属分区 id（如 `'plugins'`）；可缺 —— 缺了客户端**不补默认值** */
+      sectionId?: string;
+    };
+
 /** POST /sync/apply-items 响应。 */
 export interface ApplyItemsResponse {
   ok: boolean;
   applied: string[];
-  skipped: string[];
+  /**
+   * 引擎本轮没写入的项（含 no-op）。两形兼容见 `ApplySkippedWire`；
+   * 旧宿主失败分支不回该字段 → 可选，缺省按「无跳过项」处理。
+   */
+  skipped?: ApplySkippedWire[];
   needsRestart: boolean;
   warnings: string[];
   /** 应用前快照 id（UI 一键回滚用） */
   restoreId: string;
   /** 任一失败是否整体回滚 */
   rolledBack: boolean;
+  /**
+   * 需求 2：`rollbackOnError:false` 且本轮**真的写了又失败** —— `applied` 只含干净落地的分区，其余在
+   * `unlandedSections` 里、本轮不推基线。缺省 undefined = 整体回滚语义（旧宿主 / 未关回滚）。
+   */
+  partial?: boolean;
+  /** 未落地分区（只有 partial 时出现；与 `applied` 互补） */
+  unlandedSections?: string[];
   failed: { itemId: string; message?: string }[];
   /**
    * 未生效项（issue #56）：`status='warning'` 的计划项 —— 非致命但确实没写进去
@@ -479,7 +567,15 @@ export interface ApplyItemsResponse {
    * `ok` 不会因它变 false，所以界面必须单独拿这个字段把「部分成功」讲出来。
    * 旧宿主不返回 → undefined（按「无未生效项」处理，不误报）。
    */
-  ineffective?: { itemId: string; adapter: string; message?: string }[];
+  ineffective?: {
+    itemId: string;
+    adapter: string;
+    message?: string;
+    /** 失败类别（issue #154）：`'plugin-install'` / `'plugin-update'` / `'plugin-remove'`；缺省 = 适配器没给 */
+    category?: string;
+    /** 该项真正所属的分区 id（插件项恒为 `'plugins'`；`adapter` 只是展示字符串） */
+    sectionId?: string;
+  }[];
   /**
    * 「整体回滚是否完整」（诚实性，2026-10）。`rolledBack=true` 只说「触发了整体回滚」，
    * 不代表每一项都补偿成功（典型：原本已存在的凭据值 DSH 不可回读 → 无法自动恢复）。
@@ -544,6 +640,27 @@ export interface MergePreviewConflict {
   ancestorPreview: string;
 }
 
+/**
+ * 伴随分区（内容寻址分区，当前只有附件）的对象计数 —— **可选前向字段**。
+ *
+ * 为什么不复用 `autoMerged`：那个数是「自动合并并入的变更点个数」，附件要报的是
+ * 「这次会往本机写几个对象」，两者口径不同，混用等于编数字。而且写进去的对象分成两路：
+ * 随所选会话带入的（`selected`）与并集从对端带进来、本机会话并不引用的（`union`）——
+ * 计划 D7 要求这两句分开报，且 `union` 为 0 时不出现。
+ *
+ * 每个字段缺省 = 未知：界面此时只说状态、不编数字（见 `merge-view.ts` 的 `companionCountsOf`）。
+ */
+export interface MergePreviewCompanionCounts {
+  /** 随所选会话写入的对象数（本机会话白名单内的引用） */
+  selected: number;
+  /** 并集带入的对端对象数（不被本机会话引用） */
+  union: number;
+  /** 被剔除 / 未入包的对象数（可选；缺省时界面不报这一句） */
+  dropped?: number;
+  /** 载荷体积（字节，可选） */
+  sizeBytes?: number;
+}
+
 /** 单个分区的合并预览。 */
 export interface MergePreviewSection {
   id: SectionId;
@@ -552,6 +669,8 @@ export interface MergePreviewSection {
   autoMerged?: number;
   conflictCount: number;
   conflicts: MergePreviewConflict[];
+  /** 伴随分区的对象计数（宿主当前不回传 ⇒ 缺省；界面只说状态，不编数字） */
+  companionCounts?: MergePreviewCompanionCounts;
 }
 
 /** 预览摘要（可自动应用 / 待裁决 / 冲突条目 / 无变化）。 */
@@ -604,7 +723,13 @@ export interface MergeApplyPayload extends MergePreviewPayload {
 export interface MergeApplyResponse {
   ok: boolean;
   applied: string[];
-  skipped: string[];
+  /**
+   * 引擎跳过项（审计 AUD-D1-1）：宿主 `/sync/apply-merge` **整份透传** `ApplyReport`，
+   * 而 `ApplyReport.skipped` 是 `SkippedApplyItem[]`（对象）。此前这里声明成 `string[]`，
+   * 归一用只留字符串的筛选 ⇒ 对象被静默滤成空数组，「跳过 N 项」恒为 0。
+   * 形状与宿主 `SkippedApplyItem` 对齐：`itemId` + `adapter` 必有，`sectionId` 可缺（旧宿主/适配器没给）。
+   */
+  skipped?: { itemId: string; adapter: string; sectionId?: string }[];
   needsRestart?: boolean;
   warnings: string[];
   /** 执行前快照 id（界面一键回滚用） */
@@ -616,7 +741,14 @@ export interface MergeApplyResponse {
   /** 执行后仍待裁决的分区（下次同步仍会出现） */
   pendingConflicts: SectionId[];
   failed?: { itemId: string; message?: string }[];
-  ineffective?: { itemId: string; adapter: string; message?: string }[];
+  /** 未生效项（issue #154：带 category/sectionId，上层据此做分类汇总而不是「N 条同质告警」） */
+  ineffective?: {
+    itemId: string;
+    adapter: string;
+    message?: string;
+    category?: string;
+    sectionId?: string;
+  }[];
   historyWriteError?: string;
 }
 
@@ -646,6 +778,15 @@ export interface AutosyncStatusResponse {
   autoApplyTier?: AutosyncAutoApplyTier;
   /** 双侧都改时的策略（缺省 local：保留本机并推上去） */
   conflictPolicy?: AutosyncConflictPolicy;
+  /**
+   * 自动应用分区白名单：缺省 undefined = 仍按 `autoApplyTier` 的等级分流（旧行为）；
+   * `[]` = 一个都不自动应用（两者语义不同，别把空数组当缺省）。
+   */
+  autoApplySections?: SectionId[];
+  /** 自动应用失败是否整体回滚（缺省 true = 既有行为） */
+  rollbackOnError?: boolean;
+  /** 尚未落地到本机的分区（host 读 sync-state.json；读不到 = 空数组） */
+  unlandedSections?: SectionId[];
   lastRunAt?: string;
   lastCheckStatus?: 'upToDate' | AutosyncRunStatus;
   lastSyncAt?: string;
@@ -667,6 +808,28 @@ export interface AutosyncStatusResponse {
   lastRunNextRetryAt?: string;
 }
 
+/**
+ * POST /sync/autosync/run 响应：**这一轮的结论**（与宿主 runOnce 的返回值同形）。
+ *
+ * 客户端**自己声明**这份最小视图，绝不 import 宿主 `src/sync/autosync-scheduler.ts`：
+ * 那个模块拖着 node:fs / 子进程 / 定时器，一旦被浏览器 bundle 摸到就炸（跨端铁律）。
+ * 字段名与宿主 `AutosyncRunResult` 逐字对齐，只省掉界面用不到的诊断字段。
+ */
+export interface AutosyncRunResult {
+  status: AutosyncRunStatus;
+  direction: 'pull' | 'push' | 'both' | 'none';
+  /** skipped 的结构化原因码：'disabled' = 通道未开启、'running' = 已有轮在跑，其余见字典 */
+  skipReason?: string;
+  pushedSnapshotId?: string;
+  pulledSnapshotId?: string;
+  /** 本轮同步历史条目 id（空串 = 没产生条目，例如 disabled 跳过） */
+  historyId: string;
+  /** 本轮结束后的连续失败计数（0 = 健康） */
+  consecutiveFailures: number;
+  /** 失败/部分失败的原因原文（宿主已脱敏） */
+  error?: string;
+}
+
 /** POST /sync/autosync 请求体（transport 指定目标通道；git/webdav 各自独立）。 */
 export interface AutosyncUpdatePayload {
   /** 目标通道（git/webdav 各自独立的开关/间隔/状态；缺省 git） */
@@ -680,6 +843,10 @@ export interface AutosyncUpdatePayload {
   remoteCheckMs?: number;
   /** 自动应用等级（缺省 medium） */
   autoApplyTier?: AutosyncAutoApplyTier;
+  /** 自动应用分区白名单（缺省省略 = 仍按 autoApplyTier 分流；`[]` = 一个都不自动） */
+  autoApplySections?: SectionId[];
+  /** 自动应用失败是否整体回滚（缺省 true） */
+  rollbackOnError?: boolean;
   /** 冲突策略（缺省 local） */
   conflictPolicy?: AutosyncConflictPolicy;
 }
@@ -808,7 +975,7 @@ export interface GithubCreateRepositoryResponse {
   repo: GithubRepositorySummary;
 }
 
-/** 同步请求选项（长操作 5 分钟；超时文案沿用 `error.syncTimeout`，分钟插值）。 */
+/** 同步请求选项（长操作 15 分钟；超时文案沿用 `error.syncTimeout`，分钟插值）。 */
 const SYNC_OPTS: RequestOptions = { timeoutMs: LONG_REQUEST_TIMEOUT_MS, timeoutKey: 'error.syncTimeout' };
 
 /** 远程同步浏览器半数据入口（备份与迁移页第 4 个 tab 的注入业务面） */
@@ -821,7 +988,7 @@ export class SyncApi {
   /** 读取同步状态（配置 / 凭据 / 上次同步时间 / 分区数 / 工作副本自检）。
    *
    * 两个与请求计时无关、只为调用场景服务的开关：
-   *  - `timeoutMs`：首页只拿它填一个指标段，等不起同步族默认的 5 分钟档；
+   *  - `timeoutMs`：首页只拿它填一个指标段，等不起同步族默认的 15 分钟档；
    *  - `workDirDetail`：只要「工作副本是否跟随地址」时传 false —— 宿主跳过 ahead / dirty /
    *    remoteSnapshots 那 5 条 git 子进程（Windows 每次约 80 ms，实测端点 730 ms → 170 ms）。
    *    同步页的 WorkDirCard 需要全量，保持缺省（true）。关掉时那三项由宿主如实回 null，
@@ -872,9 +1039,14 @@ export class SyncApi {
     return postJson<SyncPushReport>(SYNC_API.push, payload, this.t, SYNC_OPTS);
   }
 
-  /** P0-②：push 前只读预览（「将推送什么」，零写入远端）——body.preview=true 触发 */
-  async pushPreview(payload: SyncPushPayload): Promise<SyncPushPreview> {
-    return postJson<SyncPushPreview>(SYNC_API.push, { ...payload, preview: true }, this.t, SYNC_OPTS);
+  /**
+   * P0-②：push 前只读预览（「将推送什么」，零写入远端）——body.preview=true 触发。
+   *
+   * 返回 `SyncPushPreviewView`（不是 engine 的 `SyncPushPreview`）：远端状态读不出时引擎会删掉
+   * `remoteSnapshotCount`，缺键必须保成 `undefined`（= 未知），不能被当成 0。
+   */
+  async pushPreview(payload: SyncPushPayload): Promise<SyncPushPreviewView> {
+    return postJson<SyncPushPreviewView>(SYNC_API.push, { ...payload, preview: true }, this.t, SYNC_OPTS);
   }
 
   /** 拉取差异预览：拉取远端最新快照 → 只读分析（绝不执行导入） */
@@ -979,6 +1151,27 @@ export class SyncApi {
   /** 自动同步配置更新（POST /sync/autosync；payload.transport 指定目标通道）。 */
   async autosyncUpdate(payload: AutosyncUpdatePayload): Promise<AutosyncStatusResponse> {
     return postJson<AutosyncStatusResponse>(SYNC_API.autosync, payload, this.t, SYNC_OPTS);
+  }
+
+  /**
+   * 立即运行一轮自动同步（POST /sync/autosync/run）：unlanded / 失败分区的重试入口。
+   *
+   * 与定时轮**同一份实现**（宿主 `scheduler.runOnce`），因此保留该通道的 `rollbackOnError`
+   * 语义 —— 关掉回滚后部分落地的分区，走这条路能把剩下的部分补齐，且不需要人工重走一遍
+   * 「合并 → 逐项确认」。手动一键同步（`runSyncSmart` → `applyItems`）也能关掉整体回滚（确认屏
+   * 的开关，缺省仍开），但它要人工确认、且只对那一份子计划生效；无人值守的补跑用这条。
+   *
+   * 超时 300 s 是刻意的：**服务端同步等待一整轮**（内部单轮上限 120 s，还会按 pendingTriggers
+   * 串行补跑 —— 一条请求可能等于 N 轮），所以上限必须高于单轮；套同步族的 8 s 快速失败档只会
+   * 得到一堆「超时但实际成功」的假失败。**超时只代表本次请求没等到回执**：宿主可能仍在写盘，
+   * 再点一次会得到 skipped/running —— 那是「还在跑」，不是「坏了」。
+   * **不改 SYNC_OPTS**：只读查询仍靠那份短档。
+   *
+   * `status: 'skipped'` 不是失败：`skipReason: 'disabled'` = 通道未开启、`'running'` = 已有轮在跑，
+   * 调用方按结论展示即可（宿主把这两种都当合法结论回 200）。
+   */
+  async autosyncRun(transport: SyncTransportType = 'git'): Promise<AutosyncRunResult> {
+    return postJson<AutosyncRunResult>(SYNC_API.autosyncRun, { transport }, this.t, { ...SYNC_OPTS, timeoutMs: 300_000 });
   }
 
   /** 保存同步分区选择（POST /sync/selection）：模式 + 勾选分区持久化到 Host。
