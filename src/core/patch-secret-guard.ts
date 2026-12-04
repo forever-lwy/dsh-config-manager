@@ -155,10 +155,11 @@ export function applyPatchSecretGuard(input: PatchSecretGuardInput): PatchSecret
     // An incomplete redaction list must not turn an empty secret field into a deletion.
     const found: Segment[][] = [];
     collectSuspects(importedRaw, localRaw, [], found);
-    const known = new Set(candidates.map((candidate) => formatPath(candidate.segs)));
+    const known = new Set(candidates.map((candidate) => JSON.stringify(candidate.segs)));
     for (const segs of found) {
-      if (!known.has(formatPath(segs)) && segs.some((seg) => typeof seg === 'string' && isSensitiveFieldName(seg))) {
-        candidates.push({ segs, declared: false });
+      const declared = redactedPaths.includes(formatPath(['raw', ...segs]));
+      if (!known.has(JSON.stringify(segs)) && (declared || segs.some((seg) => typeof seg === 'string' && isSensitiveFieldName(seg)))) {
+        candidates.push({ segs, declared });
       }
     }
   }

@@ -7,7 +7,7 @@ import type { MsgFunc } from '../core/messages.ts';
 import type { HostContext, ImportPlan, PlanItem } from '../core/types.ts';
 import { credentialsMapFromYaml } from './snapshot-crypto.ts';
 
-async function readLocalCredentials(ctx: Pick<HostContext, 'homeDir' | 'fs'>): Promise<Map<string, string> | undefined> {
+export async function readLocalCredentials(ctx: Pick<HostContext, 'homeDir' | 'fs'>): Promise<Map<string, string> | undefined> {
   try {
     const file = path.join(ctx.homeDir, '.credentials.yaml');
     const raw = Buffer.from(await ctx.fs.readFile(file)).toString('utf8');

@@ -19,6 +19,9 @@ import { isUiNamespace } from './ui.ts';
 import { sectionMeta } from '../schema/section-registry.ts';
 import { validateJsonSection } from './json-section.ts';
 import { pickRecord, recordUnits } from './units.ts';
+import { collectPluginFiles, FILE_NS, pluginFileItem } from './plugin-settings-files.ts';
+import { privateMcpValues } from '../security/mcp-values.ts';
+import { restoreConfig, schemaSecretValues } from '../security/plugin-config-values.ts';
 
 /** namespace 清单提供者：宿主从 settings.yaml 顶层 key / 插件注册表获得 */
 export type NamespaceProvider = (ctx: HostContext) => Promise<string[]> | string[];
@@ -64,13 +67,19 @@ export async function collectNamespaceRecords(
   ctx: HostContext,
   names: string[],
   warnings: string[],
+  options?: ExportOptions, section: 'settings' | 'ui' = 'settings',
 ): Promise<Record<string, NamespaceRecord>> {
   const namespaces: Record<string, NamespaceRecord> = {};
   // 快路径：宿主能一次读回全部 namespace 时只读一趟；否则逐名读（见 readNamespaceMap）
   const all = names.length > 0 ? await readNamespaceMap(ctx) : null;
   for (const name of names) {
+    if (options?.includeItems?.[section] && !options.includeItems[section].includes(section + ':' + name)) continue;
     try {
       const info = all !== null ? namespaceFromMap(all, name) : await ctx.settings.describe(name, { redactSecrets: true });
+      if (options?.includeSecrets && options.mcpSecrets && info.secrets.some(s => s.set)) {
+        const full = await ctx.settings.describe(name, { redactSecrets: false });
+        schemaSecretValues(info.value, info, full.value, [section,name], undefined, options.mcpSecrets);
+      }
       namespaces[name] = {
         value: info.value,
         base: info.base,
@@ -92,6 +101,16 @@ export function isEmptyValue(v: unknown): boolean {
   return false;
 }
 
+async function namespaceValues(ctx: ImportContext, section: string, name: string, current: NamespaceInfo, rec: NamespaceRecord) {
+  const full = current.secrets.some(s => s.set) ? await ctx.target.settings.describe(name,{ redactSecrets:false }) : current;
+  const values = privateMcpValues(ctx.decryptedCredentials);
+  const scope = [section,name];
+  const descriptor = { ...current, secrets: [...current.secrets, ...(rec.secrets ?? []).filter(s =>
+    Array.isArray(s?.path) && values?.has(JSON.stringify([...scope, ...s.path])))] };
+  const value = restoreConfig(rec.value, full.value, scope, values);
+  return { desired: schemaSecretValues(value, descriptor, full.value, scope, values), local: full.value };
+}
+
 /** 对比导入记录与目标当前值：一致（含两端皆空）→ Skip；目标为空且导入非空 → Create；其余不同 → Conflict；
  * 目标端 describe 抛错（命名空间未注册：提供它的插件在目标未激活/未安装）→ MissingDependency（§15 依赖检测），
  * 此时 Create/Update 必然失败，标记为“需注意”让导入继续，而不是整体失败。纯计算，零写入。
@@ -107,6 +126,10 @@ export async function planNamespaceItems(
   const msg = ctx.msg;
   const items: PlanItem[] = [];
   for (const [name, rec] of Object.entries(data)) {
+    if (adapter === 'settings' && name.startsWith(FILE_NS)) {
+      items.push(await pluginFileItem(ctx,name,rec,false));
+      continue;
+    }
     let current: NamespaceInfo | null = null;
     let targetUnavailable = false;
     try {
@@ -125,7 +148,10 @@ export async function planNamespaceItems(
         description: msg('adapter.settingsUnregistered', { ns: name }),
         severity: 'warning', target: { adapter, ref: name },
       });
-    } else if (current !== null && isDeepStrictEqual(current.value, rec.value)) {
+      continue;
+    }
+    const values = current && await namespaceValues(ctx, adapter, name, current, rec);
+    if (values && isDeepStrictEqual(values.local, values.desired)) {
       // 值相等优先于「目标为空」：两端皆空（如注册后从未配置的 {}）必须 Skip（issue #73）。
       items.push({ id, kind: 'Skip', adapter, description: msg('adapter.settingsSame', { name }), severity: 'info' });
     } else if (current === null || isEmptyValue(current.value)
@@ -138,7 +164,6 @@ export async function planNamespaceItems(
     } else {
       items.push({
         id, kind: 'Conflict', adapter, description: msg('adapter.settingsDiff', { name }),
-        detail: `current=${JSON.stringify(current.value)} imported=${JSON.stringify(rec.value)}`.slice(0, 200),
         severity: 'warning', target: { adapter, ref: name },
       });
     }
@@ -152,6 +177,14 @@ export async function applyNamespaceItem(
   sectionId: 'settings' | 'ui',
   ctx: ImportContext,
 ): Promise<ApplyResult> {
+  if (sectionId === 'settings' && item.id.startsWith('settings:' + FILE_NS)) {
+    const name = item.id.slice('settings:'.length);
+    const section = ctx.sections.get('settings') as SettingsSection | undefined;
+    const rec = section?.namespaces?.[name];
+    if (!rec) return {ok:false,message:ctx.msg('adapter.namespaceMissing',{ref:name})};
+    const result = await pluginFileItem(ctx,name,rec,true);
+    return { ok: result.kind !== 'MissingDependency', needsRestart: 'needsRestart' in result && result.needsRestart === true };
+  }
   const ref = item.target?.ref;
   if (!ref) return { ok: false, message: ctx.msg('adapter.missingTargetRef') };
   const data = ctx.sections.get(sectionId) as { namespaces?: Record<string, NamespaceRecord> } | undefined;
@@ -160,12 +193,18 @@ export async function applyNamespaceItem(
   if (ref === TITLE_NS && item.target?.adapter === 'plugins' && sectionId === 'settings') return applyInactiveTitle(ctx, item, rec.value);
   // 写入前读当前 revision 作为 expectedRevision（读时锁）：目标不存在（Create）则不带锁提交
   let expected: number | undefined;
+  let value = rec.value;
+  let current: NamespaceInfo | undefined;
   try {
-    expected = (await ctx.target.settings.describe(ref, { redactSecrets: true })).revision;
+    current = await ctx.target.settings.describe(ref, { redactSecrets: true });
   } catch {
     expected = undefined;
   }
-  await ctx.target.settings.replace(ref, rec.value, expected);
+  if (current) {
+    expected = current.revision;
+    value = (await namespaceValues(ctx,sectionId,ref,current,rec)).desired;
+  }
+  await ctx.target.settings.replace(ref, value, expected);
   return { ok: true };
 }
 
@@ -185,14 +224,15 @@ export class SettingsAdapter implements ConfigAdapter<SettingsSection> {
     const warnings: string[] = [];
     const all = await resolveNamespaces(this.namespaces, ctx);
     const nonUi = all.filter((n) => !isUiNamespace(n));
-    if (nonUi.length === 0) warnings.push(msgOf(ctx)('adapter.noSettingsNamespaces'));
     // 条目级白名单：未勾选的 namespace 整条不进包（勾了却全量搬 = 选择器在撒谎）
-    const collected = await collectNamespaceRecords(ctx, nonUi, warnings);
+    const collected = await collectNamespaceRecords(ctx, nonUi, warnings, options);
+    await collectPluginFiles(ctx, options, collected, warnings);
     if (collected[TITLE_NS] === undefined && (options.includeItems?.settings === undefined || options.includeItems.settings.includes('settings:' + TITLE_NS))) {
       const saved = await inactiveTitle(ctx);
       if (saved && Object.keys(saved.config).length) collected[TITLE_NS] = { value: saved.config, revision: 0, secrets: [] };
     }
     const namespaces = pickRecord(collected, options.includeItems?.[this.id], (ns) => this.unitId(ns));
+    if (nonUi.length === 0 && !Object.keys(collected).length) warnings.push(msgOf(ctx)('adapter.noSettingsNamespaces'));
     return {
       sectionId: 'settings',
       data: { version: 1, namespaces },

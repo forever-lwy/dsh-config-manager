@@ -11,6 +11,7 @@
  * `patch[i].raw.x` 归属回第 i 行的 `redactedPaths`）。
  */
 import type { ConfigAdapter, SensitiveHit } from './types.ts';
+import { captureSectionValues } from '../security/plugin-config-values.ts';
 
 /** 扫描器最小契约（`SecretScanner` 结构性满足；此处只依赖用到的那一个方法）。 */
 export interface SectionScanner {
@@ -18,7 +19,7 @@ export interface SectionScanner {
 }
 
 /** 可参与脱敏归属标注的适配器（只要求用到的那部分形状）。 */
-type AnnotatingAdapter = Pick<ConfigAdapter, 'annotateRedactions'>;
+type AnnotatingAdapter = Pick<ConfigAdapter, 'annotateRedactions'> & Partial<Pick<ConfigAdapter,'id'>>;
 
 /**
  * 扫描 + 剥离 + （如实现）归属标注。
@@ -29,8 +30,10 @@ export function sanitizeSectionData(
   adapter: AnnotatingAdapter | undefined,
   scanner: SectionScanner,
   data: unknown,
+  values?: Map<string,string>,
 ): { sanitized: unknown; hits: SensitiveHit[] } {
   const scanned = scanner.scanAndRedact(data);
+  if (adapter?.id && values) captureSectionValues(adapter.id, data, scanned.sanitized, values);
   const annotate = adapter?.annotateRedactions;
   if (annotate === undefined) return { sanitized: scanned.sanitized, hits: scanned.hits };
   return { sanitized: annotate.call(adapter, scanned.sanitized, scanned.hits), hits: scanned.hits };

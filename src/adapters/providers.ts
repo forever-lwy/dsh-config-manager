@@ -6,6 +6,8 @@
  * 每项携带 raw（该 namespace 的完整 redacted 值）用于整体写回，apiKey 值经 credentials 状态占位（不导出值）。
  */
 import { isDeepStrictEqual } from 'node:util';
+import { privateMcpValues } from '../security/mcp-values.ts';
+import { restoreConfig, schemaSecretValues } from '../security/plugin-config-values.ts';
 import { msgOf, zhMsg } from '../core/messages.ts';
 import type { MsgFunc } from '../core/messages.ts';
 import type { ProviderEntry } from '../schema/types.ts';
@@ -43,8 +45,14 @@ function stripEntry(entry: ProviderExportEntry): Record<string, unknown> {
 }
 
 /** Preserve a working local binding only when the same provider has no usable imported key. */
-async function providerValue(entry: ProviderExportEntry, current: unknown, ctx: ImportContext): Promise<{ value: Record<string, unknown>; kept: string[] }> {
-  const value = structuredClone(entry.raw ?? stripEntry(entry));
+async function providerValue(entry: ProviderExportEntry, info: NamespaceInfo | null | undefined, ctx: ImportContext) {
+  const scope = ['providers',entry.route];
+  const current = info?.secrets.some(s => s.set) ?
+    (await ctx.target.settings.describe(entry.namespace,{redactSecrets:false})).value : info?.value;
+  const values = privateMcpValues(ctx.decryptedCredentials);
+  const raw = restoreConfig(entry.raw ?? stripEntry(entry),current,scope,values);
+  const secretPaths = [...info?.secrets ?? [], ...(entry.secrets ?? []).filter(s => Array.isArray(s?.path) && values?.has(JSON.stringify([...scope,...s.path])))];
+  const value = (info ? schemaSecretValues(raw,{...info,secrets:secretPaths},current,scope,values) : raw) as Record<string,unknown>;
   const kept: string[] = [];
   const record = (v: unknown): Record<string, unknown> | undefined =>
     v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined;
@@ -70,7 +78,7 @@ async function providerValue(entry: ProviderExportEntry, current: unknown, ctx: 
       if (incoming !== undefined) await preserve(incoming, record(localRoutes?.[route]));
     }
   } else await preserve(value, local);
-  return { value, kept };
+  return { value, kept, same: isDeepStrictEqual(current,value) };
 }
 
 export class ProvidersAdapter implements ConfigAdapter<ProviderExportSection> {
@@ -116,6 +124,16 @@ export class ProvidersAdapter implements ConfigAdapter<ProviderExportSection> {
       }
     }
     const picked = this.pickProviders(providers, options.includeItems?.[this.id]);
+    if (options.includeSecrets && options.mcpSecrets) {
+      const fullByNs = new Map<string,NamespaceInfo>();
+      for (const [route,entry] of Object.entries(picked)) {
+        const secrets = (entry.secrets ?? []).filter(s => s.set && (s.path[0] !== 'providers' || s.path[1] === route));
+        if (!secrets.length) continue;
+        const full = fullByNs.get(entry.namespace) ?? await ctx.settings.describe(entry.namespace,{redactSecrets:false});
+        fullByNs.set(entry.namespace,full);
+        schemaSecretValues(entry.raw,{...full,secrets},full.value,['providers',route],undefined,options.mcpSecrets);
+      }
+    }
     return {
       sectionId: 'providers',
       data: { version: 1, providers: picked },
@@ -199,7 +217,7 @@ export class ProvidersAdapter implements ConfigAdapter<ProviderExportSection> {
           description: msg('adapter.providerUnregistered', { route, ns: entry.namespace }),
           severity: 'warning', target: { adapter: 'providers', ref: entry.namespace },
         });
-      } else if (current !== null && isDeepStrictEqual(current.value, (await providerValue(entry, current.value, ctx)).value)) {
+      } else if (current !== null && (await providerValue(entry, current, ctx)).same) {
         // 值相等优先于「目标为空」——与 settings.planNamespaceItems 同一口径与顺序（issue #73）
         items.push({ id, kind: 'Skip', adapter: 'providers', description: msg('adapter.providerSame', { route }), severity: 'info' });
       } else if (current === null || isEmptyValue(current.value)) {
@@ -213,7 +231,6 @@ export class ProvidersAdapter implements ConfigAdapter<ProviderExportSection> {
         items.push({
           id, kind: 'Conflict', adapter: 'providers',
           description: msg('adapter.providerDiff', { route }),
-          detail: `namespace=${entry.namespace} current=${JSON.stringify(current.value)} imported=${JSON.stringify(entry.raw ?? stripEntry(entry))}`.slice(0, 200),
           severity: 'warning', target: { adapter: 'providers', ref: entry.namespace },
         });
       }
@@ -234,7 +251,7 @@ export class ProvidersAdapter implements ConfigAdapter<ProviderExportSection> {
     } catch {
       expected = undefined; // 目标 namespace 不存在（Create）
     }
-    const { value, kept } = await providerValue(entry, current?.value, ctx);
+    const { value, kept } = await providerValue(entry, current, ctx);
     await ctx.target.settings.replace(entry.namespace, value, expected);
     return { ok: true, ...(kept.length > 0 ? { warning: true, message: ctx.msg('adapter.providerSecretRefKept', { refs: kept.join(', ') }) } : {}) };
   }

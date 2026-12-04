@@ -20,6 +20,8 @@
  * 绝不写成「永久红灯」的失败测试，也绝不把实现缺陷当作期望行为写进断言。
  */
 import test from 'node:test';
+import { credentialsMapFromYaml } from '../../src/sync/snapshot-crypto.ts';
+import { privateMcpValues } from '../../src/security/mcp-values.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -551,7 +553,9 @@ test('ENC-01 加密往返：正确密码 → 解密成功、凭据按值恢复�
       manifest.security.encryption!,
       TEST_PASSWORD,
     );
-    assert.equal(plaintext, CREDENTIALS_YAML, '正确密码必须解出原始 .credentials.yaml 文本');
+    const refs = credentialsMapFromYaml(plaintext);
+    assert.deepEqual([...refs], [...credentialsMapFromYaml(CREDENTIALS_YAML)]);
+    assert.equal(privateMcpValues(refs)?.get(JSON.stringify(['settings','llm-deepseek','apiKey'])), FIXTURE_CREDENTIAL_VALUE);
 
     const dst = seedCleanTarget();
     const importer = makeImporter(dst);
@@ -570,12 +574,7 @@ test('ENC-01 加密往返：正确密码 → 解密成功、凭据按值恢复�
     );
     assert.equal(await exists(dst, path.join('skills', SKILL_REL)), false, '拒绝时不得产生任何写入');
 
-    const map = new Map<string, string>();
-    for (const row of plaintext.split('\n')) {
-      const m = /^([A-Za-z0-9_]+):\s*(.+)$/.exec(row.trim());
-      if (m) map.set(m[1]!, m[2]!);
-    }
-    const result = await importer.executeImportPlan(zipPath, plan, { confirm: true, decryptedCredentials: map });
+    const result = await importer.executeImportPlan(zipPath, plan, { confirm: true, decryptedCredentials: refs });
     assert.equal(result.ok, true);
     assert.deepEqual(result.missingSecrets, [], '解密覆盖的凭据不再计入缺失');
     assert.equal(dst.credentials.values.get('DEEPSEEK_API_KEY'), FIXTURE_CREDENTIAL_VALUE, '凭据必须按值恢复');

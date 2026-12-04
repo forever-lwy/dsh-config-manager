@@ -87,7 +87,7 @@ export function defaultSecretScanner(): SecretScanner {
   /** 仅存「引用名」而非值的字段（如 apiKeyEnv=DEEPSEEK_API_KEY 是环境变量名，不是秘密） */
   const REFERENCE_FIELDS = new Set([
     'apikeyenv', 'api_key_env', 'apikeyname', 'tokenenv', 'accesstokenenv',
-    'refreshtokenenv', 'clientsecretenv', 'passwordenv',
+    'refreshtokenenv', 'clientsecretenv', 'passwordenv', 'apikeyref', 'secretref', 'credentialref',
   ]);
   return {
     scanAndRedact(data: unknown): { sanitized: unknown; hits: SensitiveHit[] } {
@@ -100,7 +100,7 @@ export function defaultSecretScanner(): SecretScanner {
         for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
           const lower = k.toLowerCase().replace(/[^a-z0-9]/g, '');
           const isRefName = REFERENCE_FIELDS.has(lower);
-          const sensitive = !isRefName && SENSITIVE_FIELDS.some((f) => lower.includes(f));
+          const sensitive = !isRefName && (SENSITIVE_FIELDS.some((f) => lower.includes(f)) || /(?:^|\.)buildEnv$/.test(p));
           if (sensitive && typeof val === 'string' && val !== '') {
             hits.push({ path: p === '' ? k : `${p}.${k}`, field: k });
             out[k] = ''; // 值剥离为空串（保留字段名与位置，供「需补录」提示）
@@ -370,7 +370,7 @@ export class Exporter {
       if (!isFileSection(adapter.id)) {
         // issue #136 C：脱敏 + 归属标注走唯一入口（与同步侧五个出口同一份字节）。
         // 归属信息随载荷走（plugins 的 patch 行 `redactedPaths`），报告统计仍用全量命中。
-        const scanned = sanitizeSectionData(adapter, this.scanner, section.data);
+        const scanned = sanitizeSectionData(adapter, this.scanner, section.data, includeSecrets ? mcpSecrets : undefined);
         redactedHits.push(...scanned.hits);
         sanitized = scanned.sanitized;
       } else {

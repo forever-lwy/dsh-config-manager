@@ -56,7 +56,7 @@ export const DEFAULT_REFERENCE_FIELDS: readonly string[] = [
 ];
 
 /** 敏感后缀（规范化后以这些结尾 → 命中；`key` 故意不收，避免 monkey/whiskey 误伤） */
-const SENSITIVE_SUFFIXES = ['token', 'secret', 'password', 'passwd', 'credential'] as const;
+const SENSITIVE_SUFFIXES = ['token', 'secret', 'password', 'passwd', 'credential', 'apikey'] as const;
 
 /** 敏感前缀（规范化后以这些开头 → 命中；token/secret 等过宽词不收入） */
 const SENSITIVE_PREFIXES = [
@@ -379,6 +379,9 @@ export function scanAndRedact(data: unknown, opts: SecretScannerOptions = {}): {
           const childOut: unknown = Array.isArray(v) ? [] : {};
           outArr.push(childOut);
           stack.push({ src: v, dst: childOut, path: childPath, depth: depth + 1, ancestors: childAncestors });
+        } else if (typeof v === 'string' && cfg.valuePatterns && matchSecretValuePattern(v,cfg.extraValuePatterns) !== null) {
+          hits.push({path:childPath,field:String(i)});
+          outArr.push(REDACTED_PLACEHOLDER);
         } else {
           outArr.push(v);
         }
@@ -390,7 +393,10 @@ export function scanAndRedact(data: unknown, opts: SecretScannerOptions = {}): {
     for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
       const childPath = path === '' ? k : `${path}.${k}`;
       if (typeof v === 'string') {
-        if (judgeFieldValue(k, v, cfg)) {
+        // These installed plugins store literal values here, including uppercase-only keys and arbitrary build-env names.
+        const privateSlot = !cfg.literalValueOnly && v !== '' && !isTemplateReference(v) &&
+          (/(?:^|\.)embedding\.apiKey$/.test(childPath) || /(?:^|\.)buildEnv$/.test(path) || k === 'promptApiKey');
+        if (privateSlot || judgeFieldValue(k, v, cfg)) {
           hits.push({ path: childPath, field: k });
           outObj[k] = REDACTED_PLACEHOLDER;
         } else {

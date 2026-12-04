@@ -1,5 +1,5 @@
 import { load } from 'js-yaml';
-import { BundleCredentials, collectCredentialRefs } from './credentials-yaml.ts';
+import { BundleCredentials, collectCredentialRefs, isSyncPasswordRef } from './credentials-yaml.ts';
 import { redactArgs, redactUrl } from '../core/mcp-connector-store.ts';
 
 type Config = Record<string, unknown>;
@@ -10,12 +10,21 @@ export function isRecord(value: unknown): value is Config {
 }
 
 export function packMcpValues(credentialYaml: string, values: ReadonlyMap<string, string>): string {
-  if (values.size === 0) return credentialYaml;
   let original: unknown;
   try { original = credentialYaml.trim() ? load(credentialYaml) : {}; } catch { throw new Error('Invalid DSH credentials document'); }
   if (original != null && !isRecord(original)) throw new Error('Invalid DSH credentials document');
   const refs = collectCredentialRefs(original);
-  return JSON.stringify({ ...(isRecord(original) ? original : {}), version: 1, refs: Object.fromEntries(refs), dshConfigManagerMcp: Object.fromEntries(values) });
+  const root = isRecord(original) ? original : {};
+  if (!values.size && !Object.hasOwn(root,'records') && !Object.hasOwn(root,'dshConfigManagerMcp') &&
+      !Object.hasOwn(root,'dshConfigManagerConfig') && ![...Object.keys(root),...Object.keys(isRecord(root.refs) ? root.refs : {})].some(isSyncPasswordRef)) return credentialYaml;
+  const mcp: [string,string][] = [], config: [string,string][] = [];
+  for (const entry of values) {
+    if (/^\["(?:patch|settings|ui|providers)",/.test(entry[0])) config.push(entry);
+    else mcp.push(entry);
+  }
+  return JSON.stringify({version:1,refs:Object.fromEntries(refs),
+    ...(mcp.length ? {dshConfigManagerMcp:Object.fromEntries(mcp)} : {}),
+    ...(config.length ? {dshConfigManagerConfig:Object.fromEntries(config)} : {})});
 }
 
 export function privateMcpValues(credentials?: Map<string, string>): ReadonlyMap<string, string> | undefined {

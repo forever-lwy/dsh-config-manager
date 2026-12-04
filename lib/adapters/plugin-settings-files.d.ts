@@ -1,0 +1,30 @@
+import type { ExportOptions, HostContext, ImportContext, PlanItem } from '../core/types.ts';
+import type { NamespaceRecord } from '../schema/types.ts';
+export declare const FILE_NS = "plugin-file/";
+export declare function collectPluginFiles(ctx: HostContext, options: ExportOptions, result: Record<string, NamespaceRecord>, warnings: string[]): Promise<void>;
+export declare function pluginFileItem(ctx: ImportContext, name: string, rec: NamespaceRecord, apply: boolean): Promise<PlanItem | {
+    id: string;
+    unitId?: string;
+    label?: string;
+    group?: string;
+    blank?: boolean;
+    sessionIds?: string[];
+    projectKey?: string;
+    parentUnitIds?: string[];
+    parentSessionId?: string;
+    kind: import("../core/types.ts").PlanItemKind;
+    adapter: import("../schema/types.ts").SectionId;
+    description: string;
+    detail?: string;
+    severity: 'info' | 'warning' | 'error';
+    formatUnsupported?: {
+        version: number;
+        target: number;
+    };
+    sessionVerdict?: import("../core/types.ts").SessionVerdictFlag;
+    conflict?: import("../core/types.ts").ConflictDecision;
+    pathMapping?: import("../core/types.ts").PathMapping;
+    missingDependency?: string;
+    target?: import("../core/types.ts").SnapshotTarget;
+    needsRestart: boolean;
+}>;

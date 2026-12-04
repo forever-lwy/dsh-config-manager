@@ -28,6 +28,15 @@ This file records release highlights of dsh-config-manager (bilingual: 中文 + 
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-04
+
+### 🐛 修复 · Fixed
+
+- 「设置」现在可以在两台机器间恢复 Context Recall、Instabox、Armory、会话管理器和插件市场的独立配置。
+  Settings now restores preferences stored separately by Context Recall, Instabox, Armory, Sessions Manager and dshmarket.
+- 加密备份和同步可还原插件内嵌密钥与 DSH 凭据，手动合并能识别单独更换的密钥，并遵循所选的来源。
+  Encrypted backups and sync restore inline plugin secrets and DSH credentials. Manual merge detects key rotations and respects the selected source.
+
 ## [0.13.1] - 2026-12-04
 
 > **跨机恢复 Armory 和会话标题配置**

@@ -76,7 +76,7 @@ export class UiAdapter implements ConfigAdapter<UiSection> {
     const warnings: string[] = [];
     const all = await resolveNamespaces(this.namespaces, ctx);
     const uiNames = all.filter((n) => isUiNamespace(n));
-    const collected: Record<string, NamespaceRecord> = await collectNamespaceRecords(ctx, uiNames, warnings);
+    const collected: Record<string, NamespaceRecord> = await collectNamespaceRecords(ctx, uiNames, warnings, options, 'ui');
     // 条目级白名单：未勾选的 namespace 整条不带走；迁移说明（纯说明、不含值）与选择无关，始终保留
     const namespaces = pickRecord(collected, options.includeItems?.[this.id], (ns) => this.unitId(ns));
     const notes = uiMigrationNotes(ctx.msg);

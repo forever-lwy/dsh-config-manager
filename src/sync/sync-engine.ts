@@ -22,9 +22,11 @@ import path from 'node:path';
 
 import { createAdapters } from '../adapters/index.ts';
 import { defaultSecretScanner } from '../core/exporter.ts';
-import { credentialsForMerge, markMcpCredentialConflicts } from './mcp-credentials.ts';
+import { addRefConflicts, credentialsForMerge, markMcpCredentialConflicts } from './mcp-credentials.ts';
+import { readLocalCredentials } from './credential-plan.ts';
 import { packMcpValues, privateMcpValues } from '../security/mcp-values.ts';
 import { sanitizeSectionData } from '../core/section-sanitize.ts';
+import { hasPluginConfigValues } from '../security/plugin-config-values.ts';
 import { Importer } from '../core/importer.ts';
 import { DEFAULT_ROLLBACK_ON_ERROR } from '../core/import-defaults.ts';
 // issue #91：只读预览与基线 hash 的口径判定（本地源插件在预览里不会被 npm pack）
@@ -1173,10 +1175,10 @@ export class SyncEngine {
       }
       if (adapter.id === 'sessions') sessionsExport = section;
       warnings.push(...section.warnings);
-      if (mcpSecrets?.size) credentialsIncluded = true;
-      const data = isFileSection(adapter.id) || includeSecrets
+      const data = isFileSection(adapter.id) || (includeSecrets && !hasPluginConfigValues(adapter.id))
         ? section.data
-        : sanitizeSectionData(adapter, this.scanner, section.data).sanitized;
+        : sanitizeSectionData(adapter, this.scanner, section.data, mcpSecrets).sanitized;
+      if (mcpSecrets?.size) credentialsIncluded = true;
       plainSections[adapter.id] = data as SectionData;
       counts[adapter.id] = section.counts ? Object.values(section.counts).reduce((a, b) => a + b, 0) : 0;
       // 载荷同源：传的就是上面刚脱敏的那一份（附件天然是白名单集合）
@@ -1654,6 +1656,7 @@ export class SyncEngine {
     // 结果**经返回值**交给调用方（previewMerge / applyMergeResolutions 都用这一份，不会二次下载）；
     // 这里只留两个进程内备忘：祖先可用性（预览要如实说明「为什么全是冲突」）与三方输入。
     if (localValues) markMcpCredentialConflicts(plan.sections, this.lastMergedCredentials, localValues);
+    if (this.lastMergedCredentials?.size) addRefConflicts(plan.sections, remotePortable, localSections, this.lastMergedCredentials, await readLocalCredentials(this.ctx));
     this.lastMergeHadAncestor = ancestor !== undefined;
     this.lastMergeInputs = { local: localSections, remote: remotePortable, ancestor: ancestorPortable, dropped: localDropped };
     return { ...plan, ...residueWarnings };
@@ -1970,7 +1973,11 @@ export class SyncEngine {
         zipPath,
         pathMappings: opts.pathMappings ?? this.lastMergedPathMappings,
         appliedIds,
-        createImportPlan: (zip, decisions) => importer.createImportPlan(zip, decisions, { decryptedCredentials }),
+        createImportPlan: async (zip, decisions) => {
+          const plan = await importer.createImportPlan(zip, decisions, { decryptedCredentials });
+          await this.appendCredentialPlanItems(plan, decryptedCredentials);
+          return plan;
+        },
         heldConflictMessage: (count, sections) => this.msg('sync.mergeHeldConflicts', { count: String(count), sections: sections.join(', ') }),
       });
       const plan = gatePluginInstalls(rawPlan, this.installPlugins); // issue #152 / D-6：开关关则摘掉 npm 安装项

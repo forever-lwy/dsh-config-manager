@@ -19,6 +19,8 @@
  * 与同步引擎（src/sync/snapshot-crypto.ts 的 credentialsMapFromYaml）共用同一份实现 ——
  * 同一个文件格式，两处解析必须一致。
  */
+/** Encryption passwords unlock the transport on this device. They are never migration data. */
+export declare const isSyncPasswordRef: (ref: string) => boolean;
 export declare class BundleCredentials extends Map<string, string> {
     readonly mcp: Map<string, string>;
 }

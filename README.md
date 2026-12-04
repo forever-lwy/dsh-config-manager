@@ -63,6 +63,8 @@ Move your complete DeepSeek Harness setup without manually reinstalling plugins,
 
 Keep portable configuration synchronized between machines through a private Git repository, WebDAV, an S3-compatible object store (AWS S3 / Alibaba OSS / Tencent COS / MinIO / Qiniu Kodo) or GitHub Gist — secrets do not sync by default (the payload is run through the SecretScanner); check "Export secrets" with an encryption password and `~/.dsh/.credentials.yaml` travels as scrypt + AES-256-GCM ciphertext inside the encrypted snapshot, so another machine can restore the credentials while the remote (Git host / WebDAV / object store / Gist) only ever sees ciphertext.
 
+In this fork, version 0.13.2 adds separately stored settings for Context Recall, Instabox, Armory, Sessions Manager and dshmarket. Select Settings, Plugins and Providers on both devices. Include MCP and Workspaces for project tools and skills. To transfer saved keys, enable encryption and secret export on the source, push a fresh snapshot, then unlock and apply it on the destination. Supply credentials held exclusively in the operating system environment on the destination.
+
 ### Schedule automatic full backups
 
 Turn on scheduled backups in the **Home → Scheduled backup** card (6h / 12h / 24h / 7d — or a **custom weekly weekday & time**) and DSH quietly keeps a fresh full backup of your configuration in the background — secrets are never included, so it stays safe on disk without a password. How many are kept is decided by the **retention policy** in the same card (last N + one per month + one per year), and consecutive failures are highlighted in red.

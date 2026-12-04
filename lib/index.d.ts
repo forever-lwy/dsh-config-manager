@@ -79,7 +79,7 @@ export declare const name = "config-manager";
 /** Services required before the engine can mount (present in every profile). */
 export declare const inject: string[];
 /** Plugin version, kept in sync with package.json ("version"). */
-export declare const PLUGIN_VERSION = "0.13.1";
+export declare const PLUGIN_VERSION = "0.13.2";
 /**
  * Star 引导弹窗指向的 GitHub 仓库（用户引导点 Star 的目标）。
  * 与 package.json 的 repository 字段保持一致；界面不可改（硬编码，参照
@@ -440,6 +440,7 @@ export declare class DshFileSystemFacade implements FileSystemFacade {
     constructor(homeDir: string, msg?: MsgFunc);
     private abs;
     readFile(relPath: string): Promise<Uint8Array>;
+    checkConfinedFile(relPath: string): Promise<void>;
     writeFile(relPath: string, data: Uint8Array): Promise<void>;
     exists(relPath: string): Promise<boolean>;
     copy(from: string, to: string): Promise<void>;
@@ -538,6 +539,7 @@ export declare class ConfigManagerHostContext implements HostContext {
     readonly credentials: CredentialsFacade;
     readonly plugins: PluginsFacade;
     readonly projectFiles: WorkspaceProjectFiles;
+    readonly savePluginConfig: NonNullable<HostContext['savePluginConfig']>;
     readonly workspace: WorkspaceFacade;
     readonly patchFile: PatchFileFacade;
     readonly fs: FileSystemFacade;

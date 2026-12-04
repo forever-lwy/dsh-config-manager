@@ -19,7 +19,7 @@ export declare function readNamespaceMap(ctx: HostContext): Promise<Map<string, 
  */
 export declare function namespaceFromMap(all: Map<string, NamespaceInfo>, name: string): NamespaceInfo;
 /** 批量读取 namespace 的 redacted 记录（settings/ui 共用；单项失败跳过并告警） */
-export declare function collectNamespaceRecords(ctx: HostContext, names: string[], warnings: string[]): Promise<Record<string, NamespaceRecord>>;
+export declare function collectNamespaceRecords(ctx: HostContext, names: string[], warnings: string[], options?: ExportOptions, section?: 'settings' | 'ui'): Promise<Record<string, NamespaceRecord>>;
 /** 值是否“空”（目标已注册但从未配置 → 视为待初始化，Create 而非 Conflict） */
 export declare function isEmptyValue(v: unknown): boolean;
 /** 对比导入记录与目标当前值：一致（含两端皆空）→ Skip；目标为空且导入非空 → Create；其余不同 → Conflict；

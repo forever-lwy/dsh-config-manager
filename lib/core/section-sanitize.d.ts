@@ -19,13 +19,13 @@ export interface SectionScanner {
     };
 }
 /** 可参与脱敏归属标注的适配器（只要求用到的那部分形状）。 */
-type AnnotatingAdapter = Pick<ConfigAdapter, 'annotateRedactions'>;
+type AnnotatingAdapter = Pick<ConfigAdapter, 'annotateRedactions'> & Partial<Pick<ConfigAdapter, 'id'>>;
 /**
  * 扫描 + 剥离 + （如实现）归属标注。
  *
  * @param adapter 分区适配器；未实现 `annotateRedactions` 时行为与直接 `scanAndRedact` 逐字相同。
  */
-export declare function sanitizeSectionData(adapter: AnnotatingAdapter | undefined, scanner: SectionScanner, data: unknown): {
+export declare function sanitizeSectionData(adapter: AnnotatingAdapter | undefined, scanner: SectionScanner, data: unknown, values?: Map<string, string>): {
     sanitized: unknown;
     hits: SensitiveHit[];
 };

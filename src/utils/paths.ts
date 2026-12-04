@@ -211,6 +211,7 @@ export function isSensitiveHomeRel(relPath: string): boolean {
   const segments = norm.split('/');
   // vault 目录本身即凭据明文镜像（<dataDir>/vault），任何形态都不得进归档
   if (segments.includes('vault') || segments.includes('armory-oauth')) return true;
+  if (/(^|\/)(dsh-market\/webdav|\.mnemon\/state\/sync-git|\.dsh-market\/state)\.json$/.test(norm)) return true;
   const base = segments[segments.length - 1] ?? '';
   return SENSITIVE_HOME_BASENAMES.some((re) => re.test(base));
 }
