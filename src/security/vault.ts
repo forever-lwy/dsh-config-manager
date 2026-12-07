@@ -159,12 +159,12 @@ export async function restoreVaultFiles(
     const vaultPath = path.join(vaultRoot, rel);
     const target = path.join(dshHome, rel);
     try {
-      if (!(await fs.exists(vaultPath))) {
-        missing.push(rel);
-        continue;
-      }
       if (await fs.exists(target)) {
         skipped.push({ rel, reason: 'targetExists' });
+        continue;
+      }
+      if (!(await fs.exists(vaultPath))) {
+        missing.push(rel);
         continue;
       }
       await fs.copy(vaultPath, target);

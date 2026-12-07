@@ -16,6 +16,7 @@ export const zh = {
   'adapter.titleProfileSettings': '会话标题插件的配置会在启用后生效',
   'adapter.armoryCredential': 'Armory 连接凭据 {id}',
   'adapter.workspaceFileUnavailable': '无法读取或验证工作区文件 {path}。请检查目标工作区登记、路径映射和文件类型。',
+  'adapter.workspaceTargetUnmapped': '本机没有登记工作区 {path}。请在同步设置中把该目录映射到本机已登记的工作区。',
   // ---------- 链接 / 依赖目录报告（issue #37 / #76）----------
   'adapter.linkReason.link': '按分区策略不跟随的链接',
   'adapter.linkDirEntry': '{path}（{files}）',
@@ -88,6 +89,7 @@ export const en: Record<keyof typeof zh, string> = {
   'adapter.titleProfileSettings': 'Session title settings take effect when the plugin is enabled',
   'adapter.armoryCredential': 'Armory connection credential {id}',
   'adapter.workspaceFileUnavailable': 'Could not read or validate workspace file {path}. Check the workspace registration, path mapping and file type.',
+  'adapter.workspaceTargetUnmapped': 'No registered workspace matches {path}. Map this directory to an existing local workspace in sync settings.',
   'adapter.linkReason.link': 'links not followed by section policy',
   'adapter.linkDirEntry': '{path} ({files})',
   'adapter.linkSkipLine': '{reason} {count} item(s): {paths}{more}',

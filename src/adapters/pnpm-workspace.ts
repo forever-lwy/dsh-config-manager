@@ -15,6 +15,19 @@
  *     可移植性净化（见文末「可移植性净化」一节）。
  */
 import { isPathSafe, normalizePath } from '../utils/paths.ts';
+import { dump, JSON_SCHEMA, load } from 'js-yaml';
+
+/** Normalize the portable YAML mapping for sync. Leave unsupported YAML intact. */
+export function portablePnpmWorkspace(text: string): string {
+  const clean = stripPnpmMachinePaths(text).text.replaceAll('\r\n', '\n');
+  try {
+    const doc = load(clean, { schema: JSON_SCHEMA, maxAliases: 0 });
+    if (doc && typeof doc === 'object' && !Array.isArray(doc)) {
+      return dump(doc, { schema: JSON_SCHEMA, sortKeys: true, lineWidth: -1, forceQuotes: true });
+    }
+  } catch { /* The normal import validator handles unsupported documents. */ }
+  return clean;
+}
 
 export interface PatchedDependency {
   /** 依赖名（patchedDependencies 的键） */

@@ -31,6 +31,9 @@ import { attachmentIdOfRelPath } from '../utils/attachment-refs.ts';
 import type { AttachmentRefMeta } from '../utils/attachment-refs.ts';
 import { CONTENT_ADDRESSED_SECTIONS, attachmentWhitelist, isCompanionSection } from './companion-sections.ts';
 import { createHash } from 'node:crypto';
+import { portableConfig } from './portable-config.ts';
+import { portableProjects, type WorkspaceRootPair } from './workspace-paths.ts';
+import type { WorkspacesSection } from '../schema/types.ts';
 
 import type { RoundExportCache } from './round-export-cache.ts';
 
@@ -42,6 +45,7 @@ export interface SessionsExportOption {
 
 /** 引擎交给编排器的当下环境（每次调用现取，绝不缓存引擎状态）。 */
 export interface SectionExportEnv {
+  workspaceRoots?: readonly WorkspaceRootPair[];
   ctx: HostContext;
   /** 顺序即 adapters 注册顺序（`sessions` 恒在 `attachments` 之前）。 */
   adapters: readonly ConfigAdapter[];
@@ -121,7 +125,11 @@ export class SectionExporter {
     fresh = false,
     sessions?: SessionsExportOption,
   ): Promise<ExportSection> {
-    if (!isCompanionSection(adapter.id)) return this.exportOnce(adapter, opts, fresh);
+    if (!isCompanionSection(adapter.id)) {
+      if (adapter.id === 'workspaces' && this.env.workspaceRoots) opts = { ...opts, projectConfigOnly: true };
+      const section = await this.exportOnce(adapter, opts, fresh);
+      return { ...section, data: this.portable(adapter.id, section.data as SectionData, opts.mcpSecrets) };
+    }
     const source = sessionsExport === undefined ? await this.localSessions(fresh, sessions) : sessionsExport;
     // 白名单的输入必须是**已经入包的那一份** sessions 产物（形状不合法 ⇒ `[]`，不抛）
     const whitelist = source === null ? [] : attachmentWhitelist(source.data as unknown as FilesSection);
@@ -144,6 +152,13 @@ export class SectionExporter {
    *  ② 解不出引用面的日志（帧损坏 ⇒ `null`）**不扩集、只告警** —— 绝不当成「零引用」；
    *  ③ 差集并进白名单后**只重导一次**（防死循环）；扩集后仍缺 = 对象不在本机 ⇒ 告警但不阻断推送。
    */
+  portable(id: SectionId, data: SectionData, values?: Map<string,string>): SectionData {
+    if (id === 'workspaces' && this.env.workspaceRoots && Array.isArray((data as WorkspacesSection).workspaces)) {
+      return portableProjects(data as WorkspacesSection, this.env.workspaceRoots, values);
+    }
+    return portableConfig(id, data, this.env.workspaceRoots);
+  }
+
   private async reconcileRefs(
     adapter: ConfigAdapter,
     opts: ExportOptions,
@@ -322,7 +337,8 @@ export class SectionExporter {
           false,
           sessions,
         );
-      } catch {
+      } catch (error) {
+        if (adapter.id === 'workspaces' && this.env.workspaceRoots) throw error;
         continue;
       }
       sections[adapter.id] = (isFileSection(adapter.id)

@@ -35,6 +35,7 @@ import { hashSection } from './sync-state.ts';
 import { mergeBytesThreeWay, mergeJsonValues, type TextMergeConflict } from './text-merge.ts';
 import { mergePluginsSection } from './plugin-removals.ts';
 import { mergeWorkspacesSection } from './workspace-merge.ts';
+import { mergeMcpSection } from './mcp-merge.ts';
 import type { GranularMergeHooks, GranularMerger } from './workspace-merge.ts';
 
 /**
@@ -377,6 +378,7 @@ function mergeFilesSectionGranular(
  */
 const GRANULAR_MERGES: Partial<Record<SectionId, GranularMerger>> = {
   workspaces: mergeWorkspacesSection,
+  mcp: mergeMcpSection,
   // plugins（issue #132）：plugins 是**数组**，通用 JSON 合并对「两侧各自改过」一律判冲突 ——
   // 本机装了 Y、远端删了 X 就会整分区冲突，X 永远删不掉、Y 也永远同步不出去。
   // 钩子按包名做三方逐条判定（本地新增保留 / 远端删除跟随 / 版本冲突交人工）。
@@ -472,6 +474,9 @@ function mergeSectionTriple(
   }
   // ① 远端无该分区：本地未改 → 无变化；本地改了 → 冲突（不准把本地改动当垃圾丢掉）
   if (rData === undefined && lData !== undefined) {
+    if (id === 'workspaces' && (lData as import('../schema/types.ts').WorkspacesSection).projectConfigOnly && aData === undefined) {
+      return { id, decision: 'keepLocal', merged: lData, conflicts: [] };
+    }
     const lChanged = h.ancestor === undefined || h.local !== h.ancestor;
     if (!lChanged) return { id, decision: 'skip', conflicts: [] };
     return {

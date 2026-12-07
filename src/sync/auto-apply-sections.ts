@@ -35,7 +35,7 @@ export interface AutoApplyCandidate {
 export function isAutoSyncEligible(id: SectionId): boolean {
   const meta = sectionMetaOf(id);
   if (meta === null) return false;
-  if (meta.syncOptIn === 'manual') return false;
+  if (meta.syncOptIn === 'manual' && id !== 'workspaces') return false; // Background workspace scope is limited to project files.
   return meta.riskTier !== 'high';
 }
 

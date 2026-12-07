@@ -245,6 +245,7 @@ export interface AutosyncRunOptions {
 
 /** watcher 工厂入参（缺省实现 = 真实 SyncWatcher；测试注入内存实现）。 */
 export interface WatcherFactoryOptions {
+  workspaceDirs?: readonly string[];
   homeDir: string;
   profile: string | undefined;
   log: Logger;
@@ -258,6 +259,7 @@ type AutosyncDetectOutcome =
   | { kind: 'work'; engine: SyncEngine; remoteNew: boolean; localDirty: boolean; firstRun: boolean };
 
 export interface AutoSyncSchedulerOptions {
+  workspaceDirs?: (channels: readonly SyncTransportType[]) => Promise<string[] | undefined>;
   syncDir: string;
   host: { log: Logger };
   /** 注入 SyncEngine 构造器：按 SyncConfig 构造对应通道的引擎（git/webdav）。 */
@@ -365,6 +367,9 @@ export class AutoSyncScheduler {
   private readonly remoteTimers = new Map<SyncTransportType, ReturnType<typeof setTimeout>>();
   /** 本地改动监听（只有 enabled && realtime 的通道才挂；全关 → null）。 */
   private watcher: SyncWatcher | null = null;
+  private readonly workspaceDirs?: AutoSyncSchedulerOptions['workspaceDirs'];
+  private watchGeneration = 0;
+  private watchedDirs = '';
   /** 当前需要监听的通道（setupWatchers 计算）。 */
   private realtimeChannels: SyncTransportType[] = [];
   /**
@@ -407,6 +412,7 @@ export class AutoSyncScheduler {
   private historyDeduped = false;
 
   constructor(opts: AutoSyncSchedulerOptions) {
+    this.workspaceDirs = opts.workspaceDirs;
     this.syncDir = opts.syncDir;
     this.msg = opts.msg;
     this.host = opts.host;
@@ -687,6 +693,7 @@ export class AutoSyncScheduler {
 
   /** 按「enabled && realtime」重算监听集合：需要就挂、全关就拆（绝不留下空转句柄）。 */
   private async setupWatchers(): Promise<void> {
+    const generation = ++this.watchGeneration;
     const realtime: SyncTransportType[] = [];
     for (const channel of SYNC_CHANNELS) {
       try {
@@ -694,6 +701,8 @@ export class AutoSyncScheduler {
         if (cfg.enabled && (cfg.realtime ?? DEFAULT_AUTOSYNC_REALTIME)) realtime.push(channel);
       } catch { /* 读配置失败 → 该通道不挂监听 */ }
     }
+    const workspaceDirs = realtime.length ? await this.workspaceDirs?.(realtime).catch(() => undefined) : undefined;
+    if (this.stopped || generation !== this.watchGeneration) return;
     this.realtimeChannels = realtime;
     if (realtime.length === 0) {
       this.watcher?.stop();
@@ -704,18 +713,24 @@ export class AutoSyncScheduler {
     if (this.watcher === null) {
       this.watcher = this.makeWatcher({
         homeDir: this.homeDir,
+        workspaceDirs,
         profile: this.profile,
         log: this.host.log,
         onFlush: (changed) => this.onLocalChange(changed),
       });
       this.watcher.start();
+      this.watchedDirs = JSON.stringify(workspaceDirs ?? null);
       this.host.log.info(`自动同步已开启本地改动监听（${realtime.join('/')}）`);
+    } else if (this.watchedDirs !== JSON.stringify(workspaceDirs ?? null)) {
+      this.watcher.setTargets(buildWatchTargets({ homeDir: this.homeDir, profile: this.profile, workspaceDirs }));
+      this.watchedDirs = JSON.stringify(workspaceDirs ?? null);
     }
   }
 
   /** watcher 回调：任一批改动 → 让所有 realtime 通道各跑一轮（各自有变化检测，不会空转传输）。 */
   private onLocalChange(changed: readonly string[]): void {
     if (this.stopped || changed.length === 0) return;
+    if (changed.includes('storages/workspace.json')) void this.setupWatchers();
     this.host.log.debug(`检测到本地配置改动（${changed.length} 个路径）→ 触发自动同步`);
     for (const channel of this.realtimeChannels) this.trigger(channel, 'local-change');
   }
@@ -831,6 +846,7 @@ export class AutoSyncScheduler {
     const preflightCache = new RoundExportCache();
     const preflight = await this.detectPhase(channel, cfg, nowIso, historyId, {
       localCheck: preflightLocalCheck,
+      retryHeld: opts.reason === 'local-change',
       exportCache: preflightCache,
     });
     if (preflight.kind === 'skip') {
@@ -917,11 +933,13 @@ export class AutoSyncScheduler {
         ? preflight
         : await this.detectPhase(channel, cfg, nowIso, historyId, {
             localCheck: preflightLocalCheck,
+            retryHeld: opts.reason === 'local-change',
             exportCache: activeCache,
           });
       if (preflightLocalCheck || phase.kind === 'work') this.clearDirtyRetry(channel);
       if (phase.kind === 'skip') return phase.result;
-      const { engine, remoteNew, localDirty, firstRun } = phase;
+      const { engine, remoteNew, firstRun } = phase;
+      let localDirty = phase.localDirty;
       const executeSyncedPhases = async (): Promise<AutosyncRunResult> => {
 
       let appliedSections: SectionId[] = [];
@@ -975,9 +993,8 @@ export class AutoSyncScheduler {
         const reviewSections = mergePlan.sections.filter((s) => s.decision === 'conflict');
         conflictedSections = reviewSections.map((s) => s.id);
 
-        // 冲突：跳过 Phase B（绝不把冲突内容写进本地），但**继续**走到 Phase C 做纯上行导出。
-        // 风险分级（audit-sync sync-F5）照旧只在无冲突时执行。
-        if (conflictedSections.length === 0) {
+        // Independently applicable sections can land while conflicting sections stay held.
+        {
           // 无冲突：按 risk.ts 的风险分级契约分流（audit-sync sync-F5）。
           // autoApplyTier（缺省 'medium'）= 「真·自动同步所有改动」的开关：low 档只自动落
           // 低风险分区（settings/ui/providers/prompts/skills/agentPresets/agentInstructions/self），
@@ -992,8 +1009,11 @@ export class AutoSyncScheduler {
           });
           // 待审项（medium/high：决策明确但不该自动应用）必须可见 —— 进历史 conflictedSections，
           // 绝不静默丢弃；真正的冲突已在上方记入 conflictedSections。
-          deferredSections = apply.review.map((s) => s.id);
+          deferredSections = apply.review.filter(s => s.decision !== 'conflict').map((s) => s.id);
+          if (apply.autoApply.some(s => s.decision === 'keepLocal' || s.decision === 'merge')) localDirty = true;
+          if (apply.review.length) apply.autoApply = apply.autoApply.filter(s => s.decision !== 'keepLocal');
           if (apply.autoApply.length === 0) {
+            if (!apply.review.length) await engine.acknowledgeMatchingRemote?.();
             // 远端快照无物可应用（全部 skip / 无变化）→ 无远端合并产出；若本地有改动则仅走上传。
             // 此处不立即返回，让 Phase C 依据 localDirty 决定是否上传本地改动。
           } else {
@@ -1007,6 +1027,7 @@ export class AutoSyncScheduler {
               {
                 ...(ctx !== undefined ? { snapshotBinding: ctx } : {}),
                 rollbackOnError: cfg.rollbackOnError ?? true,
+                ...(apply.review.length ? { preserveAncestor: true } : {}),
               },
             );
             const applyReport = (this.phase3Recovery !== undefined && this.lockCtxForJournal !== null)
@@ -1449,7 +1470,7 @@ export class AutoSyncScheduler {
      * localCheck=false = 本轮只回答「远端有没有新快照」，不跑本地导出（60s 远端轮询专用）。
      * 本地是否改动由 realtime 监听与兜底 interval 负责；这不是近似判定 —— 需要比对时比的仍是载荷字节。
      */
-    opts: { localCheck?: boolean; exportCache?: RoundExportCache } = {},
+    opts: { localCheck?: boolean; retryHeld?: boolean; exportCache?: RoundExportCache } = {},
   ): Promise<AutosyncDetectOutcome> {
     // 读该通道 sync-config：按通道判定「已配置」——git 看 git.repoUrl、webdav 看 webdav.url。
     // SEC-03：「未配置」有两种成因 —— 真的没配，或存过的地址被白名单拒掉（读侧丢弃）。
@@ -1532,7 +1553,8 @@ export class AutoSyncScheduler {
     // - localDirty：本地 portable 配置相对基线是否真的变了 → 决定是否上传（Phase C）。
     // 定时器只是兜底轮询；真正驱动是这两个「变化」信号。
     // 列表拿不到（网络失败）时 remoteMetas 为 null → 检测自己再 list 一次，行为与改造前一致
-    const remoteNew = await this.detectRemoteNew(engine, remoteMetas ?? undefined);
+    const remoteNew = await this.detectRemoteNew(engine, remoteMetas ?? undefined)
+      || (!!latestMeta && opts.retryHeld === true && (await this.readPendingMerge()).some(id => Object.hasOwn(latestMeta.sections,id)));
     // 关掉本地检测时 localDirty 恒 false：远端也没变 → 立刻 upToDate，一次导出都不跑。
     const localDirty = opts.localCheck === false
       ? false
@@ -1752,7 +1774,7 @@ async function defaultDetectRemoteNew(engine: SyncEngine, listed?: readonly Sync
 function defaultMakeWatcher(opts: WatcherFactoryOptions): SyncWatcher {
   return new SyncWatcher({
     homeDir: opts.homeDir,
-    targets: buildWatchTargets({ homeDir: opts.homeDir, profile: opts.profile }),
+    targets: buildWatchTargets(opts),
     log: opts.log,
     onFlush: opts.onFlush,
   });

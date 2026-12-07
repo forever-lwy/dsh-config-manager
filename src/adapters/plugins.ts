@@ -33,7 +33,7 @@ import { privateMcpValues } from '../security/mcp-values.ts';
 import { PatchStartupInvalidError } from '../core/patch-document.ts';
 import { stripMcpEntries } from './mcp.ts';
 import {
-  parsePnpmPatchedDependencies, restorePnpmMachinePaths, sanitizePnpmWorkspacePatches, stripPnpmMachinePaths,
+  parsePnpmPatchedDependencies, portablePnpmWorkspace, restorePnpmMachinePaths, sanitizePnpmWorkspacePatches, stripPnpmMachinePaths,
 } from './pnpm-workspace.ts';
 import type { LocalPluginTarball, PatchLine, PluginEntry, PluginsSection, PnpmPatchFile } from '../schema/types.ts';
 import type {
@@ -891,7 +891,7 @@ export class PluginsAdapter implements ConfigAdapter<PluginsSection> {
       // 「只差机器路径行」= 目标机现文本剥掉它自己的机器路径行后与将要写入的内容逐字一致。
       // 此时写回只会把本机那几行挪到末尾（YAML 映射顺序无语义），没有意义 → 不生成计划项：
       // 零写入、本机设置原地不动，也不给用户造一条无意义的 Update 噪音。
-      const onlyMachinePaths = current !== null && stripPnpmMachinePaths(current).text === clean.text;
+      const onlyMachinePaths = current !== null && portablePnpmWorkspace(current) === portablePnpmWorkspace(clean.text);
       // 剥完机器路径键后**没有可移植内容**（来源机的配置只剩机器路径）→ 不产出空文件项：
       // 「无内容形态不得交给 importer」与 collect() 的口径一致。
       if (merged.text !== '' && !onlyMachinePaths && current !== merged.text) {

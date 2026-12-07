@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { sha256Hex } from '../utils/hashing.ts';
 import type { WorkspaceProjectFile, WorkspaceRecord } from '../schema/types.ts';
 import type { ExportOptions, HostContext, PlanItem, WorkspaceFacade } from './types.ts';
 import { atomicWriteFile } from '../utils/atomic-write.ts';
@@ -51,7 +52,7 @@ function parseMcp(bytes: Uint8Array): Record<string, unknown> {
 }
 
 function sameRoot(a: string, b: string) {
-  return normalizePath(a) === normalizePath(b);
+  return process.platform === 'win32' ? normalizePath(a).toLowerCase() === normalizePath(b).toLowerCase() : normalizePath(a) === normalizePath(b);
 }
 
 type LocalFile = { bytes: Buffer; mode: number };
@@ -101,6 +102,7 @@ export class WorkspaceProjectFiles {
   }
 
   async collect(rec: WorkspaceRecord, opts: ExportOptions, budget: { remaining: number; files: number }): Promise<WorkspaceProjectFile[]> {
+    if (opts.projectConfigOnly && !(await fs.lstat(rec.path)).isDirectory()) throw new Error('Workspace directory unavailable');
     const files: WorkspaceProjectFile[] = [];
     const add = async (rel: string) => {
       const local = await this.read(rec.path, rel);
@@ -112,13 +114,14 @@ export class WorkspaceProjectFiles {
           protectMcpFields(config, ['workspace', rec.id, name], opts.includeSecrets ? opts.mcpSecrets : undefined));
         files.push({ path: rel, mcp });
       } else {
-        files.push({ path: rel, base64: local.bytes.toString('base64'), ...(local.mode & 0o111 ? { executable: true } : {}) });
+        files.push({ path: rel, base64: local.bytes.toString('base64'), ...(opts.projectConfigOnly && process.platform !== 'win32'
+          ? { executable: Boolean(local.mode & 0o111) } : local.mode & 0o111 ? { executable: true } : {}) });
       }
     };
     const list = async (dir: string) => {
       const abs = path.join(rec.path, dir);
       const st = await fs.lstat(abs).catch(error => { if (!isENOENT(error)) throw error; return null; });
-      if (!st?.isDirectory() || path.resolve(await fs.realpath(abs)) !== path.resolve(abs)) return [];
+      if (!st?.isDirectory() || path.relative(await fs.realpath(abs), abs) !== '') return [];
       return (await fs.readdir(abs, { withFileTypes: true })).sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     };
     const walk = async (dir: string) => {
@@ -146,8 +149,11 @@ export function projectFileId(id: string, rel: string): string {
   return 'workspace-file:' + encodeURIComponent(id) + ':' + rel;
 }
 
-export function desiredProjectFile(rec: WorkspaceRecord, file: WorkspaceProjectFile, local: LocalFile | null, credentials?: Map<string,string>) {
-  if (file.path !== MCP) return { bytes: Buffer.from(file.base64!, 'base64'), mode: file.executable ? 0o700 : 0o600 };
+export function desiredProjectFile(rec: WorkspaceRecord, file: WorkspaceProjectFile, local: LocalFile | null, credentials?: Map<string,string>, projectOnly = false) {
+  if (file.path !== MCP) {
+    const executable = file.executable ?? (projectOnly && Boolean((local?.mode ?? 0) & 0o111));
+    return { bytes: Buffer.from(file.base64!, 'base64'), mode: executable ? 0o700 : 0o600 };
+  }
   const old = local ? parseMcp(local.bytes) : {};
   const servers = isRecord(old.mcpServers) ? old.mcpServers : {};
   const next = transformMcp(file.mcp!, (name, value) =>
@@ -155,23 +161,38 @@ export function desiredProjectFile(rec: WorkspaceRecord, file: WorkspaceProjectF
   return { bytes: Buffer.from(JSON.stringify(next, null, 2) + '\n'), mode: 0o600 };
 }
 
-export async function planProjectFiles(ctx: HostContext, records: WorkspaceRecord[], credentials?: Map<string,string>): Promise<PlanItem[]> {
+export function projectFileMatches(file: WorkspaceProjectFile, current: LocalFile, desired: LocalFile): boolean {
+  return file.path === MCP ? isDeepStrictEqual(parseMcp(current.bytes), parseMcp(desired.bytes))
+    : current.bytes.equals(desired.bytes) && (process.platform === 'win32' || Boolean(current.mode & 0o111) === Boolean(desired.mode & 0o111));
+}
+
+export function projectRemovalFingerprint(file: LocalFile): string {
+  return file.mode + '-' + sha256Hex(file.bytes);
+}
+
+export async function planProjectFiles(ctx: HostContext, records: WorkspaceRecord[], credentials?: Map<string,string>, registeredOnly = false): Promise<PlanItem[]> {
   const items: PlanItem[] = [];
   const registry = await ctx.workspace.listRecords();
   const ids = new Set<string>();
   for (const rec of records) {
-    const root = registry.find(local => local.id === rec.id)?.path ?? rec.path;
+    const target = registry.find(local => sameRoot(local.path, rec.path))
+      ?? (registeredOnly ? undefined : registry.find(local => local.id === rec.id));
+    const root = target?.path ?? rec.path;
     for (const file of rec.projectFiles ?? []) {
       const id = projectFileId(rec.id, file.path);
       if (ids.has(id)) continue;
       ids.add(id);
       const label = (rec.title ?? rec.path) + ' / ' + file.path;
+      if (registeredOnly && !target) {
+        items.push({ id, adapter: 'workspaces', kind: 'Error', severity: 'error', unitId: 'workspace:' + rec.id,
+          description: msgOf(ctx)('adapter.workspaceTargetUnmapped', { path: rec.path }) });
+        continue;
+      }
       try {
-        if (!ctx.projectFiles || !validProjectFile(file)) throw new Error('Invalid workspace project file');
+        if (!ctx.projectFiles || !validProjectFile(file)) throw new Error('Invalid workspace project file target');
         const current = await ctx.projectFiles.read(root, file.path);
-        const next = desiredProjectFile(rec, file, current, credentials);
-        const same = current && (file.path === MCP ? isDeepStrictEqual(parseMcp(current.bytes), parseMcp(next.bytes))
-          : current.bytes.equals(next.bytes) && Boolean(current.mode & 0o111) === !!file.executable);
+        const next = desiredProjectFile(rec, file, current, credentials, registeredOnly);
+        const same = current && projectFileMatches(file, current, next);
         items.push({ id, adapter: 'workspaces', unitId: 'workspace:' + rec.id,
           kind: same ? 'Skip' : current ? 'Conflict' : 'Create', description: label, severity: current && !same ? 'warning' : 'info',
           target: { adapter: 'workspaces', workspacePath: root, ref: file.path } });

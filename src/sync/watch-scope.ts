@@ -34,6 +34,8 @@ import type { SectionId } from '../schema/types.ts';
 export type WatchTargetKind = 'file' | 'dir';
 
 export interface WatchTarget {
+  /** Trusted DSH-registered project directory for a workspace target. */
+  rootDir?: string;
   /** home 相对路径，posix 分隔符（Windows 上也用 `/`，便于比较与日志） */
   relPath: string;
   kind: WatchTargetKind;
@@ -45,6 +47,7 @@ export interface WatchTarget {
 
 /** 组装监听目标所需的宿主事实（只读）。 */
 export interface WatchScopeInput {
+  workspaceDirs?: readonly string[];
   /** `$DSH_HOME` 绝对路径 */
   homeDir: string;
   /** 当前 profile（决定 plugins / prompts / mcp 的落盘位置）；缺省 'web'（与 core/backup.ts 一致） */
@@ -67,6 +70,7 @@ export function buildWatchTargets(input: WatchScopeInput): WatchTarget[] {
   const profileDir = `profiles/${profile}`;
   const dataBase = 'dsh-config-manager';
   return [
+    ...(input.workspaceDirs === undefined ? [] : projectWatchTargets(input.workspaceDirs)),
     // settings / providers / ui：同一个 settings.yaml 的顶层 namespace
     { relPath: 'settings.yaml', kind: 'file', recursive: false, sections: ['settings', 'providers', 'ui'] },
     ...watchedPluginSettings(profile).map((relPath): WatchTarget => ({ relPath, kind: 'file', recursive: false, sections: ['settings'] })),
@@ -94,6 +98,21 @@ export function buildWatchTargets(input: WatchScopeInput): WatchTarget[] {
   ];
 }
 
+function projectWatchTargets(dirs: readonly string[]): WatchTarget[] {
+  const targets: WatchTarget[] = [{ relPath: 'storages/workspace.json', kind: 'file', recursive: false, sections: ['workspaces'] }];
+  for (const rootDir of new Set(dirs)) {
+    if (!path.isAbsolute(rootDir) || path.resolve(rootDir) === path.parse(rootDir).root) continue;
+    // Parent notifications also catch the first creation of .agents/skills or .dsh/mcp.json.
+    for (const relPath of ['.agents', '.dsh', '.agents/skills', '.dsh/skills', '.dsh/mcp.json']) {
+      targets.push({ rootDir, relPath, kind: 'file', recursive: false, sections: ['workspaces'] });
+    }
+    for (const relPath of ['.agents/skills', '.dsh/skills']) {
+      targets.push({ rootDir, relPath, kind: 'dir', recursive: true, sections: ['workspaces'] });
+    }
+  }
+  return targets;
+}
+
 /** 把任一绝对路径转成 home 相对 posix 路径；不在 home 内 → null。 */
 export function toHomeRelPath(homeDir: string, absPath: string): string | null {
   const rel = path.relative(homeDir, absPath);
@@ -119,5 +138,5 @@ export function isNoiseRelPath(relPath: string): boolean {
 
 /** 监视目标的绝对路径。 */
 export function targetAbsPath(homeDir: string, target: WatchTarget): string {
-  return path.join(homeDir, target.relPath.split('/').join(path.sep));
+  return path.join(target.rootDir ?? homeDir, target.relPath.split('/').join(path.sep));
 }

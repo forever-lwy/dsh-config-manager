@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { isArmoryTokenRef, sameArmoryToken } from '../core/armory-tokens.ts';
 import { BundleCredentials } from '../security/credentials-yaml.ts';
 import { isRecord, privateMcpValues } from '../security/mcp-values.ts';
 import type { SectionData, SectionId, WorkspacesSection } from '../schema/types.ts';
@@ -74,7 +75,7 @@ export function markMcpCredentialConflicts(sections: MergeSectionResult[], remot
   local: ReadonlyMap<string,string>): void {
   for (const [key, value] of privateMcpValues(remote) ?? []) {
     const section = owner(key)?.section;
-    if (!section || local.get(key) === value) continue;
+    if (!section || local.get(key) === value || (isArmoryTokenRef(key) && sameArmoryToken(local.get(key),value))) continue;
     flagConflict(sections.find(s => s.id === section));
   }
 }

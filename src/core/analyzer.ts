@@ -573,6 +573,7 @@ export class Analyzer {
       manifest.source.platform,
       this.ctx.platform,
       analyzed.sections,
+      analyzed.sections.has('workspaces') ? await this.ctx.workspace.listRecords().then(rows => rows.map(r => r.path)).catch(() => []) : [],
     );
 
     // 依赖检测（§15：缺失不阻塞，标记 Requires Attention）

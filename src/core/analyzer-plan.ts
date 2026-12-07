@@ -72,7 +72,7 @@ export async function buildPlanFromAnalyzed(
   const workspaceData = analyzed.sections.get('workspaces') as WorkspacesSection | undefined;
   const projects = Array.isArray(workspaceData?.workspaces) && !analyzed.adapterIssues.length
     ? workspaceData.workspaces.filter(rec => Array.isArray(rec?.projectFiles) && rec.projectFiles.length > 0) : [];
-  const projectItems = projects.length ? await planProjectFiles(ctx, projects, decryptedCredentials) : [];
+  const projectItems = projects.length ? await planProjectFiles(ctx, projects, decryptedCredentials, workspaceData?.projectConfigOnly) : [];
   const recordPaths = new Map(projects.map(rec => [rec.id, rec.path]));
   const items = [...analyzed.adapterItems, ...projectItems].map(item => {
     if (item.adapter === 'workspaces' && item.target && item.id === 'workspace:' + item.target.ref && recordPaths.has(item.target.ref)) {

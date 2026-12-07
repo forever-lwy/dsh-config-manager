@@ -28,6 +28,25 @@ This file records release highlights of dsh-config-manager (bilingual: 中文 + 
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-07
+
+> **Windows 客户端和 Linux 服务器可以按目录映射双向同步工作区的 MCP 和 Skill。**
+> **Theme**: Windows and Linux can sync workspace MCP settings and skills in both directions using directory mappings.
+
+### 🆕 新增 · Added
+
+- **工作区同步**：在一端保存目录映射后，后台会在两端已登记的对应工作区间同步项目 MCP 和 Skill，远端检查间隔可在同步设置中调至 15 秒。
+  **Workspace sync**: Save a directory mapping on one device to sync project MCP and skills between registered workspaces, with a configurable remote check interval as short as 15 seconds.
+
+### 🐛 修复 · Fixed
+
+- **跨端合并**：插件档案名称、设置修订号和本机默认值的差异不再触发重复冲突，同一项配置被双方改成不同值时仍会提示确认。
+  **Cross-device merges**: Profile names, settings revisions and platform defaults no longer trigger repeated conflicts, while competing edits to the same setting still require confirmation.
+- **连接器凭据**：同一 MCP 连接在本机已有相应凭据时可直接沿用，远端地址或认证方式变化仍需核对。
+  **Connector credentials**: Matching MCP connections reuse credentials already present locally and request review when the destination or authentication method changes.
+- **凭据补录提示**：通过 ZIP 恢复凭据后，目标机已有的凭据文件不会再因缺少备用副本而被提示重新填写。
+  **Credential prompts**: Credentials restored from a ZIP no longer trigger a re-entry prompt solely because the device has no local backup copy.
+
 ## [0.13.2] - 2026-12-04
 
 ### 🐛 修复 · Fixed

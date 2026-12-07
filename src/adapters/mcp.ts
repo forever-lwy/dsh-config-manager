@@ -31,7 +31,7 @@ import { patchWriteWarnings } from '../core/patch-chain.ts';
 import {
   MCP_CONNECTOR_STORE_REL, buildConnectorRecord, comparableConnector, exportConnectorBlock,
   findConnectorRecord, mergeConnectorIntoStoreText, pickConnectorKey, readConnectorStore,
-  refillFieldsOf,
+  refillFieldsOf, reuseConnectorFields,
 } from '../core/mcp-connector-store.ts';
 import type { ConnectorExportEntry, McpConnectorExport } from '../core/mcp-connector-store.ts';
 
@@ -439,7 +439,8 @@ export class McpAdapter implements ConfigAdapter<McpExportSection> {
           severity: 'warning',
         });
       }
-      const refill = refillFieldsOf(entry);
+      const existing = findConnectorRecord(target.connections, entry);
+      const refill = refillFieldsOf(reuseConnectorFields(entry, existing));
       if (refill.length > 0) {
         items.push({
           id, kind: 'Warning', adapter: 'mcp',
@@ -450,7 +451,6 @@ export class McpAdapter implements ConfigAdapter<McpExportSection> {
         continue;
       }
       if (!writable) continue;
-      const existing = findConnectorRecord(target.connections, entry);
       const detail = describeConnector(entry);
       if (existing === undefined) {
         items.push({
@@ -531,16 +531,14 @@ export class McpAdapter implements ConfigAdapter<McpExportSection> {
     const data = ctx.sections.get('mcp') as McpExportSection | undefined;
     const entry = data?.connectors?.connections.find((c) => c.key === key);
     if (entry === undefined) return { ok: false, message: msg('adapter.mcpConnectorMissing', { name: key }) };
-    const refill = refillFieldsOf(entry);
-    if (refill.length > 0) {
-      return { ok: false, message: msg('adapter.mcpConnectorNeedsRefill', { name: entry.name }) };
-    }
     const store = await readConnectorStore(ctx.target.fs);
     if (store.exists && !store.parsed) {
       return { ok: false, message: msg('adapter.mcpConnectorTargetUnreadable', { reason: store.error ?? 'unknown' }) };
     }
     const existing = findConnectorRecord(store.connections, entry);
-    const record = buildConnectorRecord(entry, {
+    const resolved = reuseConnectorFields(entry, existing);
+    if (refillFieldsOf(resolved).length) return { ok: false, message: msg('adapter.mcpConnectorNeedsRefill', { name: entry.name }) };
+    const record = buildConnectorRecord(resolved, {
       existing,
       key: pickConnectorKey(store.connections, entry),
       now: Date.now(),

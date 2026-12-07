@@ -82,7 +82,7 @@
 - **接管聊天用户消息后正文不得自绘**：必须 `renderFactorySlot('conversation.chat.user.content', …)` 委托宿主，自绘气泡当 `options.fallback`；回滚点开关关闭时不得接管 user cell。
 
 ### 同步（`src/sync/`）
-- **分区放行逐分区、不是布尔**：`syncSectionCatalog` 由注册表派生；放行只看构造期 `optInSections`；自动同步与 model-tools 只传 `'auto'` 档。
+- **同步按分区授权**：model-tools 只放行 `auto` 档。后台额外同步勾选工作区的 MCP 和 Skill，只写已登记目录；完整会话须手动同步（→ `docs/evidence/sync-channel.md`）。
 - **索引条件写**：远端改过即中止、绝不覆盖别人；gist 例外 = 不做条件头（PATCH 回 400），改写后复核、冲突报 `index-conflict`。
 - **快照不进机器专属路径**（导出剥 store/cache、写回保留本机）；S3 授权头逐字序列化；祖先副本只落密文。
 - **「本地有改动」与导出载荷必须同一份字节**：`hasLocalChanges` 比 `hashSection(export())` ⇒ 比对里剔掉的易变字段必须同时从载荷剔除，否则每轮轮询都真推一次；身份字节只有 `src/adapters/file-collection.ts` 的 `comparableContent()` 一处。

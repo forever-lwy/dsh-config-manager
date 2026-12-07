@@ -31,6 +31,10 @@ import type { PendingMerge, SectionHashes, SyncSectionState } from './sync-state
 import type { SyncSnapshot } from './transport.ts';
 
 export interface RecordBaselineOptions {
+  /** Sections verified in this merge, for retiring old pending decisions under the state lock. */
+  resolvedSections?: readonly SectionId[];
+  acceptedRemoteHashes?: SectionHashes;
+  needsPush?: readonly SectionId[];
   writeAncestor?: boolean;
   /** 提供即把祖先副本写成**密文**（密码仅本次内存使用；issue #107） */
   ancestorPassword?: string;
@@ -144,7 +148,10 @@ export async function recordBaseline(input: RecordBaselineInput): Promise<void> 
   //    这期间记下的分区基线抹掉（抹掉 = 那个分区下一轮退化成「无基线 → 整分区重算/冲突」）。
   const entries: Partial<Record<SectionId, SyncSectionState>> = {};
   for (const [sid, data] of Object.entries(sections)) {
-    entries[sid as SectionId] = { hash: hashSection(data as SectionData), updatedAt: ts };
+    const id = sid as SectionId;
+    entries[id] = { hash: hashSection(data as SectionData), updatedAt: ts,
+      ...(opts.acceptedRemoteHashes?.[id] ? { acceptedRemoteHash: opts.acceptedRemoteHashes[id] } : {}),
+      ...(opts.needsPush?.includes(id) ? { needsPush: true } : {}) };
   }
   await updateSyncStateKeys({ stateDir: env.stateDir, fsx: env.fsx, msg: env.msg }, (latest) => {
     const previousPointer = latest.lastSnapshotId;
@@ -167,6 +174,10 @@ export async function recordBaseline(input: RecordBaselineInput): Promise<void> 
     // 基线纪律：null = 清除（全部裁决完）；undefined = 不动该字段（既有调用方零感知）
     if (opts.pendingMerge === null) patch.pendingMerge = undefined;
     else if (opts.pendingMerge !== undefined) patch.pendingMerge = opts.pendingMerge;
+    else if (latest.pendingMerge && opts.resolvedSections?.length) {
+      const remaining = latest.pendingMerge.sections.filter(id => !opts.resolvedSections!.includes(id));
+      patch.pendingMerge = remaining.length ? { ...latest.pendingMerge, sections: remaining } : undefined;
+    }
     // P1-5：只在调用方明确提供时覆盖（否则保留既有记录，绝不因某条路径不跟踪而清空）
     if (opts.sessionUnits !== undefined) patch.sessionUnits = [...opts.sessionUnits];
     if (opts.deletedSessions !== undefined) patch.deletedSessions = [...opts.deletedSessions];

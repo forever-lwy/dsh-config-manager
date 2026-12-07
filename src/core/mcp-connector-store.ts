@@ -448,6 +448,41 @@ export function comparableConnector(record: ConnectorRecord | ConnectorExportEnt
   return rest as Record<string, unknown>;
 }
 
+/** Reuse fields already configured for this exact connector and destination. Never expose the result in a plan. */
+export function reuseConnectorFields(entry: ConnectorExportEntry, local: ConnectorRecord | undefined): ConnectorExportEntry {
+  if (!local || !refillFieldsOf(entry).length) return entry;
+  const masked = exportConnectorRecord(local);
+  if (entry.transport !== masked.transport || entry.connectorId !== masked.connectorId || entry.serverName !== masked.serverName
+    || entry.url !== masked.url || entry.command !== masked.command || entry.cwd !== masked.cwd
+    || JSON.stringify(entry.args) !== JSON.stringify(masked.args) || entry.authMode !== masked.authMode
+    || entry.apiKeyHeader !== masked.apiKeyHeader) return entry;
+  for (const field of ['headers','env'] as const) {
+    const source = entry[field] ?? {}, target = masked[field] ?? {};
+    if (Object.keys(source).length !== Object.keys(target).length || Object.keys(source).some(key => source[key] !== target[key])) return entry;
+  }
+  const restored = { ...entry };
+  delete restored.redactedFields;
+  for (const field of ['bearerToken','apiKeyValue','command','cwd','url'] as const) {
+    if (typeof entry[field] !== 'string' || !masked.redactedFields?.includes(field) || entry[field] !== masked[field]) continue;
+    const value = field === 'bearerToken' || field === 'apiKeyValue' ? local.auth?.[field] : local[field];
+    if (value && !isPlaceholder(value)) restored[field] = value;
+  }
+  for (const field of ['headers','env'] as const) {
+    const incoming = entry[field];
+    if (incoming) restored[field] = Object.fromEntries(Object.entries(incoming).map(([key, value]) =>
+      [key, isPlaceholder(value) && value === masked[field]?.[key] && local[field]?.[key] ? local[field][key] : value]));
+  }
+  if (entry.args && masked.redactedFields?.includes('args') && local.args) restored.args = [...local.args];
+  // Structured redactions inside a URL/argument may contain a placeholder inside a longer string.
+  // A field that this host cannot reconstruct remains explicitly unresolved.
+  const unresolved = refillFieldsOf(entry).filter(field => {
+    const top = field.split(/[.\[]/,1)[0] as keyof ConnectorExportEntry;
+    return !masked.redactedFields?.includes(top) || restored[top] === undefined;
+  });
+  if (unresolved.length) restored.redactedFields = unresolved;
+  return restored;
+}
+
 /** 把脱敏条目还原成可写入 storage domain 的记录（占位符必须为空才不会破坏目标机） */
 export function buildConnectorRecord(
   entry: ConnectorExportEntry,

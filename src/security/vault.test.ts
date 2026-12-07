@@ -140,6 +140,14 @@ test('restoreVaultFiles：回填缺失目标、不覆盖已存在目标、缺失
   assert.deepEqual(r4.missing, [CRED], 'vault 空 = 跨机恢复，提示重填');
 });
 
+test('ZIP 已恢复目标凭据时，缺少本机备用副本无需重新补录', async () => {
+  const fs = new MemFs(HOME);
+  await fs.writeFile(CRED_SRC, CRED_BYTES);
+  const restored = await restoreVaultFiles(fs, DATA_DIR, HOME, DEFAULT_SENSITIVE_RELS);
+  assert.deepEqual(restored, { restored: [], missing: [], skipped: [{rel:CRED,reason:'targetExists'}] });
+  assert.deepEqual(Buffer.from(await fs.readFile(CRED_SRC)), CRED_BYTES);
+});
+
 test('listVault：按 rel 排序列出镜像内容', async () => {
   const fs = new MemFs(HOME);
   await fs.writeFile(CRED_VAULT, CRED_BYTES);

@@ -9,7 +9,7 @@
  * applyMappingsToSections / runSchemaMigration），core/index.ts 与既有测试无需改 import。
  */
 import { sha256Hex } from '../utils/hashing.ts';
-import { isAbsolutePath, applyPrefixMappings } from '../utils/paths.ts';
+import { isAbsolutePath, applyPrefixMappings, normalizePath } from '../utils/paths.ts';
 import { isFileSection } from '../schema/config.ts';
 import { validateManifest } from '../schema/manifest.ts';
 import type { Manifest, SectionId } from '../schema/types.ts';
@@ -222,13 +222,16 @@ export function detectPathIssues(
   sourcePlatform: string,
   targetPlatform: string,
   sections: Map<SectionId, unknown>,
+  registeredPaths: readonly string[] = [],
 ): PathIssue[] {
   const issues: PathIssue[] = [];
+  const key = (p: string) => targetPlatform === 'win32' ? normalizePath(p).toLowerCase() : normalizePath(p);
+  const registered = new Set(registeredPaths.map(key));
   const workspaces = sections.get('workspaces') as { workspaces?: { path?: string }[] } | undefined;
   for (const w of workspaces?.workspaces ?? []) {
     const p = w.path;
     // section：如实标注来源分区，供导入向导按「本次会写盘的分区」过滤（见 PathIssue.section）
-    if (p && isAbsolutePath(p)) issues.push({ ...judgePath(p, sourcePlatform, targetPlatform), section: 'workspaces' });
+    if (p && isAbsolutePath(p) && !registered.has(key(p))) issues.push({ ...judgePath(p, sourcePlatform, targetPlatform), section: 'workspaces' });
   }
   const mcp = sections.get('mcp') as { servers?: { serverName?: string; command?: string; cwd?: string }[] } | undefined;
   for (const s of mcp?.servers ?? []) {

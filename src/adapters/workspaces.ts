@@ -1,11 +1,10 @@
-import { PROJECT_FILES_LIMIT, desiredProjectFile, projectFileId, validProjectFile } from '../core/workspace-project-files.ts';
+import { PROJECT_FILES_LIMIT, desiredProjectFile, projectFileId, projectRemovalFingerprint, validProjectFile } from '../core/workspace-project-files.ts';
 /**
  * workspaces 分区 adapter（设计 §3.3/§11）：
  * 数据源 = ~/.dsh/storages/workspace.json 的 tables.workspaces（经 ctx.workspace 门面）。
  * workspace.path 为绝对路径 → 跨设备必须 PathMapping（analyzeImport 生成 PathMapping 项，
  * 映射由引擎 PathMapper 先行应用到 sections，applyItem 拿到的已是映射后数据）。
  */
-import { isDeepStrictEqual } from 'node:util';
 import { normalizePath } from '../utils/paths.ts';
 import { zhMsg } from '../core/messages.ts';
 import type { MsgFunc } from '../core/messages.ts';
@@ -95,6 +94,7 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
     // Phase 1 条目级选择：单元 = 一条工作区记录（id 与导入侧 `workspace:<id>` 一致）
     const allow = options.includeItems?.['workspaces'];
     const kept = allow === undefined ? records : records.filter((r) => allow.includes('workspace:' + r.id));
+    if (options.projectConfigOnly && kept.length && !ctx.projectFiles) throw new Error('Workspace project file service unavailable');
     const budget = { remaining: PROJECT_FILES_LIMIT, files: 0 };
     const exported: WorkspaceRecord[] = [];
     for (const rec of kept) {
@@ -137,6 +137,7 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
   async analyzeImport(data: WorkspacesSection, ctx: ImportContext): Promise<PlanItem[]> {
     const msg = ctx.msg;
     const items: PlanItem[] = [];
+    if (data.projectConfigOnly) return items; // Files are planned against the mapped registry in analyzer-plan.
     // audit-foreign foreign-F2（适配器侧加固）：同一 id 的多条记录（同一目录的多种写法 → 同一个
     // 派生 id）必须先**归并**再规划。否则会产出同 id 的两条 Create（用户一次决策命中两条，
     // 逐条决策语义错乱），且 applyItem 按 id 只能取到第一条 → 第二条记录的 path/title/sessionIds
@@ -154,7 +155,9 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
       const mergeDetail = duplicateCount > 1
         ? `duplicateIdRecords=${duplicateCount} mergedSessionIds=${rec.sessionIds.length}`
         : '';
-      const existing = (await ctx.target.workspace.listRecords()).find((r) => r.id === rec.id);
+      const localRecords = await ctx.target.workspace.listRecords();
+      const existing = localRecords.find(r => normalizePath(r.path) === normalizePath(rec.path))
+        ?? localRecords.find(r => r.id === rec.id);
       if (!existing) {
         items.push({
           id, kind: 'Create', adapter: 'workspaces',
@@ -163,7 +166,8 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
           description: msg('adapter.workspaceCreate', { title: rec.title ?? rec.id, path: rec.path }), severity: 'info',
           target: { adapter: 'workspaces', ref: rec.id },
         });
-      } else if (isDeepStrictEqual(existing, rec)) {
+      } else if (normalizePath(existing.path) === normalizePath(rec.path) && existing.title === rec.title
+        && rec.sessionIds.every(sid => existing.sessionIds.some(local => sessionIdKey(local) === sessionIdKey(sid)))) {
         items.push({
           id, kind: 'Skip', adapter: 'workspaces', ...ownedSessions,
           ...(mergeDetail !== '' ? { detail: mergeDetail } : {}),
@@ -180,7 +184,7 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
         });
       }
       // 绝对路径 → 路径映射提示（oldPrefix 先用整条路径占位，newPrefix 由 UI 确认）
-      if (rec.path.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(rec.path)) {
+      if ((!existing || normalizePath(existing.path) !== normalizePath(rec.path)) && (rec.path.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(rec.path))) {
         items.push({
           id: `${id}:path`, kind: 'PathMapping', adapter: 'workspaces',
           description: msg('adapter.workspacePathMapping', { path: rec.path }), severity: 'warning',
@@ -197,6 +201,15 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
     if (item.kind === 'PathMapping') return { ok: true };
     if (item.target?.workspacePath !== undefined) {
       const { workspacePath, ref } = item.target;
+      if (item.target.removeIfHash) {
+        const store = ctx.target.projectFiles;
+        const current = await store?.read(workspacePath, ref);
+        if (!store || !current || projectRemovalFingerprint(current) !== item.target.removeIfHash) {
+          return { ok: false, message: ctx.msg('adapter.workspaceFileUnavailable', { path: ref }) };
+        }
+        await store.write(workspacePath, ref, null);
+        return { ok: true };
+      }
       const data = ctx.sections.get('workspaces') as WorkspacesSection | undefined;
       const record = data?.workspaces.find(rec => projectFileId(rec.id, ref) === item.id);
       const file = record?.projectFiles?.find(f => f.path === ref);
@@ -205,7 +218,7 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
         return { ok: false, message: ctx.msg('adapter.workspaceFileUnavailable', { path: ref }) };
       }
       const current = await ctx.target.projectFiles.read(workspacePath, ref);
-      const desired = desiredProjectFile(record, file, current, ctx.decryptedCredentials);
+      const desired = desiredProjectFile(record, file, current, ctx.decryptedCredentials, data?.projectConfigOnly);
       await ctx.target.projectFiles.write(workspacePath, ref, desired.bytes, desired.mode);
       return { ok: true };
     }
@@ -244,7 +257,7 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
     }
     try {
       const { projectFiles: _files, ...metadata } = rec;
-      const local = item.target?.recordPath && (await ctx.target.workspace.listRecords()).find(r => normalizePath(r.path) === normalizePath(metadata.path));
+      const local = (await ctx.target.workspace.listRecords()).find(r => normalizePath(r.path) === normalizePath(metadata.path));
       await ctx.target.workspace.writeRecord(local ? { ...metadata, id: local.id } : metadata);
     } catch (err) {
       // 目标端无法写入（如路径 realpath 失败/目录不存在）→ 非致命警告（§34.17），
@@ -278,7 +291,7 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
    */
   async finalizeImport(ctx: ImportContext): Promise<ApplyResult[]> {
     const data = ctx.sections.get('workspaces') as WorkspacesSection | undefined;
-    if (data === undefined || !Array.isArray(data.workspaces)) return [];
+    if (data === undefined || data.projectConfigOnly || !Array.isArray(data.workspaces)) return [];
     // issue #45 ③：备份里工作区记录的 sessionIds 覆盖率极低（真机实测 570 条会话里只有 23 条在里面），
     // 旧构建导出的包更是**根本不含**用户勾选那几次对话的 id —— 只按记录的 sessionIds 登记，那几次对话在
     // 目标机上就永远显示不出来（真机复现：3 次对话导入后全部不可见）。所以这里额外按「包内实际带了数据的

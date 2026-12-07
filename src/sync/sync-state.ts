@@ -27,6 +27,8 @@ export const SYNC_STATE_FILE = 'sync-state.json';
 
 /** 单个分区的同步状态：内容 hash + 最近变更时间 */
 export interface SyncSectionState {
+  acceptedRemoteHash?: string;
+  needsPush?: true;
   hash: string;
   updatedAt: string; // ISO-8601 UTC
 }
@@ -264,7 +266,9 @@ export async function loadSyncState(dir: string, fsx: SnapshotFs = createSnapsho
     if (typeof r['hash'] !== 'string' || typeof r['updatedAt'] !== 'string') {
       throw new Error(msg('sync.state.sectionFields', { section: sid }));
     }
-    sections[sid as SectionId] = { hash: r['hash'], updatedAt: r['updatedAt'] };
+    sections[sid as SectionId] = { hash: r['hash'], updatedAt: r['updatedAt'],
+      ...(typeof r['acceptedRemoteHash'] === 'string' ? { acceptedRemoteHash: r['acceptedRemoteHash'] } : {}),
+      ...(r['needsPush'] === true ? { needsPush: true } : {}) };
   }
   const fileVersion = typeof obj['schemaVersion'] === 'number' ? obj['schemaVersion'] : SYNC_STATE_SCHEMA_VERSION;
   const rawLastSnapshotId = typeof obj['lastSnapshotId'] === 'string' ? obj['lastSnapshotId'] : '';

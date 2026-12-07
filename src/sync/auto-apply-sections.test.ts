@@ -18,8 +18,8 @@ test('isAutoSyncEligible：low / medium 且非 manual-only 的分区可以放行
   assert.equal(isAutoSyncEligible('mcp'), true);
 });
 
-test('isAutoSyncEligible：manual-only 分区不进候选（即使等级只是 medium）', () => {
-  assert.equal(isAutoSyncEligible('workspaces'), false, 'workspaces：medium 但 syncOptIn=manual');
+test('isAutoSyncEligible：可自动应用工作区项目配置，会话仍需手动同步', () => {
+  assert.equal(isAutoSyncEligible('workspaces'), true, '工作区仅同步项目配置');
   assert.equal(isAutoSyncEligible('sessions'), false, 'sessions：high + manual，两条都该拒');
 });
 
@@ -46,7 +46,7 @@ test('autoApplyCandidates：按注册表顺序保留可放行分区，且带上�
   assert.deepEqual(ids.slice(0, 3), ['settings', 'ui', 'providers']);
   assert.equal(ids.includes('plugins'), true);
   assert.equal(ids.includes('mcp'), true);
-  assert.equal(ids.includes('workspaces'), false);
+  assert.equal(ids.includes('workspaces'), true);
   assert.equal(ids.includes('sessions'), false);
   assert.equal(ids.includes('secrets'), false);
   // 等级随行（界面徽章用），medium 分区不会被降级成 low
@@ -88,7 +88,7 @@ test('normalizeAutoApplySections：去重 + 字典序排序 + 非字符串元素
 test('normalizeAutoApplySections：未知 id / high / manual-only 一律丢弃（写入口也拦）', () => {
   assert.deepEqual(
     normalizeAutoApplySections(['settings', 'nope', 'toString', 'secrets', 'sessions', 'workspaces', 'pluginFiles']),
-    ['settings'],
+    ['settings', 'workspaces'],
   );
 });
 
