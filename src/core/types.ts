@@ -17,6 +17,8 @@ import type { MsgFunc } from './messages.ts';
 /* ---------------- 导出选项与分区产出 ---------------- */
 
 export interface ExportOptions {
+  /** Background project sync requires a complete inventory of each registered root. */
+  projectConfigOnly?: boolean;
   /** Host-only collector for the separately encrypted MCP credential payload. */
   mcpSecrets?: Map<string, string>;
   /** 是否包含真实秘密（必须配合 encryption 提供者；缺省 false = 只导状态） */
@@ -859,6 +861,8 @@ export interface PathIssue {
 }
 
 export interface SnapshotTarget {
+  /** Local compare-before-delete proof, generated for an accepted project-file removal. */
+  removeIfHash?: string;
   workspacePath?: string;
   /** Mapped registry path for restoring records whose id differs between devices. */
   recordPath?: string;

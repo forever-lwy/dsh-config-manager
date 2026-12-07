@@ -1,12 +1,7 @@
 /**
  * 同步页（UI v2 §8）。
  *
- * 与 v1 的结构差异只有一条，但它决定了整页的容量：**两个通道卡恒显示**，
- * 不再「选一个通道再看它的设置」。理由（§8 定案）：`autosync` 与 `sync-selection`
- * 本来就**按通道独立**，做成「当前通道」会让用户以为两个通道共用一份选择；
- * 而且配完 Git 回来后发现 WebDAV 的卡消失了，只会被当成 bug。
- * 未配置的通道走**矮态**（≈56px，只有名称 + 未配置徽章 + [配置]），
- * 所以 56 + 176 之后日志仍有 300px 以上，不必做手动折叠。
+ * 每个通道独立保存同步范围和目录映射。
  *
  * v1 的三处搬移（同一次落地）：
  *  - 同步分区从**页面级一段**移进通道卡（它本就是该通道的设置）；
@@ -1180,7 +1175,7 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
   /** 更新自动同步策略项（只传要改的字段；enabled+interval 显式带上是宿主 read-modify-write 的前提）。返 `true` = 已写盘。 */
   const updateAutosyncOptions = async (
     channel: SyncChannel,
-    patch: { realtime?: boolean; autoApplyTier?: AutosyncAutoApplyTier; conflictPolicy?: AutosyncConflictPolicy; autoApplySections?: SectionId[]; rollbackOnError?: boolean },
+    patch: { realtime?: boolean; remoteCheckMs?: number; autoApplyTier?: AutosyncAutoApplyTier; conflictPolicy?: AutosyncConflictPolicy; autoApplySections?: SectionId[]; rollbackOnError?: boolean },
   ): Promise<boolean> => {
     const cs = channelStateOf(channel)
     if (patch.realtime !== undefined) patchChannelOf(channel, { autosyncRealtime: patch.realtime })
@@ -1423,6 +1418,11 @@ export function SyncPanel({ api, t, cmT }: SyncPanelProps) {
               页面只留一行摘要。内含三个页签：「同步内容」（分区 + 会话点名）/「自动同步」
               （整块复用 AutosyncCard）/「加密与密码」；通道卡只保留快照行与两枚方向按钮。 */}
           <SyncSettingsDialog
+            workspaceRoots={state.statusInfo?.workspaceRootsByChannel?.[state.channel]}
+            onSaveRoots={async roots => {
+              await api.saveWorkspaceRoots(state.channel, roots)
+              await loadStatus()
+            }}
             open={settingsOpen} initialTab={settingsTab}
             t={t} cmT={cmT} uiT={uiT} sectionName={sectionName}
             catalog={state.catalog}

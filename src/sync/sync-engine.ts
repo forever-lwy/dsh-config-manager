@@ -40,7 +40,7 @@ import type { Platform, SectionData, SectionId } from '../schema/types.ts';
 // D1/D2：伴随分区的唯一派生入口与附件白名单（计划 2026-11-28-sync-attachments；本文件不得再写第二套规则）
 import { isCompanionSection, withCompanions } from './companion-sections.ts';
 import { CURRENT_SCHEMA_VERSION } from '../schema/versions.ts';
-import { buildSnapshotZip } from './snapshot-zip.ts';
+import { buildSnapshotZip, localizeSyncSnapshot } from './snapshot-zip.ts';
 import { buildConflictIsolatedSnapshot, hasLocalDirtyTarget } from './partial-conflict-push.ts';
 import { RoundExportCache } from './round-export-cache.ts';
 import { SectionExporter, sectionPayloadBytes, sectionWarningsText, type SessionsExportOption } from './section-export.ts';
@@ -114,7 +114,14 @@ import { FileSnapshotStore } from '../core/backup.ts';
 import type { Snapshot, SnapshotStore, TransactionSnapshotContext } from '../core/types.ts';
 import type { PlanItemProgress } from '../core/analyzer.ts';
 
+import type { WorkspaceRootPair } from './workspace-paths.ts';
+import { matchingSections, reconcileObservations } from './merge-observations.ts';
+import { emptyProjectApply, projectRemovals } from './project-removals.ts';
+import { BundleCredentials } from '../security/credentials-yaml.ts';
+import type { WorkspacesSection } from '../schema/types.ts';
+
 export interface SyncEngineOptions {
+  workspaceRoots?: readonly WorkspaceRootPair[];
   ctx: HostContext;
   transport: SyncTransport;
   /** sync-state.json 所在目录 */
@@ -616,6 +623,7 @@ export class SyncEngine {
    */
   private sectionExport(): SectionExporter {
     return new SectionExporter({
+      workspaceRoots: this.workspaceRoots,
       ctx: this.ctx,
       adapters: this.adapters,
       scanner: this.scanner,
@@ -624,7 +632,11 @@ export class SyncEngine {
     });
   }
 
+  private readonly workspaceRoots?: readonly WorkspaceRootPair[];
+  private remoteProjectsComplete = false;
+
   constructor(opts: SyncEngineOptions) {
+    this.workspaceRoots = opts.workspaceRoots;
     if (opts.ctx === null || typeof opts.ctx !== 'object') throw new Error(zhMsg('sync.missingCtx'));
     if (opts.transport === null || typeof opts.transport !== 'object'
       || typeof opts.transport.upload !== 'function' || typeof opts.transport.list !== 'function'
@@ -1163,7 +1175,7 @@ export class SyncEngine {
           ? await adapter.preview(this.ctx, exportOptions)
           : undefined;
         // D2/D4：文件类分区（含 attachments）走统一入口 ⇒ 附件预览吃的是**同一份**白名单
-        section = summary?.section ?? await this.sectionExport()
+        section = summary ? { ...summary.section, data: this.sectionExport().portable(adapter.id, summary.section.data as SectionData, mcpSecrets) } : await this.sectionExport()
           .forTarget(adapter, exportOptions, isCompanionSection(adapter.id) ? sessionsExport : undefined);
         if (summary !== undefined && previewCaliberDiffersFromExport(adapter.id, section.data as SectionData)) {
           unpackedSections.add(adapter.id);
@@ -1484,6 +1496,7 @@ export class SyncEngine {
     const latest = metas[metas.length - 1]!; // list 按 createdAt 升序 → 最新在末
     const state = await loadSyncState(this.stateDir, this.fsx, this.msg);
     if (state.lastSnapshotId === '') return true;
+    if (state.unlandedSections?.some(id => this.pullSectionIds().has(id) && Object.hasOwn(latest.sections,id))) return true;
     const diff = diffSnapshotContent(latest, state.lastRemoteSections);
     // unknown（加密快照 / 旧 state 没有远端观测）⇒ 只能比 id：这是「读不到」的唯一退路。
     if (diff.reason === 'unknown') return latest.id !== state.lastSnapshotId;
@@ -1587,6 +1600,7 @@ export class SyncEngine {
     const remote = { ...await this.transport.download(targetId) };
     // 加密快照 → 用密码解密；普通快照 containsSecrets=true → 拒绝（防御）
     await this.prepareSnapshot(remote, opts.password);
+    this.remoteProjectsComplete = !isEncryptedSections(remote.sections) && (remote.sections.workspaces as WorkspacesSection | undefined)?.projectConfigOnly === true;
     this.lastMergedCredentials = await this.decryptSnapshotCredentials(remote, opts.password);
     // issue #107：记下远端快照是否加密 —— applyMergePlan 据此决定祖先副本也落密文
     this.lastMergedRemoteEncrypted = remote.manifest.encrypted === true;
@@ -1644,19 +1658,27 @@ export class SyncEngine {
     const portableIds = this.pullSectionIds();
     const remotePortable: Partial<Record<SectionId, SectionData>> = {};
     for (const [id, data] of Object.entries(remote.sections)) {
-      if (portableIds.has(id as SectionId)) remotePortable[id as SectionId] = data as SectionData;
+      if (portableIds.has(id as SectionId)) remotePortable[id as SectionId] = this.sectionExport().portable(id as SectionId, data as SectionData, this.lastMergedCredentials instanceof BundleCredentials ? this.lastMergedCredentials.mcp : undefined);
     }
     const ancestorPortable: Partial<Record<SectionId, SectionData>> = {};
     if (ancestor) {
       for (const [id, data] of Object.entries(ancestor.sections)) {
-        if (portableIds.has(id as SectionId)) ancestorPortable[id as SectionId] = data as SectionData;
+        if (portableIds.has(id as SectionId)) ancestorPortable[id as SectionId] = this.sectionExport().portable(id as SectionId, data as SectionData);
       }
     }
     const plan = mergeSections(localSections, remotePortable, ancestorPortable, { deletePlugins: this.deletePlugins, installPlugins: this.installPlugins, selfPluginName: this.selfPluginName });
+    if (state.transport?.type === this.transport.type && state.transport.ref === this.transportRef) {
+      reconcileObservations(plan.sections, state, localSections, remotePortable);
+    }
     // 结果**经返回值**交给调用方（previewMerge / applyMergeResolutions 都用这一份，不会二次下载）；
     // 这里只留两个进程内备忘：祖先可用性（预览要如实说明「为什么全是冲突」）与三方输入。
     if (localValues) markMcpCredentialConflicts(plan.sections, this.lastMergedCredentials, localValues);
     if (this.lastMergedCredentials?.size) addRefConflicts(plan.sections, remotePortable, localSections, this.lastMergedCredentials, await readLocalCredentials(this.ctx));
+    for (const row of plan.sections) {
+      if (row.decision === 'skip' && state.unlandedSections?.includes(row.id) && remotePortable[row.id] && localSections[row.id]) {
+        row.decision = 'useRemote'; row.merged = remotePortable[row.id]; // Verify a previously incomplete apply.
+      }
+    }
     this.lastMergeHadAncestor = ancestor !== undefined;
     this.lastMergeInputs = { local: localSections, remote: remotePortable, ancestor: ancestorPortable, dropped: localDropped };
     return { ...plan, ...residueWarnings };
@@ -1786,12 +1808,8 @@ export class SyncEngine {
     // 2) 无物可应用：只落基线纪律的状态（待裁决记录 / 清空 + 按需推进远端指针），
     //    不构造临时 ZIP、不碰本机配置、不动祖先副本。
     if (autoApply.length === 0) {
-      await this.writeMergeBaseline(
-        hasPending
-          ? { pending: this.pendingMergeFor(stateBefore, remoteSnapshotId, pendingConflicts) }
-          // 全部裁决完但无需写入任何分区（全部是本来就无变化的 'skip'）→ 基线可以推进到这一版
-          : { advanceRemoteId: remoteSnapshotId },
-      );
+      if (hasPending) await this.writeMergeBaseline({ pending: this.pendingMergeFor(stateBefore, remoteSnapshotId, pendingConflicts) });
+      else await this.acknowledgeMatchingRemote(opts.password);
       return { ...emptyApplyReport({ warnings: hasPending ? [pendingMessage] : [] }), pendingConflicts };
     }
 
@@ -1846,16 +1864,21 @@ export class SyncEngine {
     await persistMergeBaseline({ stateDir: this.stateDir, fsx: this.fsx, msg: this.msg }, opts, this.now().toISOString());
   }
 
-  /**
-   * 重新导出**已应用**的分区（F-2，2026-10）：基线的唯一正确来源是「实际落地的本机内容」。
-   *
-   * 为什么不能用计划/远端的 merged 载荷：写回时 adapter 会自增本机侧字段（如
-   * settings.namespaces[*].revision），而 merged 记录的是**远端快照里的值**；据此记基线会让
-   * 下一轮 merge 同时判「本地改了」与「远端改了」→ both-modified 冲突 → 每轮重复冲突。
-   *
-   * 口径与 merge() 的本地侧导出一致：文件类分区直接取 data，其余过 SecretScanner 剥离。
-   * 任一分区导出失败 → 返回 null（调用方**不推进基线**并明确告警）：绝不写半个基线。
-   */
+  /** A semantic no-op still accepts the observed remote head, including on remote-only polls. */
+  async acknowledgeMatchingRemote(password?: string): Promise<void> {
+    if (!this.lastMergedRemoteSnapshotId || (this.lastMergedRemoteEncrypted && !password)) return;
+    const matched = matchingSections(this.lastMergeInputs);
+    const state = await loadSyncState(this.stateDir, this.fsx, this.msg);
+    if (state.lastSnapshotId === this.lastMergedRemoteSnapshotId && !state.pendingMerge
+      && Object.entries(matched).every(([id,data]) => state.sections[id as SectionId]?.hash === hashSection(data))) return;
+    await this.recordBaseline(this.snapshotIdFn(), matched, undefined, {
+      remoteSnapshotId: this.lastMergedRemoteSnapshotId, remoteSections: this.lastMergedRemoteSections,
+      resolvedSections: Object.keys(matched) as SectionId[], ancestorPassword: this.lastMergedRemoteEncrypted ? password : undefined,
+      ancestorSections: { ...this.lastMergeInputs?.ancestor, ...matched },
+    });
+  }
+
+  /** Re-export committed local values before recording their baseline. */
   private async exportAppliedSections(ids: readonly SectionId[]): Promise<Record<string, SectionData> | null> {
     // 白名单同源（附件不二次导出 sessions）、fresh 口径、失败即 null —— 全在 section-export.ts
     return this.sectionExport().appliedSections(ids, this.baselineSessions);
@@ -1981,7 +2004,9 @@ export class SyncEngine {
         heldConflictMessage: (count, sections) => this.msg('sync.mergeHeldConflicts', { count: String(count), sections: sections.join(', ') }),
       });
       const plan = gatePluginInstalls(rawPlan, this.installPlugins); // issue #152 / D-6：开关关则摘掉 npm 安装项
-      if (!plan.items.length) {
+      if (this.workspaceRoots && this.remoteProjectsComplete && !isEncryptedSections(tempSnapshot.sections)) plan.items.push(...await projectRemovals(this.ctx, this.workspaceRoots,
+        this.lastMergeInputs?.ancestor.workspaces as WorkspacesSection | undefined, tempSnapshot.sections.workspaces as WorkspacesSection | undefined));
+      if (!plan.items.length && !emptyProjectApply(apply.autoApply)) {
         // 没有可执行项 → 视为 ok 但空 applied
         return withResidue(emptyApplyReport());
       }
@@ -2049,11 +2074,17 @@ export class SyncEngine {
           ...(settled.unlanded !== undefined ? { unlandedSections: settled.unlanded } : {}),
         });
       }
-      const targetRemoteId = opts.remoteSnapshotId ?? this.lastMergedRemoteSnapshotId ?? '';
+      const targetRemoteId = opts.remoteSnapshotId ?? (opts.preserveAncestor ? (await loadSyncState(this.stateDir, this.fsx, this.msg)).lastSnapshotId : this.lastMergedRemoteSnapshotId) ?? '';
       const sameMergeTarget = opts.remoteSnapshotId === undefined || opts.remoteSnapshotId === this.lastMergedRemoteSnapshotId;
       const resolvedRemoteSections = opts.remoteSections
         ?? (opts.preserveAncestor !== true && sameMergeTarget ? this.lastMergedRemoteSections : undefined);
-      await this.recordBaseline(tempSnapshot.id, settled.landed, undefined, {
+      const observed = { ...matchingSections(this.lastMergeInputs), ...settled.landed };
+      await this.recordBaseline(tempSnapshot.id, observed, undefined, {
+        acceptedRemoteHashes: hashSections(this.lastMergeInputs?.remote ?? {}),
+        needsPush: apply.autoApply.filter(r => (r.decision === 'keepLocal' || r.decision === 'merge') && r.merged
+          && (!this.lastMergeInputs?.remote[r.id] || hashSection(r.merged) !== hashSection(this.lastMergeInputs.remote[r.id]!))).map(r => r.id),
+        ancestorSections: { ...this.lastMergeInputs?.ancestor, ...observed },
+        resolvedSections: Object.keys(observed) as SectionId[],
         remoteSnapshotId: targetRemoteId,
         ...(resolvedRemoteSections !== undefined ? { remoteSections: resolvedRemoteSections } : {}),
         ...(opts.preserveAncestor !== undefined ? { preserveAncestor: opts.preserveAncestor } : {}),
@@ -2192,6 +2223,7 @@ export class SyncEngine {
 
   /** 散文件快照 → 标准导出 ZIP（临时目录，用完即删）：实现下沉至 snapshot-zip.ts */
   private async snapshotToZip(snapshot: SyncSnapshot, portableIds: Set<SectionId>, keepCredentials = false): Promise<string> {
+    if (!keepCredentials) snapshot = await localizeSyncSnapshot(snapshot, this.workspaceRoots, this.ctx);
     return buildSnapshotZip({
       snapshot, portableIds, keepCredentials, exporterVersion: this.exporterVersion, zipDir: this.zipDir,
       stillEncryptedMessage: this.msg('sync.snapshotStillEncrypted'),

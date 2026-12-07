@@ -121,7 +121,7 @@ test('push: 收集 portable 分区 → 上传快照 → 更新 sync-state → �
     const exportedGeneral = (plainSections(uploaded.sections)['settings'] as { namespaces: Record<string, { value: unknown; revision: number; secrets: unknown[] }> }).namespaces['general']!;
     assert.ok(exportedGeneral, 'settings.general 已导出');
     assert.deepEqual(exportedGeneral.value, { theme: 'dark', language: 'zh-CN' });
-    assert.equal(exportedGeneral.revision, 3);
+    assert.equal(exportedGeneral.revision, 0);
     assert.deepEqual(exportedGeneral.secrets, []);
     assert.equal((plainSections(uploaded.sections)['skills'] as { files: unknown[] }).files.length, 1);
 

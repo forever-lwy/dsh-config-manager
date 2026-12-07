@@ -77,7 +77,7 @@ export declare function applyMappingsToSections(sections: Map<SectionId, unknown
  */
 export declare function workspaceRootMappings(sections: ReadonlyMap<SectionId, unknown>, rootDir: string | undefined, targetPlatform: string, userMappings: readonly PathMapping[]): PathMapping[];
 /** 路径形态判定：跨平台盘符/UNIX 冲突 → platformMismatch；其余绝对路径 → missing（需映射） */
-export declare function detectPathIssues(sourcePlatform: string, targetPlatform: string, sections: Map<SectionId, unknown>): PathIssue[];
+export declare function detectPathIssues(sourcePlatform: string, targetPlatform: string, sections: Map<SectionId, unknown>, registeredPaths?: readonly string[]): PathIssue[];
 export declare function judgePath(p: string, sourcePlatform: string, targetPlatform: string): PathIssue;
 /**
  * 凭据计划项（MissingSecret / Skip）在**导入路径**上的唯一生成点。

@@ -120,6 +120,8 @@ export interface Manifest {
 /** settings.yaml 中单个 namespace 的导出记录（redacted 值 + 乐观锁 revision） */
 export interface NamespaceRecord {
     value: unknown;
+    /** Sync transports user settings relative to each host's inherited defaults. */
+    syncOverrides?: true;
     base?: unknown;
     revision: number;
     applies?: string[];
@@ -311,6 +313,8 @@ export interface WorkspaceRecord {
 }
 export interface WorkspacesSection {
     version: 1;
+    /** Only project MCP and skill files in already registered local workspaces. */
+    projectConfigOnly?: true;
     workspaces: WorkspaceRecord[];
     /**
      * 归档集（P2）：DSH 的归档集合是**注册表级**的（registry-global），不属于任何一条工作区记录，

@@ -20,6 +20,7 @@ import type { MsgFunc } from '../core/msg-types.ts';
 
 export const zh = {
   // ---------- 快照 / 祖先 ----------
+  'sync.invalidWorkspaceRoots': '目录映射需要两端的绝对路径，每个前缀只能使用一次。',
   'sync.ancestorSnapshotIdRequired': 'loadAncestor: snapshotId 不能为空',
   'sync.snapshotSectionsNotObject': '快照 sections 必须是对象',
   'sync.snapshotJsonInvalid': '快照 JSON 形状非法（缺少 id/createdAt/manifest/sections）',
@@ -132,6 +133,7 @@ export const zh = {
 } as const;
 
 export const en: Record<keyof typeof zh, string> = {
+  'sync.invalidWorkspaceRoots': 'Each workspace mapping needs two absolute directory paths with unique prefixes.',
   'sync.ancestorSnapshotIdRequired': 'loadAncestor: snapshotId must not be empty',
   'sync.snapshotSectionsNotObject': 'Snapshot sections must be an object',
   'sync.snapshotJsonInvalid': 'Malformed snapshot JSON (missing id/createdAt/manifest/sections)',

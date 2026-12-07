@@ -2,6 +2,8 @@ import type { SectionId } from '../schema/types.ts';
 /** 监听目标的形态：单个文件，或（递归）目录。 */
 export type WatchTargetKind = 'file' | 'dir';
 export interface WatchTarget {
+    /** Trusted DSH-registered project directory for a workspace target. */
+    rootDir?: string;
     /** home 相对路径，posix 分隔符（Windows 上也用 `/`，便于比较与日志） */
     relPath: string;
     kind: WatchTargetKind;
@@ -12,6 +14,7 @@ export interface WatchTarget {
 }
 /** 组装监听目标所需的宿主事实（只读）。 */
 export interface WatchScopeInput {
+    workspaceDirs?: readonly string[];
     /** `$DSH_HOME` 绝对路径 */
     homeDir: string;
     /** 当前 profile（决定 plugins / prompts / mcp 的落盘位置）；缺省 'web'（与 core/backup.ts 一致） */

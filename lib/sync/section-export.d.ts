@@ -20,6 +20,7 @@
 import type { ConfigAdapter, ExportOptions, ExportSection, HostContext, SecretScanner } from '../core/types.ts';
 import type { MsgFunc } from '../core/messages.ts';
 import type { SectionData, SectionId } from '../schema/types.ts';
+import { type WorkspaceRootPair } from './workspace-paths.ts';
 import type { RoundExportCache } from './round-export-cache.ts';
 /** 可选分区（sessions）的导出参数：显式勾选清单优先于「最新 N 个」。 */
 export interface SessionsExportOption {
@@ -28,6 +29,7 @@ export interface SessionsExportOption {
 }
 /** 引擎交给编排器的当下环境（每次调用现取，绝不缓存引擎状态）。 */
 export interface SectionExportEnv {
+    workspaceRoots?: readonly WorkspaceRootPair[];
     ctx: HostContext;
     /** 顺序即 adapters 注册顺序（`sessions` 恒在 `attachments` 之前）。 */
     adapters: readonly ConfigAdapter[];
@@ -88,6 +90,7 @@ export declare class SectionExporter {
      *  ② 解不出引用面的日志（帧损坏 ⇒ `null`）**不扩集、只告警** —— 绝不当成「零引用」；
      *  ③ 差集并进白名单后**只重导一次**（防死循环）；扩集后仍缺 = 对象不在本机 ⇒ 告警但不阻断推送。
      */
+    portable(id: SectionId, data: SectionData, values?: Map<string, string>): SectionData;
     private reconcileRefs;
     /**
      * 用载荷字节校准持久化引用索引（ADV-1 的写入侧）。

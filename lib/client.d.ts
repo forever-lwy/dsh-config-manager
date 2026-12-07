@@ -141,6 +141,8 @@ interface Manifest {
 /** 墓碑条目类型：插件 / 技能（skills 分区文件）/ 整个分区 / 其他文件（agentPresets 等文件类分区） */
 type TombstoneKind = 'plugin' | 'skill' | 'section' | 'file';
 interface ExportOptions {
+  /** Background project sync requires a complete inventory of each registered root. */
+  projectConfigOnly?: boolean;
   /** Host-only collector for the separately encrypted MCP credential payload. */
   mcpSecrets?: Map<string, string>;
   /** 是否包含真实秘密（必须配合 encryption 提供者；缺省 false = 只导状态） */
@@ -360,6 +362,8 @@ interface PathIssue {
   section?: SectionId;
 }
 interface SnapshotTarget {
+  /** Local compare-before-delete proof, generated for an accepted project-file removal. */
+  removeIfHash?: string;
   workspacePath?: string;
   /** Mapped registry path for restoring records whose id differs between devices. */
   recordPath?: string;
@@ -3598,6 +3602,10 @@ type SyncPushPreviewView = Omit<SyncPushPreview, 'remoteSnapshotCount' | 'sectio
 type SyncPushPreviewSectionView = SyncPushPreview['sections'][number];
 /** GET /sync/status 响应：配置/凭据/上次同步的只读事实（无任何 secret 值） */
 interface SyncStatusResponse {
+  workspaceRootsByChannel?: Partial<Record<SyncTransportType, {
+    shared: string;
+    local: string;
+  }[]>>;
   ok: boolean;
   /**
    * 方案 A：是否存在同步基线（本地祖先指针；宿主只回布尔，绝不回快照 id）。
@@ -4578,6 +4586,10 @@ declare class SyncApi {
   /** 保存同步分区选择（POST /sync/selection）：模式 + 勾选分区持久化到 Host。
    *  自动同步调度器与手动 push 共用此配置（刷新/重启后仍然生效）。 */
   saveSelection(payload: SyncSelectionPayload): Promise<SyncSelectionPayload>;
+  saveWorkspaceRoots(transport: SyncTransportType, workspaceRoots: {
+    shared: string;
+    local: string;
+  }[]): Promise<void>;
   /** 保存同步通道配置（POST /sync/config）：url/username/password（git: repoUrl/token）持久化。
    *  password/token 经 Host 写入 DSH credentials（值永不回传）；返回凭据布尔供 UI 刷新徽章。 */
   saveConfig(payload: SyncPushPayload): Promise<SyncConfigSaveResponse>;
@@ -7982,6 +7994,14 @@ declare const zh$3: {
   readonly 'mode.sectionManualOnly': '仅手动同步';
   readonly 'mode.manualOnlyAutosyncWarn': '「{sections}」仅在手动推送/拉取时生效，后台自动同步不会自动携带。';
   readonly 'mode.mcpHint': 'MCP 服务器按 patch 行写回（导入时落回原层）。按包安装的 stdio 服务器（npx / uvx / pipx）配置本身可跨机；若 command / args / cwd 里是绝对路径，或目标机没装对应运行时，导入分析会给出提示 —— 配置会照常写入，但服务器在目标机可能起不来。';
+  readonly 'mode.workspaceRootsHint': '后台同步已注册工作区里的 MCP 和 Skill。两端目录不同时，在一端把另一端的目录前缀映射到本机目录，同一前缀下的工作区共用这条映射。';
+  readonly 'mode.sharedRoot': '共享目录前缀（另一端）';
+  readonly 'mode.localRoot': '本机目录前缀';
+  readonly 'mode.removeRoot': '移除此映射';
+  readonly 'mode.addRoot': '添加目录映射';
+  readonly 'mode.saveRoots': '保存映射';
+  readonly 'autosync.remoteInterval': '远端检查间隔';
+  readonly 'autosync.pollSeconds': '{n} 秒';
   readonly 'mode.sessionsLimit': '同步最近多少个会话';
   readonly 'mode.sessionsLimitHint': '历史会话内容敏感，默认只带最近的 5 个（0 = 只勾选不带会话）；单位是一个会话目录，同一会话的全部日志一起走。';
   readonly 'mode.sessionsPick': '选择具体对话';

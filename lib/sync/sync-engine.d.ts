@@ -18,7 +18,9 @@ import type { SyncApplyPlan } from './risk.ts';
 import './sync-engine-messages.ts';
 import type { TransactionSnapshotContext } from '../core/types.ts';
 import type { PlanItemProgress } from '../core/analyzer.ts';
+import type { WorkspaceRootPair } from './workspace-paths.ts';
 export interface SyncEngineOptions {
+    workspaceRoots?: readonly WorkspaceRootPair[];
     ctx: HostContext;
     transport: SyncTransport;
     /** sync-state.json 所在目录 */
@@ -461,6 +463,8 @@ export declare class SyncEngine {
      * `section-export.ts` 里只有一份实现，引擎这里只把当下环境交出去（每次现取，不吃旧状态）。
      */
     private sectionExport;
+    private readonly workspaceRoots?;
+    private remoteProjectsComplete;
     constructor(opts: SyncEngineOptions);
     /** 删除计划（预览与执行共用同一份判据；本机清单读不到 → undefined = 本轮不判也不删）。 */
     private pluginRemovalPlan;
@@ -713,16 +717,9 @@ export declare class SyncEngine {
     private pendingMergeFor;
     /** 基线纪律的纯状态写入（不碰祖先副本、不推远端）；为什么不用 recordBaseline 见 pending-merge.ts。 */
     private writeMergeBaseline;
-    /**
-     * 重新导出**已应用**的分区（F-2，2026-10）：基线的唯一正确来源是「实际落地的本机内容」。
-     *
-     * 为什么不能用计划/远端的 merged 载荷：写回时 adapter 会自增本机侧字段（如
-     * settings.namespaces[*].revision），而 merged 记录的是**远端快照里的值**；据此记基线会让
-     * 下一轮 merge 同时判「本地改了」与「远端改了」→ both-modified 冲突 → 每轮重复冲突。
-     *
-     * 口径与 merge() 的本地侧导出一致：文件类分区直接取 data，其余过 SecretScanner 剥离。
-     * 任一分区导出失败 → 返回 null（调用方**不推进基线**并明确告警）：绝不写半个基线。
-     */
+    /** A semantic no-op still accepts the observed remote head, including on remote-only polls. */
+    acknowledgeMatchingRemote(password?: string): Promise<void>;
+    /** Re-export committed local values before recording their baseline. */
     private exportAppliedSections;
     /**
      * 记录祖先基线：写本地祖先副本 + 更新 sync-state（每分区 hash/updatedAt、lastSyncAt、transport、

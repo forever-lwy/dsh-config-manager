@@ -1676,7 +1676,7 @@ export function effectiveAutosyncCycleMs(
  * 注册表来自零依赖 schema/section-registry.ts，客户端与宿主同源，避免选完以为会自动同步。
  */
 export function isManualOnlySyncSection(id: SectionId): boolean {
-  return sectionMetaOf(id)?.syncOptIn === 'manual';
+  return id !== 'workspaces' && sectionMetaOf(id)?.syncOptIn === 'manual';
 }
 
 /** K 项：从用户已勾选分区中筛出「不会随后台自动同步」的仅手动分区。 */

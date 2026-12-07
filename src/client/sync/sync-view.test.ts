@@ -692,14 +692,14 @@ test('H 项：channelAutosyncBadgeView 通道卡直接透出自动同步状态�
   assert.equal(webdavView.showAutosyncAction, false);
 });
 
-test('K 项：isManualOnlySyncSection / manualSyncOnlySectionIds 从注册表派生仅手动分区（sessions/workspaces）', () => {
+test('K 项：isManualOnlySyncSection / manualSyncOnlySectionIds 从注册表派生仅手动分区（sessions）', () => {
   assert.equal(isManualOnlySyncSection('sessions'), true);
-  assert.equal(isManualOnlySyncSection('workspaces'), true);
+  assert.equal(isManualOnlySyncSection('workspaces'), false);
   assert.equal(isManualOnlySyncSection('mcp'), false);
   assert.equal(isManualOnlySyncSection('settings'), false);
   assert.deepEqual(
     manualSyncOnlySectionIds(['settings', 'mcp', 'workspaces', 'sessions']),
-    ['workspaces', 'sessions'],
+    ['sessions'],
   );
   assert.ok((syncZh['mode.sectionManualOnly'] ?? '').includes('手动'));
   assert.match(syncEn['mode.sectionManualOnly'] ?? '', /manual/i);

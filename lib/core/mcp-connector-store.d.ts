@@ -156,6 +156,8 @@ export declare function findConnectorRecord(records: readonly ConnectorRecord[],
  * 两侧统一过 exportConnectorRecord ⇒ 明文都被换成同一个占位符，同一条连接天然相等。
  */
 export declare function comparableConnector(record: ConnectorRecord | ConnectorExportEntry): Record<string, unknown>;
+/** Reuse fields already configured for this exact connector and destination. Never expose the result in a plan. */
+export declare function reuseConnectorFields(entry: ConnectorExportEntry, local: ConnectorRecord | undefined): ConnectorExportEntry;
 /** 把脱敏条目还原成可写入 storage domain 的记录（占位符必须为空才不会破坏目标机） */
 export declare function buildConnectorRecord(entry: ConnectorExportEntry, options: {
     existing?: ConnectorRecord;

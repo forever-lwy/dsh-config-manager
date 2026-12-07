@@ -275,10 +275,9 @@ export class SyncWatcher {
       if (filename === null) return;
       abs = path.join(watchedDir, filename);
     }
-    const rel = toHomeRelPath(this.homeDir, abs);
+    const rel = toHomeRelPath(target.rootDir ?? this.homeDir, abs);
     if (rel === null || isNoiseRelPath(rel)) return;
-    void target; // sections 仅用于诊断；判定交给引擎的分区 hash
-    this.pending.add(rel);
+    this.pending.add(target.rootDir ? path.join(target.rootDir, rel) : rel);
     this.scheduleFlush(quietRemainingMs > 0 ? quietRemainingMs + this.debounceMs : this.debounceMs);
   }
 

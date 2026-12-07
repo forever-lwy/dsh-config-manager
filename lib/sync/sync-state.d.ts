@@ -14,6 +14,8 @@ export declare const SYNC_STATE_SUPPORTED_VERSIONS: readonly number[];
 export declare const SYNC_STATE_FILE = "sync-state.json";
 /** 单个分区的同步状态：内容 hash + 最近变更时间 */
 export interface SyncSectionState {
+    acceptedRemoteHash?: string;
+    needsPush?: true;
     hash: string;
     updatedAt: string;
 }

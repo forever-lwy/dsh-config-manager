@@ -92,6 +92,7 @@ export type { SyncPullReport, SyncPushReport };
 
 /** GET /sync/status 响应：配置/凭据/上次同步的只读事实（无任何 secret 值） */
 export interface SyncStatusResponse {
+  workspaceRootsByChannel?: Partial<Record<SyncTransportType, { shared: string; local: string }[]>>;
   ok: boolean;
   /**
    * 方案 A：是否存在同步基线（本地祖先指针；宿主只回布尔，绝不回快照 id）。
@@ -1178,6 +1179,10 @@ export class SyncApi {
    *  自动同步调度器与手动 push 共用此配置（刷新/重启后仍然生效）。 */
   async saveSelection(payload: SyncSelectionPayload): Promise<SyncSelectionPayload> {
     return postJson<SyncSelectionPayload>(SYNC_API.selection, payload, this.t, SYNC_OPTS);
+  }
+
+  async saveWorkspaceRoots(transport: SyncTransportType, workspaceRoots: { shared: string; local: string }[]): Promise<void> {
+    await postJson(SYNC_API.selection, { transport, workspaceRoots }, this.t, SYNC_OPTS);
   }
 
   /** 保存同步通道配置（POST /sync/config）：url/username/password（git: repoUrl/token）持久化。

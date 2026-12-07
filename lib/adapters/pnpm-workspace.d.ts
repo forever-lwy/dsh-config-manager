@@ -1,3 +1,5 @@
+/** Normalize the portable YAML mapping for sync. Leave unsupported YAML intact. */
+export declare function portablePnpmWorkspace(text: string): string;
 export interface PatchedDependency {
     /** 依赖名（patchedDependencies 的键） */
     name: string;

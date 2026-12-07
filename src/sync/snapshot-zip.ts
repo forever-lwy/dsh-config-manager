@@ -14,6 +14,24 @@ import { writeZip } from '../utils/zip.ts';
 import type { ZipWriteEntry } from '../utils/zip.ts';
 import { isEncryptedSections } from './transport.ts';
 import type { SyncSnapshot } from './transport.ts';
+import { localProjects, mapMcpPaths, type WorkspaceRootPair } from './workspace-paths.ts';
+import type { HostContext } from '../core/types.ts';
+import type { McpExportSection } from '../adapters/mcp.ts';
+import { portableConfig } from './portable-config.ts';
+import type { WorkspacesSection } from '../schema/types.ts';
+
+export async function localizeSyncSnapshot(snapshot: SyncSnapshot, roots: readonly WorkspaceRootPair[] | undefined, ctx: HostContext): Promise<SyncSnapshot> {
+  if (isEncryptedSections(snapshot.sections)) return snapshot;
+  const sections = { ...snapshot.sections };
+  for (const id of ['settings','ui','providers','plugins','mcp'] as const) {
+    const data = sections[id];
+    if (data) sections[id] = portableConfig(id, data);
+  }
+  const mcp = sections.mcp as McpExportSection | undefined;
+  if (Array.isArray(mcp?.servers)) sections.mcp = { ...mcp, servers: mcp.servers.map(server => mapMcpPaths(server,roots ?? [],'local')) };
+  if (roots && sections.workspaces) sections.workspaces = localProjects(sections.workspaces as WorkspacesSection, roots, await ctx.workspace.listRecords());
+  return { ...snapshot, sections };
+}
 
 export async function buildSnapshotZip(input: {
   snapshot: SyncSnapshot;

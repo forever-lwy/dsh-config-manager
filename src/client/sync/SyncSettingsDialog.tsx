@@ -26,6 +26,7 @@
  */
 import { useEffect, useId, useState } from 'react'
 import type { ChangeEvent } from 'react'
+import { WorkspaceRootsForm } from './WorkspaceRootsForm.tsx'
 import type { TranslateNS } from '../client-types.ts'
 import type { SectionId } from '../../schema/types.ts'
 import { Badge, Banner, Button, Card, Checkbox, Segmented, Switch } from '../common/ui.tsx'
@@ -54,12 +55,14 @@ type SyncSettingsTab = 'content' | 'settings'
  * 勾选与开关**即时生效并持久化**（与导出选择器一致的弹窗语义），因此底部只有「完成」——
  * 没有「取消」（取消会让用户以为改动被丢弃）。
  */
-export function SyncSettingsDialog({ open, initialTab, t, cmT, uiT, sectionName, catalog, sections, sessionsLimit, sessionsInclude, deletePlugins, installPlugins, sessionNode, sessionPending, sessionFailed, busy, settings, pendingMerge, onToggleSection, onSessionsLimit, onSessionsInclude, onTogglePluginSwitch, onToggleAutosync, onUpdateAutosyncInterval, onUpdateAutosyncOptions, onToggleEncrypt, onToggleIncludeSecrets, onPatchSettings, onPersistEncryptPassword, onPersistDecryptPassword, onClearSavedPassword, onClose }: {
+export function SyncSettingsDialog({ workspaceRoots, onSaveRoots, open, initialTab, t, cmT, uiT, sectionName, catalog, sections, sessionsLimit, sessionsInclude, deletePlugins, installPlugins, sessionNode, sessionPending, sessionFailed, busy, settings, pendingMerge, onToggleSection, onSessionsLimit, onSessionsInclude, onTogglePluginSwitch, onToggleAutosync, onUpdateAutosyncInterval, onUpdateAutosyncOptions, onToggleEncrypt, onToggleIncludeSecrets, onPatchSettings, onPersistEncryptPassword, onPersistDecryptPassword, onClearSavedPassword, onClose }: {
   t: TranslateNS<'config-manager-sync'>
   /** ui 命名空间的翻译器（UiT）：分区描述与分组说明的**字典键**由它解析（英文界面零中文） */
   uiT: UiT
   /** config-manager 命名空间的翻译器：ContentPicker 的搜索/全选/合计文案来自它 */
   cmT: TranslateNS<'config-manager'>
+  workspaceRoots?: { shared: string; local: string }[]
+  onSaveRoots: (roots: { shared: string; local: string }[]) => Promise<void>
   open: boolean
   /** 弹窗打开时定位到的初始页签（缺省回落 'content'；失败直达 'settings' 用） */
   initialTab?: SyncSettingsTab
@@ -92,7 +95,7 @@ export function SyncSettingsDialog({ open, initialTab, t, cmT, uiT, sectionName,
   onToggleAutosync: (enabled: boolean) => void
   onUpdateAutosyncInterval: (interval: AutosyncInterval) => void
   /** 返回 `true` = 已写盘（picker 只在成功后退回上一层，失败留在本层内联报错） */
-  onUpdateAutosyncOptions: (patch: { realtime?: boolean; autoApplyTier?: AutosyncAutoApplyTier; conflictPolicy?: AutosyncConflictPolicy; autoApplySections?: SectionId[]; rollbackOnError?: boolean }) => Promise<boolean>
+  onUpdateAutosyncOptions: (patch: { realtime?: boolean; remoteCheckMs?: number; autoApplyTier?: AutosyncAutoApplyTier; conflictPolicy?: AutosyncConflictPolicy; autoApplySections?: SectionId[]; rollbackOnError?: boolean }) => Promise<boolean>
   onToggleEncrypt: (next: boolean) => void
   onToggleIncludeSecrets: (next: boolean) => void
   onPatchSettings: (patch: SyncChannelSettingsPatch) => void
@@ -329,6 +332,9 @@ export function SyncSettingsDialog({ open, initialTab, t, cmT, uiT, sectionName,
                       />
                       {/* 历史会话专属参数：数量上限 + 逐会话点名。必须放在 Checkbox **之外** ——
                           Checkbox 内部是 label 元素，把输入控件放进去会让点输入框也切换勾选。 */}
+                      {s.id === 'workspaces' && sections.includes('workspaces') && (
+                        <WorkspaceRootsForm key={JSON.stringify(workspaceRoots)} roots={workspaceRoots} onSave={onSaveRoots} t={t} busy={busy} />
+                      )}
                       {s.id === 'sessions' && sections.includes('sessions') && (
                         <div className={css.field}>
                           <div className={css.field}>

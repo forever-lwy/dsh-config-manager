@@ -3,6 +3,7 @@ export declare const zh: {
     readonly 'adapter.titleProfileSettings': '会话标题插件的配置会在启用后生效';
     readonly 'adapter.armoryCredential': 'Armory 连接凭据 {id}';
     readonly 'adapter.workspaceFileUnavailable': '无法读取或验证工作区文件 {path}。请检查目标工作区登记、路径映射和文件类型。';
+    readonly 'adapter.workspaceTargetUnmapped': '本机没有登记工作区 {path}。请在同步设置中把该目录映射到本机已登记的工作区。';
     readonly 'adapter.linkReason.link': '按分区策略不跟随的链接';
     readonly 'adapter.linkDirEntry': '{path}（{files}）';
     readonly 'adapter.linkSkipLine': '{reason} {count} 个: {paths}{more}';

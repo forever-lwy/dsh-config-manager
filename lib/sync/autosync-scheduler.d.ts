@@ -91,6 +91,7 @@ export interface AutosyncRunOptions {
 }
 /** watcher 工厂入参（缺省实现 = 真实 SyncWatcher；测试注入内存实现）。 */
 export interface WatcherFactoryOptions {
+    workspaceDirs?: readonly string[];
     homeDir: string;
     profile: string | undefined;
     log: Logger;
@@ -98,6 +99,7 @@ export interface WatcherFactoryOptions {
     onFlush: (changed: readonly string[]) => void;
 }
 export interface AutoSyncSchedulerOptions {
+    workspaceDirs?: (channels: readonly SyncTransportType[]) => Promise<string[] | undefined>;
     syncDir: string;
     host: {
         log: Logger;
@@ -212,6 +214,9 @@ export declare class AutoSyncScheduler {
     private readonly remoteTimers;
     /** 本地改动监听（只有 enabled && realtime 的通道才挂；全关 → null）。 */
     private watcher;
+    private readonly workspaceDirs?;
+    private watchGeneration;
+    private watchedDirs;
     /** 当前需要监听的通道（setupWatchers 计算）。 */
     private realtimeChannels;
     /**

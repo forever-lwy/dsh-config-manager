@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { atomicWriteFile } from '../utils/atomic-write.ts';
 import { isENOENT } from '../utils/guards.ts';
 import { isRecord, privateMcpValues } from '../security/mcp-values.ts';
@@ -12,6 +13,13 @@ const ID = /^[a-f0-9]{32}$/;
 const refOf = (id: string) => DIR + '/' + id + '.json';
 export function isArmoryTokenRef(ref: string): boolean {
   return /^armory-oauth\/[a-f0-9]{32}\.json$/.test(ref);
+}
+
+export function sameArmoryToken(a: string | undefined, b: string): boolean {
+  if (a === b) return true;
+  if (a === undefined) return false;
+  try { return isDeepStrictEqual(JSON.parse(a), JSON.parse(b)); }
+  catch { return false; }
 }
 
 async function directory(home: string) {
@@ -67,7 +75,7 @@ export async function planArmoryTokens(ctx: ImportContext, ids: readonly string[
     if (!ID.test(id) || value === undefined) continue;
     const current = await read(ctx.target.homeDir, id);
     items.push({ id: 'armory-token:' + id, adapter: 'mcp',
-      kind: !validRecord(id, value) ? 'Error' : current === value ? 'Skip' : current === undefined ? 'Create' : 'Conflict',
+      kind: !validRecord(id, value) ? 'Error' : sameArmoryToken(current, value) ? 'Skip' : current === undefined ? 'Create' : 'Conflict',
       severity: current === undefined ? 'info' : 'warning', description: ctx.msg('adapter.armoryCredential', { id }),
       target: { adapter: 'mcp', ref } });
   }

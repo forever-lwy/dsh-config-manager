@@ -49,7 +49,7 @@ import { shouldRunOnEnable, readAutosyncConfig, writeAutosyncConfig, clampRemote
 import { normalizeAutoApplySections } from '../sync/auto-apply-sections.ts'
 import { isValidExportFileName } from '../sync/backup-files.ts'
 import { DeviceFlowStore } from '../sync/github-auth.ts'
-import { channelOf, clearSyncChannel, isWebDavConfig, listCloudConfiguredProviders, parseSyncChannel, readFullSyncConfig, writeSyncConfig, gistChannelView, s3ChannelView, cloudSecretRef, S3_COMPAT_PROVIDERS, GIST_PROVIDER } from '../sync/sync-config.ts'
+import { SYNC_CHANNELS, channelOf, clearSyncChannel, isWebDavConfig, listCloudConfiguredProviders, parseSyncChannel, readFullSyncConfig, writeSyncConfig, gistChannelView, s3ChannelView, cloudSecretRef, S3_COMPAT_PROVIDERS, GIST_PROVIDER } from '../sync/sync-config.ts'
 import type { CloudS3ChannelView, CloudGistChannelView, CloudSecretWriter, FullSyncConfig, SyncConfig, SyncConfigIssue, SyncTransportType } from '../sync/sync-config.ts'
 import { SyncEngine } from '../sync/sync-engine.ts'
 import { isProbeUnsupported } from '../sync/transport.ts'
@@ -61,6 +61,7 @@ import { loadSyncState } from '../sync/sync-state.ts'
 import { resolveSessionFormatDisposition, sessionFormatAbortResponse } from './session-format.ts'
 import { readUiPrefs, updateUiPrefs } from '../sync/ui-prefs.ts'
 import type { UiPrefsChannel } from '../sync/ui-prefs.ts'
+import { parseWorkspaceRoots, readWorkspaceRoots, writeWorkspaceRoots } from '../sync/workspace-paths.ts'
 import fs from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
@@ -300,6 +301,7 @@ export function syncRoutes(env: RoutesEnv): WebRoute[] {
       syncSelection: await selectionView(transport),
       // 全部通道的分区选择（git/webdav 各自独立；UI 按当前 tab 取对应通道）
       syncSelectionByChannel: await selectionViewByChannel(),
+      workspaceRootsByChannel: Object.fromEntries(SYNC_CHANNELS.map(ch => [ch, readWorkspaceRoots(syncDir, ch)])),
       // 全部通道的同步密码保存状态（加密/解密；只回布尔，值永不回传浏览器）
       syncCredentialsByChannel: await syncCredentialsByChannelView(),
       // 自动同步当前状态（当前激活通道；供 UI 顶部开关回填；§3.9）
@@ -1289,6 +1291,18 @@ export function syncRoutes(env: RoutesEnv): WebRoute[] {
     endpoint({ path: '/api/dsh-config-manager/sync/selection', methods: ['POST'] }, async (req, res) => {
       const body = await requireJsonObject(req)
       try {
+        if ('workspaceRoots' in body) {
+          const channel = parseSyncChannel(body['transport'])
+          if (!channel) { writeJsonError(res, 400, 'Invalid transport', 'invalid-transport'); return }
+          let roots
+          try { roots = parseWorkspaceRoots(body['workspaceRoots']) }
+          catch { writeJsonError(res, 400, msg('sync.invalidWorkspaceRoots'), 'invalid-workspace-mapping'); return }
+          await runWithMutationLock(host.mutationLock, { op: 'sync-selection', target: channel,
+            isBlocked: () => host.safeModeIsBlocked?.() ?? false }, () => writeWorkspaceRoots(syncDir, channel, roots))
+          scheduler.trigger(channel, 'local-change')
+          writeJson(res, 200, { ok: true })
+          return
+        }
         // issue #152 / ADV-4：两个插件开关只接受 boolean。非 boolean（"false"/null/0/{}/"yes"/[] …）⇒ 400，
         // 绝不静默按缺省落盘；缺字段（旧客户端不传）仍按各自缺省：installPlugins=开、deletePlugins=关。
         // 两条各用各的助手 —— 缺省方向相反，共用一个就是把其中一条的语义钉错。
@@ -1347,7 +1361,9 @@ export function syncRoutes(env: RoutesEnv): WebRoute[] {
           await credentials.set(credentialRef(decryptRef), body['decryptPassword'])
         }
         await writeSyncSelection(syncDir, channel, next)
+        const watchedProjects = selectionCache[channel]?.mode === 'advanced' && selectionCache[channel]?.sections.includes('workspaces')
         selectionCache[channel] = next
+        if (Boolean(watchedProjects) !== (next.mode === 'advanced' && next.sections.includes('workspaces'))) await scheduler.reload()
         const [encryptPasswordConfigured, decryptPasswordConfigured] = await Promise.all([
           syncPasswordConfigured(encryptRef),
           syncPasswordConfigured(decryptRef),

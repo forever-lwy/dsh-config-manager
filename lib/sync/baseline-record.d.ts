@@ -23,6 +23,10 @@ import type { MsgFunc } from '../core/messages.ts';
 import type { SnapshotFs } from './fs.ts';
 import type { PendingMerge, SectionHashes } from './sync-state.ts';
 export interface RecordBaselineOptions {
+    /** Sections verified in this merge, for retiring old pending decisions under the state lock. */
+    resolvedSections?: readonly SectionId[];
+    acceptedRemoteHashes?: SectionHashes;
+    needsPush?: readonly SectionId[];
     writeAncestor?: boolean;
     /** 提供即把祖先副本写成**密文**（密码仅本次内存使用；issue #107） */
     ancestorPassword?: string;

@@ -43,6 +43,7 @@ export async function hasLocalSectionChanges(args: {
     }
     const data = isFileSection(adapter.id) ? section.data : sanitizeSectionData(adapter, scanner, section.data).sanitized;
     const recorded = state.sections[adapter.id];
+    if (recorded?.needsPush) return true;
     if (recorded === undefined) return true;
     if (recorded.hash !== hashSection(data as SectionData)) return true;
   }

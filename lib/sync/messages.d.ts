@@ -1,5 +1,6 @@
 import type { MsgFunc } from '../core/msg-types.ts';
 export declare const zh: {
+    readonly 'sync.invalidWorkspaceRoots': '目录映射需要两端的绝对路径，每个前缀只能使用一次。';
     readonly 'sync.ancestorSnapshotIdRequired': 'loadAncestor: snapshotId 不能为空';
     readonly 'sync.snapshotSectionsNotObject': '快照 sections 必须是对象';
     readonly 'sync.snapshotJsonInvalid': '快照 JSON 形状非法（缺少 id/createdAt/manifest/sections）';

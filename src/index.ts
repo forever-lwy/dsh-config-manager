@@ -160,6 +160,7 @@ import {
   type SessionFormatAbortBody,
 } from './routes/session-format.ts'
 import type { SyncConfig, SyncTransportType } from './sync/sync-config.ts'
+import { readWorkspaceRoots } from './sync/workspace-paths.ts'
 import { createPrepareSync } from './sync/config-issue-reporting.ts'
 import { AUTO_SYNC_OPT_IN_SECTIONS, defaultSyncSelection, effectiveSections, OPT_IN_SYNC_SECTIONS, readAllSyncSelections, readAllSyncSelectionsSync, readSyncSelection } from './sync/sync-selection.ts'
 import type { SyncSelection, SyncSelectionMode } from './sync/sync-selection.ts'
@@ -202,7 +203,7 @@ export const name = 'config-manager'
 export const inject = ['settings', 'credentials']
 
 /** Plugin version, kept in sync with package.json ("version"). */
-export const PLUGIN_VERSION = '0.13.2'
+export const PLUGIN_VERSION = '0.14.0'
 
 /** Plugin own package name — excluded from its own exported plugins list. */
 const PLUGIN_NAME = '@forever-lwy/dsh-config-manager'
@@ -2325,6 +2326,8 @@ function makeRoutes(deps: RoutesDeps): {
       zipDir: tmpDir,
       msg,
       ...(sections === undefined ? {} : { sections }),
+      ...(engineOpts.optInSections?.includes('workspaces') && !engineOpts.optInSections.includes('sessions')
+        ? { workspaceRoots: readWorkspaceRoots(syncDir, channel) } : {}),
       // issue #132/#152：两个插件环境开关（授权删 / 恢复时装，方向相反、缺省各自归一）；self 守卫防同步把自己删掉
       deletePlugins: selection.deletePlugins, installPlugins: selection.installPlugins, selfPluginName: PLUGIN_NPM_PACKAGE,
       ...(engineOpts.optInSections?.length ? { optInSections: engineOpts.optInSections } : {}),
@@ -2338,11 +2341,13 @@ function makeRoutes(deps: RoutesDeps): {
 
   /** 自动同步后台调度器（宿主进程生命周期，不依赖浏览器） */
   const scheduler = new AutoSyncScheduler({
+    workspaceDirs: async channels => channels.some(ch => selectionOptInSections(ch).includes('workspaces'))
+      ? (await host.workspace.listRecords()).map(r => r.path) : undefined,
     syncDir,
     host,
     // 自动同步只放行 'auto' 档可选分区（当前 = mcp）：sessions（'manual'）绝不悄悄下行/上行。
     // 口径钉在**注入处**而不是调度器内部 —— 调度器只负责「用哪个引擎」，准入由宿主决定。
-    makeSyncEngine: (cfg: SyncConfig) => makeSyncEngine(cfg, { optInSections: selectionOptInSections(channelOf(cfg), true) }),
+    makeSyncEngine: (cfg: SyncConfig) => makeSyncEngine(cfg, { optInSections: selectionOptInSections(channelOf(cfg)).filter(id => id === 'workspaces' || AUTO_SYNC_OPT_IN_SECTIONS.includes(id)) }),
     msg,
     runs,
     mutationLock: host.mutationLock,

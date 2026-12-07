@@ -21,9 +21,11 @@ export declare class WorkspaceProjectFiles {
     }): Promise<WorkspaceProjectFile[]>;
 }
 export declare function projectFileId(id: string, rel: string): string;
-export declare function desiredProjectFile(rec: WorkspaceRecord, file: WorkspaceProjectFile, local: LocalFile | null, credentials?: Map<string, string>): {
+export declare function desiredProjectFile(rec: WorkspaceRecord, file: WorkspaceProjectFile, local: LocalFile | null, credentials?: Map<string, string>, projectOnly?: boolean): {
     bytes: Buffer<ArrayBuffer>;
     mode: number;
 };
-export declare function planProjectFiles(ctx: HostContext, records: WorkspaceRecord[], credentials?: Map<string, string>): Promise<PlanItem[]>;
+export declare function projectFileMatches(file: WorkspaceProjectFile, current: LocalFile, desired: LocalFile): boolean;
+export declare function projectRemovalFingerprint(file: LocalFile): string;
+export declare function planProjectFiles(ctx: HostContext, records: WorkspaceRecord[], credentials?: Map<string, string>, registeredOnly?: boolean): Promise<PlanItem[]>;
 export {};

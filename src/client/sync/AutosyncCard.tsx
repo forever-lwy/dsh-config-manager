@@ -13,6 +13,7 @@ import { useEffect, useId, useMemo, useState } from 'react'
 import type { TranslateNS } from '../client-types.ts'
 import type { UiT } from '../../ui/i18n.ts'
 import { Badge, Button, Switch } from '../common/ui.tsx'
+import { DEFAULT_AUTOSYNC_REMOTE_CHECK_MS } from '../../utils/shared-constants.ts'
 import { Select } from '../common/Select.tsx'
 import {
   autosyncEffectiveOptions, autosyncFailureMessage, autosyncLastCheckText, autosyncSkipDetail,
@@ -103,7 +104,7 @@ export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, autoApplyOp
   onToggleAutosync: (enabled: boolean) => void
   onUpdateInterval: (interval: AutosyncInterval) => void
   /** 真·自动同步的策略项（realtime / 自动应用白名单 / 冲突策略 / 失败回滚）；只传要改的字段 */
-  onUpdateOptions: (patch: { realtime?: boolean; autoApplyTier?: AutosyncAutoApplyTier; conflictPolicy?: AutosyncConflictPolicy; autoApplySections?: SectionId[]; rollbackOnError?: boolean }) => void
+  onUpdateOptions: (patch: { realtime?: boolean; remoteCheckMs?: number; autoApplyTier?: AutosyncAutoApplyTier; conflictPolicy?: AutosyncConflictPolicy; autoApplySections?: SectionId[]; rollbackOnError?: boolean }) => void
 }) {
   // 策略项读自宿主状态（缺省值经 autosyncEffectiveOptions 复用跨端唯一常量 DEFAULT_AUTOSYNC_*）。
   // `autoApplyTier` 界面已没有下拉（白名单接管），但它**仍要在摘要里参与判断**：白名单没设置时
@@ -130,6 +131,7 @@ export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, autoApplyOp
   /** 开关的 id：段头右侧的开关没有可点文字，靠 aria-label 命名；行内的开关由 htmlFor 绑标签 */
   const enableId = useId()
   const realtimeId = useId()
+  const remoteMs = settings.autosync?.remoteCheckMs ?? DEFAULT_AUTOSYNC_REMOTE_CHECK_MS
   const rollbackId = useId()
   return (
     /* 段（.settingsGroup）而不是卡：本段所在的弹窗已经是卡，卡里再套一张浮起来的卡会多出
@@ -196,6 +198,14 @@ export function AutosyncCard({ t, uiT, settings, busy, pendingMerge, autoApplyOp
               />
             </span>
           </div>
+          {realtime && <div className={css.settingsRow}>
+            <span className={css.settingsRowLabel}>{t('autosync.remoteInterval')}</span>
+            <span className={css.settingsRowControl}><Select className={css.settingsSelect} disabled={busy}
+              ariaLabel={t('autosync.remoteInterval')} value={String(remoteMs)}
+              onChange={next => onUpdateOptions({ remoteCheckMs: Number(next) })}
+              options={[...new Set([15000, 30000, 60000, 300000, remoteMs])].sort((a,b) => a-b).map(ms =>
+                ({ value: String(ms), label: t('autosync.pollSeconds', { n: String(ms / 1000) }) }))} /></span>
+          </div>}
           <div className={css.settingsRow}>
             <span className={css.settingsRowMain}>
               <label className={css.settingsRowLabel} htmlFor={rollbackId} title={t('autosync.rollbackOnErrorHint')}>{t('autosync.rollbackOnError')}</label>

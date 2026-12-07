@@ -8,6 +8,7 @@
  */
 import { TITLE_NS, applyInactiveTitle, inactiveTitle, planInactiveTitle } from './session-title-settings.ts';
 import { isDeepStrictEqual } from 'node:util';
+import { effectiveNamespaceValue } from '../core/namespace-overrides.ts';
 import { msgOf, zhMsg } from '../core/messages.ts';
 import type { MsgFunc } from '../core/messages.ts';
 import type { NamespaceRecord, SettingsSection } from '../schema/types.ts';
@@ -107,7 +108,8 @@ async function namespaceValues(ctx: ImportContext, section: string, name: string
   const scope = [section,name];
   const descriptor = { ...current, secrets: [...current.secrets, ...(rec.secrets ?? []).filter(s =>
     Array.isArray(s?.path) && values?.has(JSON.stringify([...scope, ...s.path])))] };
-  const value = restoreConfig(rec.value, full.value, scope, values);
+  const incoming = rec.syncOverrides ? effectiveNamespaceValue(current.base, rec.value) : rec.value;
+  const value = restoreConfig(incoming, full.value, scope, values);
   return { desired: schemaSecretValues(value, descriptor, full.value, scope, values), local: full.value };
 }
 
@@ -141,6 +143,11 @@ export async function planNamespaceItems(
     }
     const id = `${adapter}:${name}`;
     if (targetUnavailable) {
+      if (rec.syncOverrides && isEmptyValue(rec.value) && !ctx.decryptedCredentials?.size
+        && !privateMcpValues(ctx.decryptedCredentials)?.size) {
+        items.push({ id, kind: 'Skip', adapter, description: msg('adapter.settingsSame', { name }), severity: 'info' });
+        continue;
+      }
       const dormant = name === TITLE_NS && adapter === 'settings' ? await planInactiveTitle(ctx, rec.value) : undefined;
       if (dormant) { items.push(dormant); continue; }
       items.push({

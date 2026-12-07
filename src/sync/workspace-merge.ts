@@ -23,6 +23,8 @@
  */
 import type { SectionData, WorkspaceRecord, WorkspacesSection } from '../schema/types.ts';
 import type { MergeConflict } from './merge.ts';
+import { mergeJsonValues } from './text-merge.ts';
+import type { WorkspaceProjectFile } from '../schema/types.ts';
 
 /** 记录级合并结果：`merged` 为整分区数据；`conflicts` 非空时上层按 conflict 处置（不半应用）。 */
 export interface GranularMergeOutcome {
@@ -164,6 +166,18 @@ function mergeRecord(
 export const mergeWorkspacesSection: GranularMerger = (local, remote, ancestor) => {
   if (!isWorkspaces(local) || !isWorkspaces(remote)) return undefined;
   const a = isWorkspaces(ancestor) ? ancestor : undefined;
+  if (local.projectConfigOnly && remote.projectConfigOnly) {
+    const files = (section?: WorkspacesSection) => Object.fromEntries((section?.workspaces ?? []).map(rec =>
+      [rec.path, Object.fromEntries((rec.projectFiles ?? []).map(file => [file.path, file]))]));
+    const result = mergeJsonValues(files(a), files(local), files(remote), 'workspaces');
+    const records = new Map([...local.workspaces, ...remote.workspaces].map(rec => [rec.path, rec]));
+    const merged = Object.entries((result.merged ?? {}) as Record<string, Record<string,WorkspaceProjectFile>>)
+      .sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0)
+      .map(([path, entries]) => ({ ...records.get(path)!, projectFiles: Object.keys(entries).sort().map(key => entries[key]!) }));
+    return { merged: { version: 1, projectConfigOnly: true, workspaces: merged },
+      conflicts: result.conflicts.map(c => ({ ...c, kind: 'key', reason: 'overlap', autoMergeAttempted: true })),
+      mergePoints: merged.length };
+  }
   const lMap = recordsById(local.workspaces);
   const rMap = recordsById(remote.workspaces);
   const aMap = a === undefined ? new Map<string, WorkspaceRecord>() : recordsById(a.workspaces);
