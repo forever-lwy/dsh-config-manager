@@ -9,7 +9,7 @@
  *    只剥离**字符串叶值**（对象/数组整体递归，不整块剥离——保证 `credentials: [...]` 状态数组存活）。
  *  - 引用豁免：`apiKeyEnv` 等「只存引用名」字段、形如 `DEEPSEEK_API_KEY` 的全大写环境变量名
  *    （`isEnvVarName`）以及 `${VAR}` / `{{VAR}}` / `%VAR%` / `$VAR` 模板引用（`isTemplateReference`）
- *    一律保留——值是名字不是秘密。
+ *    作为引用保留。强密钥形状优先，直接存值的字段另行保护。
  *  - 值形状启发式（规范 §6「不能只根据固定字段判断」）：字段名未命中但值长得像 secret
  *    （sk- / JWT / AKIA / GitHub PAT / PEM 私钥 / Bearer）也剥离；**示例/占位形态**（含
  *    your/example/xxx/test/<...> 等占位词的 `sk-your-*`、`Bearer example-*`、JWT 教学串）放行。
@@ -38,11 +38,14 @@ export const REDACTED_PLACEHOLDER = '';
  * 覆盖规范 §6 原始清单 + 设计 §7.2 + core logger 名单，并保持克制以防误伤
  * （不收录 `key`/`session` 等过宽子串——`sessionIds`/`monkey` 不得中招）。
  */
-export const DEFAULT_SECRET_FIELD_NAMES: readonly string[] = [
-  // 规范 §6 原文
+const SECRET_FIELD_PARTS = [
   'password', 'passwd', 'token', 'accesstoken', 'refreshtoken',
   'apikey', 'secret', 'credential', 'authorization', 'cookie',
   'privatekey', 'clientsecret',
+] as const;
+
+export const DEFAULT_SECRET_FIELD_NAMES: readonly string[] = [
+  ...SECRET_FIELD_PARTS,
   // 设计 §7.2 / core logger 扩充
   'pwd', 'passphrase', 'authtoken', 'sessionkey', 'apisecret',
   'authheader', 'bearer', 'webhooksecret',
@@ -222,15 +225,16 @@ export function isEnvVarName(value: string): boolean {
  *  会被截断，因此除完整闭合形态外，也接受「以 ${ / {{ / % 开头、内容全为变量名字符」的截断形态。 */
 export function isTemplateReference(value: string): boolean {
   const v = value.trim();
-  // 完整闭合形态
+  // 只有文本扫描会截断变量，结构化配置只豁免完整引用。
+  return isCompleteTemplateReference(v) || /^\$\{[A-Za-z0-9_.]*$/.test(v) ||
+    /^\{\{[A-Za-z0-9_.]*$/.test(v) || /^%[A-Za-z0-9_.]*$/.test(v);
+}
+
+function isCompleteTemplateReference(v: string): boolean {
   if (/^\$\{[A-Za-z0-9_.]+\}$/.test(v)) return true;
   if (/^\{\{[A-Za-z0-9_.]+\}\}$/.test(v)) return true;
   if (/^%[A-Za-z0-9_.]+%$/.test(v)) return true;
   if (/^\$[A-Z][A-Z0-9_]{2,}$/.test(v)) return true;
-  // 截断形态（右花括号被取值正则排除）：真实凭据不会以 ${ / {{ / % 开头，放行安全
-  if (/^\$\{[A-Za-z0-9_.]*$/.test(v)) return true;
-  if (/^\{\{[A-Za-z0-9_.]*$/.test(v)) return true;
-  if (/^%[A-Za-z0-9_.]*$/.test(v)) return true;
   return false;
 }
 
@@ -241,7 +245,7 @@ export function isSensitiveFieldName(
 ): boolean {
   const norm = normalizeFieldName(field);
   if (norm === '') return false;
-  if ([...DEFAULT_SECRET_FIELD_NAMES, ...extra].includes(norm)) return true;
+  if (DEFAULT_SECRET_FIELD_NAMES.includes(norm) || extra.some(name => normalizeFieldName(name) === norm)) return true;
   if (SENSITIVE_SUFFIXES.some((s) => norm.endsWith(s) && norm.length > s.length)) return true;
   return SENSITIVE_PREFIXES.some((p) => norm.startsWith(p));
 }
@@ -320,7 +324,7 @@ function isLiteralSecretValue(value: string, extraPatterns: readonly ValuePatter
 /** 判定单个「字段名 + 字符串值」：strip | keep（含引用豁免与值形状）
  * 顺序：值形状优先（AKIA 等全大写 secret 形状不能被 env 名豁免误放）→ 引用字段 → env 名 → 字段名。
  * 宽松档（literalValueOnly，市场发布）：字段名命中还要求值像真实字面量凭据（非占位/引用/代码）。 */
-function judgeFieldValue(field: string, value: string, opts: Required<Pick<SecretScannerOptions, 'extraFieldNames' | 'extraReferenceFields' | 'extraValuePatterns' | 'valuePatterns' | 'highEntropy' | 'literalValueOnly'>>): boolean {
+function judgeFieldValue(path: string, field: string, value: string, opts: Required<Pick<SecretScannerOptions, 'extraFieldNames' | 'extraReferenceFields' | 'extraValuePatterns' | 'valuePatterns' | 'highEntropy' | 'literalValueOnly'>>): boolean {
   if (value === '') return false;
   if (opts.literalValueOnly) {
     // 宽松档（市场发布扫描）：值形状强信号字段无关必拦；字段名敏感 + 值像真实字面量凭据才拦
@@ -330,9 +334,16 @@ function judgeFieldValue(field: string, value: string, opts: Required<Pick<Secre
   }
   // 保守档（导出/同步脱敏）：值形状优先 → 引用字段/env 名豁免 → 字段名敏感即剥
   if (opts.valuePatterns && matchSecretValuePattern(value, opts.extraValuePatterns) !== null) return true;
+  if (isCompleteTemplateReference(value.trim())) return false;
+  // 这些配置直接存值，包括大写字母和数字组成的密钥。
+  if (/(?:^|\.)embedding\.apiKey$/.test(`${path}.${field}`) || /(?:^|\.)buildEnv$/.test(path) || field === 'promptApiKey') return true;
   if (isReferenceField(field, opts.extraReferenceFields)) return false;
-  if (isEnvVarName(value)) return false; // 值是 env 变量名 → 引用
-  if (isSensitiveFieldName(field, opts.extraFieldNames)) return true;
+  // 保留原导出器对复合字段名的保护，例如 AWS_SECRET_ACCESS_KEY、sessionCookie。
+  const norm = normalizeFieldName(field);
+  const sensitive = SECRET_FIELD_PARTS.some(part => norm.includes(part)) || isSensitiveFieldName(field, opts.extraFieldNames);
+  if (sensitive && /(?:^|\.)(?:env|headers)$/.test(path)) return true;
+  if (isEnvVarName(field === 'apiKey' ? value.trim() : value)) return false;
+  if (sensitive) return true;
   if (opts.highEntropy && isHighEntropySecret(value)) return true;
   return false;
 }
@@ -393,10 +404,7 @@ export function scanAndRedact(data: unknown, opts: SecretScannerOptions = {}): {
     for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
       const childPath = path === '' ? k : `${path}.${k}`;
       if (typeof v === 'string') {
-        // These installed plugins store literal values here, including uppercase-only keys and arbitrary build-env names.
-        const privateSlot = !cfg.literalValueOnly && v !== '' && !isTemplateReference(v) &&
-          (/(?:^|\.)embedding\.apiKey$/.test(childPath) || /(?:^|\.)buildEnv$/.test(path) || k === 'promptApiKey');
-        if (privateSlot || judgeFieldValue(k, v, cfg)) {
+        if (judgeFieldValue(path, k, v, cfg)) {
           hits.push({ path: childPath, field: k });
           outObj[k] = REDACTED_PLACEHOLDER;
         } else {

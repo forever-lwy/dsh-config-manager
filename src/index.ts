@@ -203,7 +203,7 @@ export const name = 'config-manager'
 export const inject = ['settings', 'credentials']
 
 /** Plugin version, kept in sync with package.json ("version"). */
-export const PLUGIN_VERSION = '0.14.0'
+export const PLUGIN_VERSION = '0.14.1'
 
 /** Plugin own package name — excluded from its own exported plugins list. */
 const PLUGIN_NAME = '@forever-lwy/dsh-config-manager'
@@ -2321,6 +2321,7 @@ function makeRoutes(deps: RoutesDeps): {
       transport,
       stateDir: syncDir,
       adapters,
+      ...(deps.scanner === undefined ? {} : { scanner: deps.scanner }),
       importer: makeImporter(BUNDLE_ZIP_LIMITS),
       localSnapshotsDir: join(syncDir, 'snapshots'),
       zipDir: tmpDir,
@@ -3367,10 +3368,7 @@ export function apply(ctx: Context, config?: Config): void {
   // （/progress 与 /runs 的单一事实源；backup-schedule 与 import/restore 等 run 同库登记）。
   // 注意：跨 kind 的真实互斥由 GLOBAL mutation lock 保证（backup-schedule 与 destructive
   // 路由共用 host.mutationLock），共享注册表是 hygiene，不替代 Lock（见 Phase 2 Handoff）。
-  // M1（G-09 接线）：secret 扫描器**单一实例**来源 —— 三条全量导出路径必须共用同一个实例，
-  // 否则扫描档位漂移：HTTP 导出路由（makeRoutes）、Agent 模型工具 config_backup
-  // （registerModelTools）、定时自动备份（BackupScheduler）。三处都在下方同步构造，故此声明
-  // 必须早于三者（对象字面量中的 scanner 是即时求值，声明放在后面会 TDZ ReferenceError）。
+  // 同步、HTTP 导出、config_backup 和定时备份共用同一个扫描器，确保凭据引用和个人规则处理一致。
   const secretScanner = createConfiguredSecretScanner(config?.personalPatterns)
   const runs = new RunRegistry({ msg: host.msg })
   const backupScheduler = new BackupScheduler({

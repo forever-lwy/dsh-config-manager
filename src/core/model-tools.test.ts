@@ -193,7 +193,7 @@ test('M1 config_backup：注入含 scanText 的 scanner → 文件类分区凭�
   }
 })
 
-test('M1 源码守卫：index.ts 把同一个 scanner 实例注入 HTTP 导出路由与 config_backup', async () => {
+test('M1 源码守卫：index.ts 把同一个 scanner 实例注入 HTTP 导出、同步与 config_backup', async () => {
   const source = (await fs.readFile(new URL('../../src/index.ts', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
   // 归一化行尾后再解析：本仓库 Windows 工作区（core.autocrlf=true）是 CRLF，
   // 而 CI（Linux）检出是 LF。守卫按文本解析源码，若把行尾写死成 \r\n，
@@ -236,6 +236,10 @@ test('M1 源码守卫：index.ts 把同一个 scanner 实例注入 HTTP 导出�
   assert.ok(exportRouteEnd > exportRouteStart, '应能找到紧随其后的 export-preview 路由')
   const exportRouteBody = source.slice(exportRouteStart, exportRouteEnd)
   assert.ok(exportRouteBody.includes('scanner: deps.scanner,'), '导出路由的 Exporter 必须使用 RoutesDeps.scanner')
+
+  // 6) 手动同步、自动同步和 Agent 共用的 makeSyncEngine 也必须透传该实例。
+  const syncBody = source.match(/return new SyncEngine\(\{([\s\S]*?)\n    \}\)/)?.[1]
+  assert.ok(syncBody?.includes('scanner: deps.scanner'), '同步引擎必须使用 RoutesDeps.scanner')
 })
 
 test('config_backup：GLOBAL mutation lock 被其它任务占用时拒绝（EnvironmentLockUnavailableError）', async () => {  const { deps, tmp } = await makeDeps()

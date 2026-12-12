@@ -6,7 +6,7 @@
  * 「导入全绿但东西不出现」或「凭据进了包」：
  *  ① 路径/名字安全（Zip Slip 同向但更保守的判据；非法一律进 skipped，绝不静默丢弃）
  *  ② SKILL.md frontmatter 校验（DSH 对非法 frontmatter 是**静默丢弃**该 skill，必须在这里报）
- *  ③ MCP 条目映射 + 凭据剥离（URL userinfo + 与导出侧**同一个** defaultSecretScanner）
+ *  ③ MCP 条目映射 + 凭据剥离（URL userinfo + 字段名扫描 + 逐项值形状扫描）
  *  ④ 会话转码结果的归集（sessions + workspaces 两个分区、同 id 冲突拦截）
  *
  * 本模块**不做任何 fs 访问**：读盘在各来源自己的 read-*.ts 里（node:fs），
@@ -14,8 +14,7 @@
  */
 import * as yaml from 'js-yaml';
 
-import { defaultSecretScanner } from '../core/exporter.ts';
-import { matchSecretValuePattern, REDACTED_PLACEHOLDER } from '../security/secret-scanner.ts';
+import { matchSecretValuePattern, REDACTED_PLACEHOLDER, scanAndRedact } from '../security/secret-scanner.ts';
 import { isRecord } from '../utils/guards.ts';
 import type { McpSection, McpServerEntry, WorkspaceRecord, WorkspacesSection } from '../schema/types.ts';
 import type { ForeignSectionOut, ForeignSkip, ForeignSkipCode } from './types.ts';
@@ -303,7 +302,8 @@ export function redactMcpSection(section: McpSection, refs: string[], skipped: F
     skipped.push({ code: 'mcp-credential-redacted', origin: s.serverName + ':url' });
     return { ...s, url: r.url };
   });
-  const { sanitized, hits } = defaultSecretScanner().scanAndRedact({ version: 1, servers });
+  // 值形状留给下方逐项处理，保留 URL 非敏感部分以及每个载体的命中次数和补录提示。
+  const { sanitized, hits } = scanAndRedact({ version: 1, servers }, { valuePatterns: false });
   const clean = sanitized as McpSection;
   for (const h of hits) {
     const name = serverNameOfHit(h.path, clean);
@@ -313,10 +313,6 @@ export function redactMcpSection(section: McpSection, refs: string[], skipped: F
   /**
    * 值形状判定（第三类漏口的统一出口，t40）。
    *
-   * 上面那个扫描器是**字段名黑名单**：键名不敏感时（`FOO` / `X-Custom`），即使值就是
-   * `sk-…` / `ghp_…` 也一律放行 —— env / headers / args（字符串数组）/ command / cwd
-   * 都能把明文带进包；url 的 userinfo 另有 stripUserInfo 兜住，但 **query / path 里的值同样漏**
-   * （audit t18 新发现 = env/headers；t40 复核出 url-query / url-path / command / cwd 同族）。
    * 这里按**与扫描器同一条**值形状判定（matchSecretValuePattern，含示例形态降噪）逐条剥离：
    * 命中即置空、逐字段报 mcp-credential-redacted（origin=<server>:<field>）、并留一个引用名让用户补录。
    * 只做值形状判定：`--password hunter2xyz` 这类非形状弱口令不在本判定内，

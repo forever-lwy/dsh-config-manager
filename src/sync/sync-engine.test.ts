@@ -17,6 +17,7 @@ import { classifyMergePlan, type SyncApplyPlan } from './risk.ts';
 import { hashSection, loadSyncState, saveSyncState, SYNC_STATE_FILE, SYNC_STATE_SCHEMA_VERSION } from './sync-state.ts';
 import { buildAutoApplyPlan } from './autosync-scheduler.ts';
 import { credentialsMapFromYaml, decryptCredentialsPayload, decryptSectionsPayload } from './snapshot-crypto.ts';
+import { createSecretScanner } from '../security/secret-scanner.ts';
 import { privateMcpValues } from '../security/mcp-values.ts';
 import { computeSnapshotMeta } from './transport.ts';
 import { isEncryptedSections } from './transport.ts';
@@ -3767,7 +3768,10 @@ test('previewMerge: 只读零写入 + 决策/计数/三侧预览（敏感值必�
     seedSource(ctx);
     const transport = new MemSyncTransport();
     const ancestors = path.join(tmp, 'anc');
-    const engine = makeEngine({ ctx, transport, stateDir: tmp, localSnapshotsDir: ancestors });
+    // 模拟只按字段名过滤的旧快照，确保三侧的密钥形状能走到预览层，独立验证其脱敏。
+    const engine = makeEngine({ ctx, transport, stateDir: tmp, localSnapshotsDir: ancestors,
+      extra: { scanner: createSecretScanner({ valuePatterns: false }) },
+    });
     // 先建基线（祖先 = dark + 一个值形态敏感内容：字段名不敏感，只能靠 redact 的值形状模式兜底）
     // 注意：载荷必须是「像密钥」的形状（含大写/数字）——纯小写词的 sk- 形态被值形状守卫刻意放行（防过剥）
     ctx.settings.ns.set('general', { value: { theme: 'dark', webhook: 'sk-anc-0000000000000000' }, revision: 3, secrets: [] });

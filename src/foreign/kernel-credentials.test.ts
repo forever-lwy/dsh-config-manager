@@ -19,6 +19,16 @@ import type { ForeignSkip } from './types.ts';
 
 const SECRET = 'sk-abcdefghijklmnop0123456789XYZ';
 
+test('MCP 的敏感环境变量和请求头保留完整模板，仍剥离直接填写的全大写值', () => {
+  const section = mcpSectionFromEntries([['svc', {
+    command: 'npx',
+    env: { AWS_SECRET_ACCESS_KEY: 'ABCDEF123456', API_KEY: '${OPENAI_API_KEY}' },
+    headers: { Authorization: 'ABCDEF123456' },
+  }]], [], []);
+  assert.deepEqual(section?.servers[0]?.env, { AWS_SECRET_ACCESS_KEY: '', API_KEY: '${OPENAI_API_KEY}' });
+  assert.deepEqual(section?.servers[0]?.headers, { Authorization: '' });
+});
+
 test('F1-a kernel：args 数组里的真值形状密钥被剥空、留引用名、并按条报码（env/headers 口径不变）', () => {
   const refs: string[] = [];
   const skipped: ForeignSkip[] = [];
