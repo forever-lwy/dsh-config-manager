@@ -888,13 +888,13 @@ test('scanAndRedact: 宽松档（literalValueOnly，市场发布）占位/模板
   assert.equal(rr.hits.length, 3, `宽松档真凭据仍应拦截，实际: ${JSON.stringify(rr.hits)}`);
 });
 
-test('scanAndRedact: 保守档（默认，导出/同步）字段名敏感即剥，不受宽松档影响', () => {
-  // 默认模式：字段名敏感 + 任意值 → 剥离（导出脱敏保持保守，行为不变）
-  const input = { token: 'your-token', apiKey: '${OPENAI_API_KEY}' };
+test('scanAndRedact: 保守档（默认，导出/同步）保留完整模板，仍剥离占位符与不完整模板', () => {
+  const input = { token: 'your-token', apiKey: '${OPENAI_API_KEY}', password: '%unclosed' };
   const { sanitized } = scanAndRedact(input);
   const s = sanitized as Record<string, unknown>;
   assert.equal(s['token'], REDACTED_PLACEHOLDER, '保守档字段名敏感即剥（占位符值也剥）');
-  assert.equal(s['apiKey'], REDACTED_PLACEHOLDER, '保守档模板引用值也剥');
+  assert.equal(s['apiKey'], input.apiKey);
+  assert.equal(s['password'], REDACTED_PLACEHOLDER);
 });
 
 test('scanner: extraValuePatterns 命中个人化值形状（默认模式不受影响）', () => {
@@ -969,11 +969,12 @@ test('scanner: createConfiguredSecretScanner 部署配置构造（未配置=默�
   }
   // 配置生效：附加字段名 / 附加值形状 / 附加引用字段
   const configured = createConfiguredSecretScanner({
-    extraFieldNames: ['nickname'],
+    extraFieldNames: ['nickname', 'localTag'],
     extraReferenceFields: ['nicknameref'],
     extraValuePatterns: personalPatterns,
   });
   const r = configured.scanAndRedact({
+    localTag: 'private-data',
     nickname: 'nick_abc12345',    // 附加字段名敏感 → 剥
     handle: 'nick_abc12345',      // 附加形状命中（字段名无关）→ 剥
     nickNameRef: 'NICK_REF_NAME', // 附加引用字段 → 豁免
@@ -981,6 +982,7 @@ test('scanner: createConfiguredSecretScanner 部署配置构造（未配置=默�
     fine: 'plain',
   });
   const s = r.sanitized as Record<string, unknown>;
+  assert.equal(s['localTag'], REDACTED_PLACEHOLDER);
   assert.equal(s['nickname'], REDACTED_PLACEHOLDER);
   assert.equal(s['handle'], REDACTED_PLACEHOLDER);
   assert.equal(s['nickNameRef'], 'NICK_REF_NAME');

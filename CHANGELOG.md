@@ -28,6 +28,18 @@ This file records release highlights of dsh-config-manager (bilingual: 中文 + 
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-12
+
+> **多源搜索的凭据引用在跨设备同步后不再被清空。**
+> **Theme**: Multi-source search keeps its credential references across devices.
+
+### 🐛 修复 · Fixed
+
+- **跨设备同步** 会保留多源搜索的默认和自定义凭据名，备份与同步也会保留完整的环境变量模板。
+  **Cross-device sync** preserves default and custom credential names for multi-source search, and both backups and sync retain complete environment variable references.
+- **自定义脱敏规则** 现在同样适用于手动和自动同步，含大写字母的自定义敏感字段名也能匹配。
+  **Custom redaction rules** now apply to manual and automatic sync and recognize mixed-case sensitive field names.
+
 ## [0.14.0] - 2026-12-07
 
 > **Windows 客户端和 Linux 服务器可以按目录映射双向同步工作区的 MCP 和 Skill。**

@@ -1,11 +1,6 @@
 import type { SecretScanner, SensitiveHit } from '../core/types.ts';
 /** 剥离占位（与 core defaultSecretScanner 语义一致：空串 = 需补录提示） */
 export declare const REDACTED_PLACEHOLDER = "";
-/**
- * 敏感字段名单（规范化名：小写、无分隔符）。
- * 覆盖规范 §6 原始清单 + 设计 §7.2 + core logger 名单，并保持克制以防误伤
- * （不收录 `key`/`session` 等过宽子串——`sessionIds`/`monkey` 不得中招）。
- */
 export declare const DEFAULT_SECRET_FIELD_NAMES: readonly string[];
 /** 引用字段（值只是「名字」而非秘密）：规范化精确命中即豁免 */
 export declare const DEFAULT_REFERENCE_FIELDS: readonly string[];

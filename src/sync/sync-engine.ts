@@ -128,7 +128,7 @@ export interface SyncEngineOptions {
   stateDir: string;
   /** 分区 adapter 列表（缺省 createAdapters()；宿主应注入 namespaces 等） */
   adapters?: ConfigAdapter[];
-  /** 秘密扫描器（缺省 defaultSecretScanner：敏感字段名剥离） */
+  /** 秘密扫描器（默认使用与导入相同的结构化扫描规则） */
   scanner?: SecretScanner;
   /** pull 需要；不注入则 pull 抛错（push 不受影响） */
   importer?: Importer;

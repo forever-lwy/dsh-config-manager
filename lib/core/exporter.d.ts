@@ -14,7 +14,7 @@ export interface SectionProgress {
 export interface ExporterOptions {
     ctx: HostContext;
     adapters: ConfigAdapter[];
-    /** Secret 扫描器；缺省用字段名黑名单剥离（m4 可注入强化版） */
+    /** Secret 扫描器；默认使用与导入相同的结构化扫描规则 */
     scanner?: SecretScanner;
     /** 加密提供者（m4 用 node:crypto 实现）；includeSecrets 时必填；提供时备份标记 encrypted=true */
     encryption?: EncryptionProvider | null;
@@ -36,7 +36,7 @@ export interface ExporterOptions {
      */
     vaultDataDir?: string;
 }
-/** 缺省 SecretScanner：递归黑名单字段剥离（字段名大小写不敏感；二进制/Uint8Array 原样跳过） */
+/** 与导入及宿主共用结构化扫描规则。文件文本扫描仍由宿主显式注入。 */
 export declare function defaultSecretScanner(): SecretScanner;
 /**
  * 单文件扫描字节上限（1 MiB）。超大文件只扫描前 1 MiB：

@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-import { Exporter } from '../../src/core/exporter.ts';
+import { defaultSecretScanner, Exporter } from '../../src/core/exporter.ts';
 import { createAdapters } from '../../src/adapters/index.ts';
 import { parseZip } from '../../src/utils/zip.ts';
 import { sha256Hex } from '../../src/utils/hashing.ts';
@@ -202,6 +202,24 @@ test('E-05 特殊字符：路径含空格/中文/&，文件名含特殊字符', 
   });
 });
 
+test('默认与宿主扫描器保留凭据引用，强密钥形状优先于引用豁免', () => {
+  const refs = [{ apiKey: 'EXA_API_KEY' }, { apiKey: '${OPENAI_API_KEY}' }, { apiKey: 'AXONHUB_OPENAI_API_KEY' }, { apiKey: ' CUSTOM_KEY ' }];
+  const aws = 'AKIA' + '0123456789ABCDEF';
+  const key = 'sk-proj-abcdef1234567890';
+  for (const scanner of [defaultSecretScanner(), createSecretScanner()]) {
+    assert.deepEqual(scanner.scanAndRedact(refs), { sanitized: refs, hits: [] });
+    for (const input of [
+      { apiKey: key }, { apiKey: aws }, { apiKeyRef: aws }, { note: key },
+      { secretAccessKey: 'private-key-123' }, { sessionCookie: 'login=1234' }, { AWS_SECRET_ACCESS_KEY: 'private-key-123' },
+    ]) {
+      const field = Object.keys(input)[0]!;
+      assert.deepEqual(scanner.scanAndRedact(input), {
+        sanitized: { [field]: '' }, hits: [{ path: field, field }],
+      });
+    }
+  }
+});
+
 test('E-06 Secret 过滤：敏感字段剥离、引用豁免、redactedHits 计数、ZIP 全文本无秘密值', async () => {
   await withTmp(async (dir) => {
     const src = makeContext('win32', 'C:\\Users\\alice');
@@ -221,7 +239,7 @@ test('E-06 Secret 过滤：敏感字段剥离、引用豁免、redactedHits 计�
     const zipPath = path.join(dir, 'dsh-config-e06.zip');
 
     const result = await new Exporter({
-      ctx: src, adapters, // 缺省 scanner = 字段名黑名单剥离（defaultSecretScanner）
+      ctx: src, adapters, // 使用默认的结构化扫描器
       now: () => new Date('2026-08-14T12:00:00.000Z'),
     }).export({ includeSecrets: false, outPath: zipPath });
 

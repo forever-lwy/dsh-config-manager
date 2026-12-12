@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createDevice } from './helpers.ts';
+import { createDevice, createSharedDevices, makeRoot } from './helpers.ts';
+import { SettingsAdapter } from '../../src/adapters/settings.ts';
 import { WorkspaceProjectFiles } from '../../src/core/workspace-project-files.ts';
 import { portableConfig } from '../../src/sync/portable-config.ts';
 import { localProjects, portableProjects, parseWorkspaceRoots, readWorkspaceRoots, writeWorkspaceRoots } from '../../src/sync/workspace-paths.ts';
@@ -33,6 +34,34 @@ test('desktop/web settings, plugin descriptors and MCP compare the configuration
     args:['mineru-open-mcp'],env:{MINERU_API_TOKEN:''},sourceLineId:'mcp-mineru',sourceFile:`profiles/${profile}/cordis.patch.yml`,
     ...(profile==='desktop' ? {options:{disabled:false}} : {})}]});
   assert.deepEqual(portableConfig('mcp',server('desktop')),portableConfig('mcp',server('web')));
+});
+
+test('multisearch credential references survive settings sync with and without inherited defaults', async t => {
+  const defaults = { sources: { exa: { apiKey: 'EXA_API_KEY' }, openai: { apiKey: 'OPENAI_API_KEY' } } };
+  const openai = { apiKey: 'AXONHUB_OPENAI_API_KEY' };
+  const value = { sources: { ...defaults.sources, openai } };
+  const stale = { sources: { exa: { apiKey: '' }, openai: { apiKey: '' } } };
+  for (const base of [undefined, defaults]) {
+    const root = await makeRoot('multisearch');
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const { transport, devices } = await createSharedDevices(root, ['desktop', 'web'], {
+      sections: ['settings'], adapters: () => [new SettingsAdapter(['multisearch'])],
+    });
+    const source = devices.desktop!, target = devices.web!;
+    source.ctx.settings.ns.set('multisearch', { value, base, revision: 1, secrets: [] });
+    target.ctx.settings.ns.set('multisearch', { value: stale, base, revision: 1, secrets: [] });
+
+    const pushed = await source.engine.push();
+    assert.ok(pushed.ok, JSON.stringify(pushed.warnings));
+    const { sections } = await transport.download(pushed.snapshotId);
+    const record = (sections as { settings: SettingsSection }).settings.namespaces.multisearch!;
+    assert.deepEqual(record.value, base ? { sources: { openai } } : value);
+
+    const applied = await target.engine.applyMergeResolutions([{ id: 'settings', action: 'useRemote' }]);
+    assert.ok(applied.ok, JSON.stringify(applied.warnings));
+    assert.deepEqual((await target.ctx.settings.describe('multisearch')).value, value);
+    assert.equal(await target.engine.hasLocalChanges(), false);
+  }
 });
 
 test('a mapped Windows/Linux workspace survives independent registry IDs and process restarts', async t => {

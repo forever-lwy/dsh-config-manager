@@ -22,6 +22,7 @@ import { planZipWrite, writeZip, BUNDLE_ZIP_LIMITS, type ZipSafetyLimits } from 
 import { assertBundlePeakBytes, estimateExportPeakBytes, maxSectionEntryBytes, sectionBytesOf, type BundleMemoryBudget } from './bundle-memory.ts';
 import { formatDateOnly } from '../utils/time.ts';
 import { msgOf } from './messages.ts';
+import { scanAndRedact } from '../security/secret-scanner.ts';
 import { packMcpValues } from '../security/mcp-values.ts';
 import { sanitizeSectionData } from './section-sanitize.ts';
 import { engineMsg } from './messages-core.ts';
@@ -55,7 +56,7 @@ export interface SectionProgress {
 export interface ExporterOptions {
   ctx: HostContext;
   adapters: ConfigAdapter[];
-  /** Secret 扫描器；缺省用字段名黑名单剥离（m4 可注入强化版） */
+  /** Secret 扫描器；默认使用与导入相同的结构化扫描规则 */
   scanner?: SecretScanner;
   /** 加密提供者（m4 用 node:crypto 实现）；includeSecrets 时必填；提供时备份标记 encrypted=true */
   encryption?: EncryptionProvider | null;
@@ -78,41 +79,9 @@ export interface ExporterOptions {
   vaultDataDir?: string;
 }
 
-/** 缺省 SecretScanner：递归黑名单字段剥离（字段名大小写不敏感；二进制/Uint8Array 原样跳过） */
+/** 与导入及宿主共用结构化扫描规则。文件文本扫描仍由宿主显式注入。 */
 export function defaultSecretScanner(): SecretScanner {
-  const SENSITIVE_FIELDS = [
-    'password', 'passwd', 'token', 'accesstoken', 'refreshtoken', 'apikey',
-    'secret', 'credential', 'authorization', 'cookie', 'privatekey', 'clientsecret',
-  ];
-  /** 仅存「引用名」而非值的字段（如 apiKeyEnv=DEEPSEEK_API_KEY 是环境变量名，不是秘密） */
-  const REFERENCE_FIELDS = new Set([
-    'apikeyenv', 'api_key_env', 'apikeyname', 'tokenenv', 'accesstokenenv',
-    'refreshtokenenv', 'clientsecretenv', 'passwordenv', 'apikeyref', 'secretref', 'credentialref',
-  ]);
-  return {
-    scanAndRedact(data: unknown): { sanitized: unknown; hits: SensitiveHit[] } {
-      const hits: SensitiveHit[] = [];
-      const walk = (v: unknown, p: string): unknown => {
-        if (v === null || typeof v !== 'object') return v;
-        if (v instanceof Uint8Array) return v; // 二进制内容不按字段展开
-        if (Array.isArray(v)) return v.map((item, i) => walk(item, `${p}[${i}]`));
-        const out: Record<string, unknown> = {};
-        for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
-          const lower = k.toLowerCase().replace(/[^a-z0-9]/g, '');
-          const isRefName = REFERENCE_FIELDS.has(lower);
-          const sensitive = !isRefName && (SENSITIVE_FIELDS.some((f) => lower.includes(f)) || /(?:^|\.)buildEnv$/.test(p));
-          if (sensitive && typeof val === 'string' && val !== '') {
-            hits.push({ path: p === '' ? k : `${p}.${k}`, field: k });
-            out[k] = ''; // 值剥离为空串（保留字段名与位置，供「需补录」提示）
-            continue;
-          }
-          out[k] = walk(val, p === '' ? k : `${p}.${k}`);
-        }
-        return out;
-      };
-      return { sanitized: walk(data, ''), hits };
-    },
-  };
+  return { scanAndRedact };
 }
 
 /* ---------------- G-09：文件类分区文本级扫描（只报告，绝不改写） ---------------- */
@@ -149,7 +118,7 @@ function looksBinary(bytes: Uint8Array): boolean {
  *  - 二进制文件（含 NUL）跳过：文本扫描对它无意义且必然误报；
  *  - 单文件上限 `FILE_SECTION_SCAN_MAX_BYTES`、累计上限 `FILE_SECTION_SCAN_TOTAL_BUDGET_BYTES`：
  *    超限即停止扫描（不是停止导出），被跳过的部分不产生命中也不产生告警；
- *  - scanner 未实现 `scanText`（如 core 内置的字段名黑名单 defaultSecretScanner）→ 返回空，
+ *  - scanner 未实现 `scanText`（如 core 内置的 defaultSecretScanner）→ 返回空，
  *    行为与修复前一致（生产路径注入的是含 scanText 的强化扫描器）。
  *
  * 返回命中清单，`path` 为「分区内文件相对路径」，`field` 为 `line:N`（值永不外泄）。
