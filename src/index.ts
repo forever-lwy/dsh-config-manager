@@ -16,9 +16,9 @@
  *   $DSH_HOME files        -> FileSystemFacade    (node:fs, home-relative)
  *   resolveDshHome()       -> homeDir             (@deepseek-ai/dsh-home-paths)
  *
- * Security posture (mirrors the verified @linxin666/dsh-ssh@0.1.12 routes):
- *  - the trust fence is installed once in the kit (loopback/same-origin → 403, method
- *    allowlist → 405); it — not the DSH cookie — is the auth boundary: DEVELOPERS.md §认证边界;
+ * Security posture
+ *  - the kit requires an authenticated owner Peer on DSH 0.3 and retains
+ *    the loopback and delegated request checks on older hosts;
  *  - uploads/exported ZIPs are staged under $DSH_HOME/dsh-config-manager/{tmp,exports}
  *    and every `path`/`zipPath` reference is confined to those roots;
  *  - the encryption password is in-memory only: used to derive the AES-256-GCM
@@ -50,13 +50,14 @@ import type SettingsProvider from '@deepseek-ai/dsh-settings'
 import type { SettingsDescriptor } from '@deepseek-ai/dsh-settings'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import { dshHomePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
-// Type-only: pull the Cordis Context augmentations (webServer / workspaceRegistry) and the WebRoute contract without any runtime import.
-import type { WebRoute, WebServer } from '@deepseek-ai/dsh-host-webserver'
+// Type-only Cordis Context augmentation.
+import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 
-import { endpoint, registerRoutes, requireJsonObject, writeJson, readJsonBody, errorMessage, writeMutationError } from './routes/kit.ts'
+import { type WebRoute, endpoint, registerRoutes, requireJsonObject, writeJson, readJsonBody, errorMessage, writeMutationError } from './routes/kit.ts'
 // 备份包专用 ZIP 限额（2 GiB）：只有本插件自己的备份包走它，外部来源 ZIP 仍守 DEFAULT（utils/zip.ts）
 import { BUNDLE_ZIP_LIMITS, type ZipSafetyLimits } from './utils/zip.ts'
 import { installHostRequestTrust } from './routes/request-trust.ts'
+import type { SessionExportConnection } from './routes/session-export.ts'
 import { buildRoutes } from './routes/index.ts'
 import { createAgentToolDeps } from './routes/model-tools-deps.ts'
 import { Exporter, FileSnapshotStore, Importer, verifySnapshot } from './core/index.ts'
@@ -203,7 +204,7 @@ export const name = 'config-manager'
 export const inject = ['settings', 'credentials']
 
 /** Plugin version, kept in sync with package.json ("version"). */
-export const PLUGIN_VERSION = '0.14.1'
+export const PLUGIN_VERSION = '0.14.2'
 
 /** Plugin own package name — excluded from its own exported plugins list. */
 const PLUGIN_NAME = '@forever-lwy/dsh-config-manager'
@@ -1615,6 +1616,8 @@ export class ConfigManagerHostContext implements HostContext {
    * 绝不拿它去访问外部网络（插件对外的网络调用有各自的既有通道）。
    */
   fetch?: (input: string, init: RequestInit) => Promise<Response>
+  /** 新版按请求取得共享 API 通道，沿用该请求获准的 Peer。 */
+  readonly sessionExportConnection: () => SessionExportConnection | undefined
   /** 本实例 web 监听端口（webServer 就绪前为 undefined → 探测不发请求、如实降级）。 */
   webPort?: number
 
@@ -1687,7 +1690,8 @@ export class ConfigManagerHostContext implements HostContext {
     this.osHomeDir = homedir()
     this.homeFs = new DshFileSystemFacade(this.osHomeDir, this.msg)
     this.sessions = new DshSessionStoreFacade(ctx, homeDir, this.msg, this.log)
-    // F-2：Cordis 的 fetch 服务（DSH 自己在用它转发 /api）。缺省回落进程全局 fetch（Node ≥18 恒有）。
+    this.sessionExportConnection = () => readService<SessionExportConnection>(ctx, 'connection')
+    // 旧版双参 WebRoute 的本机自请求。
     const fetchService = readService<unknown>(ctx, 'fetch')
     const fetchImpl = typeof fetchService === 'function' ? fetchService : globalThis.fetch
     if (typeof fetchImpl === 'function') {

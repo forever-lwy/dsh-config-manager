@@ -1,6 +1,6 @@
 {
   "name": "@forever-lwy/dsh-config-manager",
-  "version": "0.14.1",
+  "version": "0.14.2",
   "license": "MIT",
   "description": "Backup, restore, export, import, migrate and sync your DeepSeek Harness (DSH) configuration: settings, plugins, MCP servers, skills, agent presets and workspaces. One-click migration to another machine. DSH 配置一键备份、恢复、导出、导入、迁移与同步插件。",
   "icon": "./icon.svg",
@@ -114,8 +114,8 @@
     "@deepseek-ai/dsh-settings": ">=0.1.0-rc.6",
     "@deepseek-ai/dsh-system-prompt": ">=0.1.0-rc.6",
     "@deepseek-ai/dsh-tools": ">=0.1.0-rc.6",
-    "react": "^18.2.0",
-    "react-dom": "^18.2.0"
+    "react": "^18.2.0 || ^19.3.1",
+    "react-dom": "^18.2.0 || ^19.3.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-agent-presets": {

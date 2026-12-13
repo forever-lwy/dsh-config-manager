@@ -45,11 +45,11 @@ DSH 不回读已写入的凭据明文，插件也无法凭 ref 反查值。因�
 ⇒ gist 通道无法做条件写，只能「写后复核 + 有界重做（≤3 轮，冲突抛 index-conflict）」缓解。
 **残余窗口关不上**：别人恰好在你「重读索引」和「PATCH」之间写入的条目仍会被整体覆盖（被覆盖的只是索引条目，载荷文件不丢，可从历史入口找回）。
 
-## 7. DSH 的 cookie 认证不覆盖本插件的 exact 路由
-> **类型**：前半句（DSH 的 cookie 策略）是**平台行为判断**，属宿主代码、仓内不可证；后半句（exact 表先命中）由 `tests/route/route-parity.test.ts` 钉住。
+## 7. 插件 HTTP 路由的认证边界
 
-DSH 把 cookie 拒绝挂在 `kind:'prefix', path:'/api'` 的 RPC 承载路由上，而派发是 exact 表先命中。
-⇒ 本插件每条 exact 路由的**唯一认证边界是 kit 的访问面围栏**（完整清单的唯一事实源是 `tests/route/route-parity.test.ts` 的 `ROUTE_SNAPSHOT`）：回环请求直接放行，回环之外委托宿主 `connection.requestRejection`（Host/bind 地址 + Origin 同源 + dsh web 会话 cookie；委托拿不到时退回严格回环）。插件自身不做会话校验 ⇒ 经代理/隧道暴露时必须另加认证，不能指望宿主。
+- DSH 0.3.0-rc.1 将来源校验与认证应用到所有已注册的管理路由。kit 声明 `auth: 'required'`，仅接受宿主传来的活动 owner Peer，本机访问也必须登录。
+- DSH 0.2.2-rc.5 的通用 `/api` 前缀认证不覆盖插件的独立路由。旧版两参调用中，kit 允许满足回环和同源条件的本地请求，其他请求交给宿主 `connection.requestRejection` 核验，缺失或抛错时拒绝。本机其他进程可能在无会话的情况下调用这些接口。会话 ZIP 导出仍需宿主验证原请求，回环也一样。
+- 经代理或隧道对外提供服务时仍应保留代理认证。版本取证与复现入口见 [安全与凭据](../evidence/security-and-credentials.md)。
 
 ## 8. 分区载荷版本只能「硬失败」，没有降级读取
 读写器遇到不认识的载荷版本必须报错，而不是尽力解析：半解析的备份比拒绝更危险。

@@ -28,6 +28,13 @@ This file records release highlights of dsh-config-manager (bilingual: 中文 + 
 
 ## [Unreleased]
 
+### 🐛 修复 · Fixed
+
+- **配置面板** 在 DSH 0.3 上支持已登录的所有者通过受信任的反向代理或局域网访问。
+  **Configuration panel** now works for signed-in owners on trusted networks and reverse proxies in DSH 0.3.
+- **会话日志导出** 在 DSH 0.2.2 和 0.3 上沿用当前所有者会话检查可用性并下载 ZIP。
+  **Session log exports** use the current owner session to check availability and download ZIP files on DSH 0.2.2 and 0.3.
+
 ## [0.14.1] - 2026-12-12
 
 > **多源搜索的凭据引用在跨设备同步后不再被清空。**

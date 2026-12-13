@@ -650,14 +650,14 @@ dsh-config-manager web            # starts it and opens your browser (the termin
 
 ### 🔒 Opening the panel from another machine (LAN / tunnel)
 
-The panel's API is fenced: every `/api/dsh-config-manager/*` request is accepted only from **loopback** (`127.0.0.1` / `localhost`), or from an address and session the host itself already trusts.
+On DSH 0.3.0-rc.1, sign in as the owner before opening the panel, even on localhost. DSH validates the host and origin. The panel checks that the authenticated owner session is still active. DSH 0.2.2-rc.5 retains its local loopback checks and delegates remote requests to the host. Session ZIP downloads require owner authentication on both versions.
 
 ```bash
 # recommended: keep the host on loopback and tunnel in
 ssh -L 3080:127.0.0.1:3080 you@server   # then open http://localhost:3080
 ```
 
-- **Why it is fenced:** these endpoints read and write local files, credentials-backed sync settings and snapshots. Loopback requests are let through; anything else is decided by the host itself (Host / bind address, same-origin, and a signed `dsh-auth` session cookie). The plugin never validates sessions on its own, so a proxy or tunnel in front of it still needs its own auth.
+- **Keep authentication enabled on a proxy or tunnel.** These endpoints read and write local files, sync settings and snapshots.
 - **`dsh web --host <LAN address>`:** the page itself loads from another machine, but the panel then only works if the host trusts that address **and** the browser carries a signed `dsh-auth` session cookie. `--host` takes one concrete interface address — wildcard addresses such as `0.0.0.0` are rejected by the host. Behind a proxy, add the authority the browser uses with `--trusted-host <authority>` (repeatable, `host` or `host:port`); `--public-url` advertises a URL but grants no trust.
 - **What you see when it is not allowed:** a single **“This page cannot read local data from its current address”** banner with the page's origin and the fix — not a generic “5 requests failed”, and no useless Retry button.
 - **Not affected:** the CLI (`dsh-config-manager …`) and the agent tools (`config_backup`, `config_list_snapshots`, `config_sync_*`) never go through this fence.

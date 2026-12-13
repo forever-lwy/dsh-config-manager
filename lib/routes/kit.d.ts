@@ -25,11 +25,19 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 /** 路由匹配方式：exact 逐字匹配；prefix 匹配 p 与 p/<任意>（与 DSH webServer.register 契约一致）。 */
 export type WebRouteKind = 'exact' | 'prefix';
-/** 一条已注册路由（结构等价于 @deepseek-ai/dsh-host-webserver 的 WebRoute）。 */
+/** 由宿主在认证和来源校验后传入，绝不从 HTTP 字段构造。 */
+export interface RoutePeer {
+    readonly principal: {
+        readonly kind: string;
+    };
+    readonly signal: AbortSignal;
+}
+/** 兼容旧宿主的两参 handler 和新宿主的三参 handler。 */
 export interface WebRoute {
     kind: WebRouteKind;
     path: string;
-    handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+    auth?: 'required';
+    handler: EndpointHandler;
 }
 /** 本路由族使用的方法（前缀路由按 path 分发，因此只做粗粒度白名单）。 */
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
@@ -50,7 +58,7 @@ export interface EndpointSpec {
     errorRenderer?: (res: ServerResponse, status: number, message: string) => void;
 }
 /** 端点 handler：围栏与方法判定已由 kit 完成，body 解析按需调用本文件的 readJsonBody。 */
-export type EndpointHandler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+export type EndpointHandler = (req: IncomingMessage, res: ServerResponse, peer?: RoutePeer) => void | Promise<void>;
 /** kit 产出的路由上挂的声明信息（供注册点兜底断言与 route-parity 测试读取）。 */
 export declare const ROUTE_SPEC: unique symbol;
 /**
@@ -126,7 +134,7 @@ export interface RequestRejection {
     code: string;
 }
 /**
- * **非回环**请求的外部信任判定。
+ * 旧宿主**非回环**请求的外部信任判定。
  *
  * 只在 isLoopbackRequest() 不成立时才会被调用（见 requestRejection），因此
  * 本机 curl / 脚本 / 单测的既有行为与改造前逐字一致。
@@ -139,7 +147,7 @@ export type RequestTrustResolver = (request: IncomingMessage) => RequestRejectio
  * 拒掉（403 forbidden: loopback-only），而同一份宿主的 /api 对局域网浏览器是放行的
  * （Host 属于 trustedHosts + 带 dsh-auth 会话 cookie）。
  *
- * 规则：**回环永远先放行**（本机行为不变），回环之外的请求才交给宿主判定。
+ * 旧宿主两参调用先判回环，回环之外的请求才交给宿主判定。
  * 拿不到委托（老宿主 / 独立 CLI 救急台）就退回严格回环 —— 失败方向是「更严」，不是更松。
  *
  * 传 undefined = 卸回严格回环（插件卸载/重载不残留上一实例的信任面）。
@@ -152,9 +160,10 @@ export declare function setRequestTrustResolver(resolver: RequestTrustResolver |
  * 前者 —— 无条件清空会把还活着的那个也抹掉，局域网访问突然退回 403，且现场没有任何报错。
  */
 export declare function clearRequestTrustResolver(resolver: RequestTrustResolver): void;
+export declare function peerRejection(peer: RoutePeer | undefined): RequestRejection | undefined;
 /**
  * 声明一条端点。这是全部路由的**唯一构造入口**：
- * ① 访问面围栏（回环放行；其余交宿主信任面，见 requestRejection）；② 方法白名单（不在白名单 → 405）；
+ * ① 访问面围栏（宿主身份授权或旧版来源判定，见 requestRejection）；② 方法白名单（不在白名单 → 405）；
  * ③ 顶层 try/catch → writeRouteError（异常绝不再落到 webserver 的空体 400 兜底）。
  */
 export declare function endpoint(spec: EndpointSpec, handler: EndpointHandler): WebRoute;

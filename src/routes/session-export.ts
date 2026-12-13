@@ -34,8 +34,9 @@
  * 声明处；围栏、方法判定与顶层异常处理由 `src/routes/kit.ts` 在注册点统一提供。
  */
 
-import { endpoint, RouteError, writeJson } from './kit.ts'
-import type { WebRoute } from './kit.ts'
+import type { IncomingMessage } from 'node:http'
+import { endpoint, peerRejection, RouteError, writeJson } from './kit.ts'
+import type { RoutePeer, WebRoute } from './kit.ts'
 import type { RoutesEnv } from './context.ts'
 
 /* --------------------------------------------------------------- 查询串 */
@@ -52,6 +53,46 @@ export function readIncludeDescendants(raw: string | null): boolean {
 
 /** 宿主可用的 fetch 能力（`ctx.fetch` / 全局 fetch；宿主注入，测试注入替身）。 */
 export type SessionExportFetch = (input: string, init: RequestInit) => Promise<Response>
+
+/** 官方共享 API 通道的最小契约。 */
+export interface SessionExportConnection {
+  admit?(request: IncomingMessage): { peer: RoutePeer } | { rejection: number }
+  createSharedFetchHandler(channel: '/api'): {
+    fetch(request: Request, peer: RoutePeer): Promise<Response>
+  }
+}
+
+/** 进程内派发只复用请求自身获准的 Peer，不复制 Cookie 或借用宿主身份。 */
+function exportFetch(env: RoutesEnv, req: IncomingMessage, admitted?: RoutePeer): SessionExportFetch | undefined {
+  const connection = env.host?.sessionExportConnection?.()
+  if (admitted === undefined && typeof connection?.admit !== 'function') return env.sessionExportFetch
+  if (typeof connection?.createSharedFetchHandler !== 'function') return undefined
+
+  // 0.2.2 的两参 handler 没有 Peer。即使来自回环，读取会话也需原请求通过宿主认证。
+  let peer = admitted
+  if (peer === undefined) {
+    let result
+    try {
+      result = connection.admit?.(req)
+    } catch {
+      throw new RouteError('authentication unavailable', 503)
+    }
+    if (!result) throw new RouteError('authentication unavailable', 503)
+    if ('rejection' in result) {
+      const status = result.rejection === 401 ? 401 : result.rejection === 403 ? 403 : 503
+      throw new RouteError('session export access denied', status)
+    }
+    const rejection = peerRejection(result.peer)
+    if (rejection) throw new RouteError(rejection.message, rejection.status, rejection.code)
+    peer = result.peer
+  }
+
+  const shared = connection.createSharedFetchHandler('/api')
+  return (input, init) => {
+    const signal = init.signal ? AbortSignal.any([peer.signal, init.signal]) : peer.signal
+    return shared.fetch(new Request(input, { method: 'GET', signal }), peer)
+  }
+}
 
 /* ------------------------------------------------------------------ 常量 */
 
@@ -259,17 +300,14 @@ function abortOnClose(res: { once: (event: string, listener: () => void) => unkn
  * 运行期形状有偏差」的路径。
  */
 export function sessionExportRoutes(env: RoutesEnv): WebRoute[] {
-  const {
-    sessionExportFetch,
-    sessionExportPort,
-  } = env
   return [
     // 方法白名单只有 GET：探测与代理两种形态都走 GET（T9-F2 把声明与实现对齐，见上方说明）。
-    endpoint({ path: '/api/dsh-config-manager/session-export', methods: ['GET'] }, async (req, res) => {
+    endpoint({ path: '/api/dsh-config-manager/session-export', methods: ['GET'] }, async (req, res, peer) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
       const sessionId = url.searchParams.get('sessionId')
-      const fetchImpl = sessionExportFetch
-      const port = sessionExportPort
+      // 注册期 web 端口还未就绪，两个 getter 都要等到请求期再读。
+      const fetchImpl = exportFetch(env, req, peer)
+      const port = env.sessionExportPort
       const authority = port === undefined ? LOOPBACK_HOST : LOOPBACK_HOST + ':' + String(port)
       const origin = 'http://' + authority
       if (sessionId === null || sessionId === '') {

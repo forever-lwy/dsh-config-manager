@@ -33,7 +33,8 @@
  * W1：路由只在这里声明一次 —— `endpoint({ path, methods }, handler)` 的 path/methods 就是唯一
  * 声明处；围栏、方法判定与顶层异常处理由 `src/routes/kit.ts` 在注册点统一提供。
  */
-import type { WebRoute } from './kit.ts';
+import type { IncomingMessage } from 'node:http';
+import type { RoutePeer, WebRoute } from './kit.ts';
 import type { RoutesEnv } from './context.ts';
 /** 拼接 DSH 端点的查询串（`sessionId` 必填 + includeDescendants 字面量）。 */
 export declare function sessionExportTargetUrl(sessionId: string, includeDescendants: boolean): string;
@@ -41,6 +42,17 @@ export declare function sessionExportTargetUrl(sessionId: string, includeDescend
 export declare function readIncludeDescendants(raw: string | null): boolean;
 /** 宿主可用的 fetch 能力（`ctx.fetch` / 全局 fetch；宿主注入，测试注入替身）。 */
 export type SessionExportFetch = (input: string, init: RequestInit) => Promise<Response>;
+/** 官方共享 API 通道的最小契约。 */
+export interface SessionExportConnection {
+    admit?(request: IncomingMessage): {
+        peer: RoutePeer;
+    } | {
+        rejection: number;
+    };
+    createSharedFetchHandler(channel: '/api'): {
+        fetch(request: Request, peer: RoutePeer): Promise<Response>;
+    };
+}
 /** DSH 官方端点（exact Fetch 路由；与宿主同源 → 同 cookie）。 */
 export declare const SESSION_EXPORT_PATH = "/api/session.export";
 /** 探测用的「不存在」会话 id（只读、无副作用；DSH 对不存在的会话回 404 `session not found`）。 */

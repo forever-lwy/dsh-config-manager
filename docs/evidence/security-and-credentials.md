@@ -3,6 +3,14 @@
 > 本文件是**经验/证据**：真机事故、量化数据、复现与复核脚本；**规则本体在 `AGENTS.md`**（对应小节读取）。
 > 条目结构：每个 `###` 是原 `AGENTS.md` 的一条完整条目（逐字搬迁，未改写）。域 → 规则 的对应表见 `docs/evidence/README.md`。
 
+## DSH 0.3 的配置面板准入与会话导出
+
+在 0.2.2-rc.5，`dsh-host-webserver/src/index.ts` 只给 handler 传 req 和 res。0.3.0-rc.1 的同一位置先执行 `webserver/authorize`，以 `auth: 'required'` 要求活动 Peer，随后将它作为第三个实参传入。Host 和 Origin 的判定见 `dsh-client-connection/src/rpc-host.ts`。旧的 `connection.requestRejection` 已移除，继续在非回环请求上寻找它会误报 `loopback-only`。插件的管理路由只接受 owner，拒绝缺失、失效和其他角色的 Peer，包括宿主从回环转入的请求。
+
+官方 `/api/session.export` 也要求认证。0.2.2-rc.5 的 handler 没有 Peer，因此导出时需要对原请求调用 `connection.admit(req)`，回环也一样。面板只能把原请求获准的 Peer 传给 `createSharedFetchHandler('/api')`，无需读写 Cookie。浏览器断开或 Peer 失效时中止导出。端口在装配路由表之后才就绪，因此探测和下载都在请求时读取它。
+
+回归见 `tests/route/request-trust.test.ts` 和 `tests/route/session-export-routes.test.ts`。
+
 ## 同步「导出密钥」= 独立密文凭据载荷
 
 - **同步「导出密钥」= 独立密文凭据载荷**（issue #38）：`includeSecrets=true` 时 `.credentials.yaml` 原文加密为 `SyncSnapshot.credentials`（**绝不进 `sections`**，那是 `FORBIDDEN_SECTIONS` 结构性拒绝分区），拉取侧解密为 `Map<ref,value>` → `MissingSecret` 计划项 → `decryptedCredentials` → `credentials.set`。读不到/为空必须**显式告警**（不得静默成功）；`includeSecrets ⇒ encrypt` 与「非加密快照声明 containsSecrets 即拒绝」两条不放宽；该 Map 只存进程内存（存值不存密码），随同步会话 TTL/消费/取消消失。

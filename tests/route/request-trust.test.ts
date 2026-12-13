@@ -229,3 +229,42 @@ test('安装器：旧实例清理不抹掉新实例的委托（插件重载 / bu
   assert.match(res.body, /untrusted-authority/, '应仍是新实例的判定，而不是被旧实例清理抹回 loopback-only');
   disposers[1]!();
 });
+
+test('新版宿主认证的 owner 可从受信域名访问，且保留调用者身份和方法限制', async () => {
+  const peer = { principal: { kind: 'owner' }, signal: new AbortController().signal };
+  const req = fakeRequest({ host: 'dsh.example.test', origin: 'https://dsh.example.test' });
+  let called = 0;
+  const route = endpoint({ path: '/x', methods: ['GET'] }, (_req, _res, admitted) => {
+    assert.equal(admitted, peer);
+    called++;
+  });
+  assert.equal(route.auth, 'required');
+  await route.handler(req, fakeResponse().res, peer);
+  assert.equal(called, 1);
+  const res = fakeResponse();
+  req.method = 'POST';
+  await route.handler(req, res.res, peer);
+  assert.equal(res.status, 405);
+  assert.equal(called, 1);
+});
+
+test('新版身份缺失、撤销或非 owner 不得回退到回环或旧宿主放行路径', async () => {
+  const controller = new AbortController();
+  const owner = { principal: { kind: 'owner' }, signal: controller.signal };
+  const guest = { principal: { kind: 'guest' }, signal: new AbortController().signal };
+  const route = endpoint({ path: '/x', methods: ['GET'] }, () => assert.fail('rejected request'));
+  controller.abort();
+  setRequestTrustResolver(() => undefined);
+  try {
+    for (const req of [fakeRequest({ address: '127.0.0.1', host: 'localhost' }), lanRequest()]) {
+      for (const [peer, status] of [[owner, 401], [undefined, 401], [guest, 403]] as const) {
+        const res = fakeResponse();
+        await route.handler(req, res.res, peer);
+        assert.equal(res.status, status);
+        assert.equal(JSON.parse(res.body).code, status === 401 ? 'browser-session' : 'owner-required');
+      }
+    }
+  } finally {
+    setRequestTrustResolver(undefined);
+  }
+});

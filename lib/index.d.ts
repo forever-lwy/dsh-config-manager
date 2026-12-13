@@ -16,9 +16,9 @@
  *   $DSH_HOME files        -> FileSystemFacade    (node:fs, home-relative)
  *   resolveDshHome()       -> homeDir             (@deepseek-ai/dsh-home-paths)
  *
- * Security posture (mirrors the verified @linxin666/dsh-ssh@0.1.12 routes):
- *  - the trust fence is installed once in the kit (loopback/same-origin → 403, method
- *    allowlist → 405); it — not the DSH cookie — is the auth boundary: DEVELOPERS.md §认证边界;
+ * Security posture
+ *  - the kit requires an authenticated owner Peer on DSH 0.3 and retains
+ *    the loopback and delegated request checks on older hosts;
  *  - uploads/exported ZIPs are staged under $DSH_HOME/dsh-config-manager/{tmp,exports}
  *    and every `path`/`zipPath` reference is confined to those roots;
  *  - the encryption password is in-memory only: used to derive the AES-256-GCM
@@ -38,6 +38,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Context } from '@deepseek-ai/cordis';
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials';
 import { type ZipSafetyLimits } from './utils/zip.ts';
+import type { SessionExportConnection } from './routes/session-export.ts';
 import { Importer } from './core/index.ts';
 import { DshProfileLauncher, DshProfileManager, DshProfileRuntimeRegistry } from './profiles/index.ts';
 import { type BootSafetyReport } from './core/boot-safety.ts';
@@ -79,7 +80,7 @@ export declare const name = "config-manager";
 /** Services required before the engine can mount (present in every profile). */
 export declare const inject: string[];
 /** Plugin version, kept in sync with package.json ("version"). */
-export declare const PLUGIN_VERSION = "0.14.1";
+export declare const PLUGIN_VERSION = "0.14.2";
 /**
  * Star 引导弹窗指向的 GitHub 仓库（用户引导点 Star 的目标）。
  * 与 package.json 的 repository 字段保持一致；界面不可改（硬编码，参照
@@ -578,6 +579,8 @@ export declare class ConfigManagerHostContext implements HostContext {
      * 绝不拿它去访问外部网络（插件对外的网络调用有各自的既有通道）。
      */
     fetch?: (input: string, init: RequestInit) => Promise<Response>;
+    /** 新版按请求取得共享 API 通道，沿用该请求获准的 Peer。 */
+    readonly sessionExportConnection: () => SessionExportConnection | undefined;
     /** 本实例 web 监听端口（webServer 就绪前为 undefined → 探测不发请求、如实降级）。 */
     webPort?: number;
     constructor(ctx: Context, homeDir: string, profile: string);

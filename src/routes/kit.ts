@@ -23,7 +23,7 @@
  * @deepseek-ai/* 只能出现在 src/index.ts 与 src/client/（见 tests/architecture-boundaries.test.ts）。
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { LOOPBACK_ONLY_CODE } from '../core/access-mode.ts'
+import { BROWSER_SESSION_CODE, LOOPBACK_ONLY_CODE } from '../core/access-mode.ts'
 import { invalidateEngineLocale } from '../core/engine-locale.ts'
 import { TransactionRecoveryRequiredError } from '../core/phase3-host.ts'
 import { EnvironmentLockUnavailableError } from '../utils/env-lock.ts'
@@ -34,11 +34,18 @@ import { engineMsg } from './messages.ts'
 /** 路由匹配方式：exact 逐字匹配；prefix 匹配 p 与 p/<任意>（与 DSH webServer.register 契约一致）。 */
 export type WebRouteKind = 'exact' | 'prefix'
 
-/** 一条已注册路由（结构等价于 @deepseek-ai/dsh-host-webserver 的 WebRoute）。 */
+/** 由宿主在认证和来源校验后传入，绝不从 HTTP 字段构造。 */
+export interface RoutePeer {
+  readonly principal: { readonly kind: string }
+  readonly signal: AbortSignal
+}
+
+/** 兼容旧宿主的两参 handler 和新宿主的三参 handler。 */
 export interface WebRoute {
   kind: WebRouteKind
   path: string
-  handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
+  auth?: 'required'
+  handler: EndpointHandler
 }
 
 /** 本路由族使用的方法（前缀路由按 path 分发，因此只做粗粒度白名单）。 */
@@ -62,7 +69,7 @@ export interface EndpointSpec {
 }
 
 /** 端点 handler：围栏与方法判定已由 kit 完成，body 解析按需调用本文件的 readJsonBody。 */
-export type EndpointHandler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
+export type EndpointHandler = (req: IncomingMessage, res: ServerResponse, peer?: RoutePeer) => void | Promise<void>
 
 /** kit 产出的路由上挂的声明信息（供注册点兜底断言与 route-parity 测试读取）。 */
 export const ROUTE_SPEC: unique symbol = Symbol('dsh-config-manager.routeSpec')
@@ -240,7 +247,7 @@ export interface RequestRejection {
 }
 
 /**
- * **非回环**请求的外部信任判定。
+ * 旧宿主**非回环**请求的外部信任判定。
  *
  * 只在 isLoopbackRequest() 不成立时才会被调用（见 requestRejection），因此
  * 本机 curl / 脚本 / 单测的既有行为与改造前逐字一致。
@@ -263,7 +270,7 @@ let delegatedTrust: RequestTrustResolver | undefined
  * 拒掉（403 forbidden: loopback-only），而同一份宿主的 /api 对局域网浏览器是放行的
  * （Host 属于 trustedHosts + 带 dsh-auth 会话 cookie）。
  *
- * 规则：**回环永远先放行**（本机行为不变），回环之外的请求才交给宿主判定。
+ * 旧宿主两参调用先判回环，回环之外的请求才交给宿主判定。
  * 拿不到委托（老宿主 / 独立 CLI 救急台）就退回严格回环 —— 失败方向是「更严」，不是更松。
  *
  * 传 undefined = 卸回严格回环（插件卸载/重载不残留上一实例的信任面）。
@@ -282,8 +289,23 @@ export function clearRequestTrustResolver(resolver: RequestTrustResolver): void 
   if (delegatedTrust === resolver) delegatedTrust = undefined
 }
 
+/* 管理路由及会话导出都必须校验请求本身获准的 Peer。 */
+export function peerRejection(peer: RoutePeer | undefined): RequestRejection | undefined {
+  if (peer?.signal?.aborted !== false) {
+    return { status: 401, message: 'unauthorized: browser-session', code: BROWSER_SESSION_CODE }
+  }
+  if (peer.principal?.kind !== 'owner') {
+    return { status: 403, message: 'forbidden: owner required', code: 'owner-required' }
+  }
+  return undefined
+}
+
 /** 请求级信任判定（endpoint 的唯一围栏口径）。 */
-function requestRejection(request: IncomingMessage): RequestRejection | undefined {
+function requestRejection(request: IncomingMessage, admission: [peer?: RoutePeer]): RequestRejection | undefined {
+  // 0.3 的 WebServer 先验证 Host、Origin 与登录状态，再将认证结果作为第三个实参传入。
+  // 即使请求来自回环，缺失、过期及非 owner 的身份也不能降级走旧版委托。
+  if (admission.length > 0) return peerRejection(admission[0])
+  // 0.2.2 与离线救急台只传 req、res。
   if (isLoopbackRequest(request)) return undefined
   return delegatedTrust === undefined ? LOOPBACK_REJECTION : delegatedTrust(request)
 }
@@ -292,18 +314,19 @@ function requestRejection(request: IncomingMessage): RequestRejection | undefine
 
 /**
  * 声明一条端点。这是全部路由的**唯一构造入口**：
- * ① 访问面围栏（回环放行；其余交宿主信任面，见 requestRejection）；② 方法白名单（不在白名单 → 405）；
+ * ① 访问面围栏（宿主身份授权或旧版来源判定，见 requestRejection）；② 方法白名单（不在白名单 → 405）；
  * ③ 顶层 try/catch → writeRouteError（异常绝不再落到 webserver 的空体 400 兜底）。
  */
 export function endpoint(spec: EndpointSpec, handler: EndpointHandler): WebRoute {
   const route: WebRoute = {
     kind: spec.kind ?? 'exact',
     path: spec.path,
-    handler: async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    auth: 'required',
+    handler: async (req, res, ...admission): Promise<void> => {
       // 「英文界面零中文」（t6）：请求入口强制失效语言缓存 —— 用户切语言后**下一次请求**就必须拿到新语言。
       // 不接也有 LANGUAGE_TTL_MS=1000 的兜底上界；TTL 只给调度器/后台任务这类非请求路径用。
       invalidateEngineLocale()
-      const rejection = requestRejection(req)
+      const rejection = requestRejection(req, admission)
       if (rejection !== undefined) {
         writeJsonError(res, rejection.status, rejection.message, rejection.code)
         return
@@ -313,7 +336,7 @@ export function endpoint(spec: EndpointSpec, handler: EndpointHandler): WebRoute
         return
       }
       try {
-        await handler(req, res)
+        await handler(req, res, ...admission)
       } catch (error) {
         // 预期错误走 RouteError（带 status/code），其余 500 —— 与旧路由的内联出口逐条对齐。
         if (spec.errorRenderer !== undefined) {

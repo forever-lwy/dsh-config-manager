@@ -43,11 +43,9 @@ src/
 
 **安全不变量**：Secret 默认不导出 / 导入前强制快照 / Dry Run 零写入 / 冲突不默认覆盖 / ZIP 视为不可信输入 / 日志全程脱敏。
 
-## 🔐 插件 API 的真实认证边界（W2，2026-09 实测）
+## 🔐 插件 API 的真实认证边界
 
-> 下移自 `AGENTS.md` §🏗️ 架构心智：这里是完整论证与证据；规则句仍留在 AGENTS.md。
-
-- **插件 HTTP API 的真实认证边界 = kit 的围栏，不是 DSH 的 cookie**（W2；规则判据见 `AGENTS.md` §🏗️ 架构心智，路由守卫的活文档见 `docs/overview.md` 与 `docs/known-issues/known-gaps.md` G-01/G-02；下面的实测打点出自**只读冻结存档** `docs/archive/2026-10-known-pitfalls.md`）：DSH 的 browser-session cookie 拒绝只挂在 **`kind:'prefix'`、`path:'/api'` 的 RPC 承载路由**上（源码行号见 `docs/archive/2026-10-known-pitfalls.md`「t93 容量腾挪」§1），而 host-webserver 的派发顺序是 **exact 表先命中**。本插件的全部 exact 路由（口径见 parity 快照）都命中 exact 或更长的私有 prefix，**永不进入** DSH 的 `/api` 认证路由——实测打点见 `docs/archive/2026-10-known-pitfalls.md`「t93 容量腾挪」§1。**影响面**：本机任意非浏览器进程（含本机其它本地用户）**无 token/cookie 即可调用全部 exact 路由**（含破坏性路由，清单见 known-pitfalls）；**远程/LAN 来源**被 kit 的 `remoteAddress ∈ {127.0.0.1, ::1, ::ffff:127.0.0.1}` 判定挡掉，**浏览器跨站 CSRF** 被同源/Host 围栏挡掉——**围栏确实在生效，不得把这条写成「插件 API 无认证」**。两个不得误解的推论：① **不得把 DSH 会话认证当作插件 API 的兜底**——认证挂在通用 prefix 路由 `/api` 上 + exact 优先的派发顺序是**平台级性质**，任何在 `/api` 下注册 exact 路由的 DSH 插件同理；插件 API 的边界只能是 kit 的 `endpoint()` 围栏。② 若将来要在**共享机器**或**经本机代理/隧道转发**（非回环来源、`trustedHosts`/LAN 绑定）的场景暴露插件 API，**必须**在 kit 里自行对接认证（方向：在 `endpoint()` 注册点统一加一道校验，勿逐路由散写），届时应重新评级本条的残余风险。**复核路径**见 `docs/archive/2026-10-known-pitfalls.md`「t93 容量腾挪」§1（含 DSH 源码位置与 `outputs/e2e-w2/run-e2e.ps1 -Strict`）。
+DSH 0.3.0-rc.1 会为已注册的管理路由验证来源和登录。kit 在所有入口统一要求活动 owner Peer，包含回环访问。DSH 0.2.2-rc.5 只传请求和响应，回环检查及非回环委托仍在 kit 完成。代理认证应当保留。两代宿主的调用差异和测试见 [安全与凭据](docs/evidence/security-and-credentials.md)。
 
 ## 🚀 自动发布（npm + GitHub Release）
 

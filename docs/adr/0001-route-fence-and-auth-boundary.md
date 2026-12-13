@@ -45,6 +45,10 @@
 
 结论不变：插件仍不自己做会话校验，经代理/隧道暴露仍须在注册点补认证；独立救急台 `src/cli/web/server.ts` 继续只绑 `127.0.0.1` 并直调 `isLoopbackRequest`。
 
+## 更新（2026-12-13，DSH 0.3.0-rc.1）
+
+以上两段式规则保留给旧版两参调用。新版 WebServer 认证覆盖 exact 和 prefix 路由，handler 会收到第三个参数 Peer。kit 统一声明 `auth: 'required'` 并验证当前请求的 owner 身份。缺失或已撤销的身份返回 401，其他角色返回 403，均不能回退到两参规则。见 [取证](../evidence/security-and-credentials.md)。
+
 ## 备选方案（未采纳）
 
 - **每条路由自己写检查**：已证明会漂移（见背景）。
