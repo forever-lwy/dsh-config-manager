@@ -1,5 +1,5 @@
 /**
- * 宿主信任面委托（issue #126）：把「回环之外还能不能访问内嵌面板」交给 DSH 自己的判定。
+ * 旧版两参 handler 的宿主信任面委托（issue #126）：把「回环之外还能不能访问内嵌面板」交给 DSH 自己的判定。
  *
  * 为什么不是本插件自建一套局域网判据：宿主已经有一份**权威**答案 ——
  * `HostConnectionService.requestRejection(request)`（dsh-client-connection）先判

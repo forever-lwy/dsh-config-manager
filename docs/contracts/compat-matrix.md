@@ -3,8 +3,9 @@
 > 本文件回答一个问题：**本插件支持哪个 DSH 版本区间，以及 DSH 升级时哪一部分会先破。**
 > 所有断言均标注取证位置（`file:line`）或标记为「未验证」。凡未实际读取文件确认的结论一律不写入本文件。
 
-- 适用插件版本：`dsh-config-manager@0.14.1`（本 fork 包名为 `@forever-lwy/dsh-config-manager`，与 `package.json`、`src/index.ts` 一致）
+- 适用插件版本：`dsh-config-manager@0.14.2`（本 fork 包名为 `@forever-lwy/dsh-config-manager`，与 `package.json`、`src/index.ts` 一致）
 - 本 fork 构建与回归基线：DSH `0.2.2-rc.5`；`engines.dsh = "*"`，DSH peer 只保留开放下限；下文保留上游历史取证。
+- DSH `0.3.0-rc.1` 的 Web 路由使用 owner Peer，旧版仍使用两参检查。对应实现和测试见 `src/routes/kit.ts`、`tests/route/request-trust.test.ts`。会话日志代理通过共享 API 通道传递当前 Peer，见 `src/routes/session-export.ts` 和 `tests/route/session-export-routes.test.ts`。
 - 取证环境：Windows，Node `v24.13.0`，npm `11.19.0`
 - 本机 DSH 部署：`@deepseek-ai/dsh@0.1.5-rc.1`（`D:\Apps\nodejs\node_global\node_modules\@deepseek-ai\dsh\package.json`）
 - 兼容闸取证（2026-09-28，issue #53）：另从 npm 取 `@deepseek-ai/dsh-app-boot@0.2.0-rc.1`、`@deepseek-ai/dsh@0.1.7-rc.2` 与 `@deepseek-ai/dsh@0.2.0-rc.1` 的 tarball 逐字读源码，并用 app-boot 导出的 `evaluatePluginCompatibility` 对**本插件的 manifest** 真跑判定（结果见 §3.3）

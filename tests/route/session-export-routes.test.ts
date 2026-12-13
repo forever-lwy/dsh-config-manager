@@ -416,3 +416,108 @@ test('结构不变量：只声明一条路由（GET），且经 endpoint() 注�
   assert.deepEqual([...spec.methods], ['GET']);
   assert.equal(spec.kind, 'exact');
 });
+
+test('新版探测和下载沿用当前 owner Peer，监听端口在请求时读取，绝不转发请求凭据', async () => {
+  const peer = { principal: { kind: 'owner' }, signal: new AbortController().signal };
+  let port: number | undefined;
+  let calls = 0;
+  const [route] = sessionExportRoutes({
+    get sessionExportPort() { return port },
+    sessionExportFetch() { assert.fail('must not use unauthenticated HTTP') },
+    host: {
+      sessionExportConnection: () => ({
+        createSharedFetchHandler(channel: string) {
+          assert.equal(channel, '/api');
+          return {
+            async fetch(request: Request, admitted: unknown) {
+              assert.equal(admitted, peer);
+              assert.equal(request.method, 'GET');
+              const url = new URL(request.url);
+              assert.equal(url.port, '3080');
+              assert.equal(url.pathname, SESSION_EXPORT_PATH);
+              assert.equal(request.headers.has('cookie'), false);
+              assert.equal(request.headers.has('authorization'), false);
+              calls++;
+              if (url.searchParams.get('sessionId') === SESSION_EXPORT_PROBE_ID) return new Response(null, { status: 404 });
+              assert.equal(url.searchParams.get('sessionId'), 'test ID');
+              return new Response('zip', { headers: { 'content-type': 'application/zip' } });
+            },
+          };
+        },
+      }),
+    },
+  } as never);
+  assert.ok(route);
+  port = 3080;
+  const probe = fakeResponse();
+  await route.handler(fakeRequest(ROUTE), probe.res, peer);
+  assert.equal(JSON.parse(probe.readBody()).availability, 'available');
+  const req = fakeRequest(ROUTE + '?sessionId=test%20ID');
+  req.headers.cookie = 'fake';
+  req.headers.authorization = 'fake';
+  const zip = fakeResponse();
+  await route.handler(req, zip.res, peer);
+  assert.equal(zip.status, 200);
+  assert.equal(zip.readBody(), 'zip');
+  assert.equal(calls, 2);
+});
+
+test('新版缺少进程内导出通道时不得回退到匿名 HTTP', async () => {
+  const [route] = sessionExportRoutes({
+    sessionExportPort: 3080,
+    sessionExportFetch() { assert.fail('must not use unauthenticated HTTP') },
+    host: { sessionExportConnection: () => undefined },
+  } as never);
+  assert.ok(route);
+  const res = fakeResponse();
+  await route.handler(fakeRequest(ROUTE + '?sessionId=test'), res.res, {
+    principal: { kind: 'owner' }, signal: new AbortController().signal,
+  });
+  assert.equal(res.status, 503);
+});
+
+test('旧宿主按原请求取得导出身份，回环也不能借用宿主身份或绕过认证', async () => {
+  const req = fakeRequest(ROUTE + '?sessionId=local');
+  const owner = { principal: { kind: 'owner' }, signal: new AbortController().signal };
+  let accepted = 0;
+  let answer: unknown = { peer: owner };
+  const [route] = sessionExportRoutes({
+    sessionExportPort: 3080,
+    sessionExportFetch() { assert.fail('no anonymous HTTP fallback') },
+    host: {
+      sessionExportConnection: () => ({
+        admit(original: IncomingMessage) {
+          assert.equal(original, req);
+          if (answer instanceof Error) throw answer;
+          return answer;
+        },
+        createSharedFetchHandler() {
+          return { async fetch(_request: Request, peer: unknown) {
+            accepted++;
+            assert.equal(peer, owner);
+            return new Response('zip');
+          } };
+        },
+      }),
+    },
+  } as never);
+  assert.ok(route);
+  const success = fakeResponse();
+  await route.handler(req, success.res);
+  assert.equal(success.status, 200);
+  assert.equal(success.readBody(), 'zip');
+  for (const [result, status] of [
+    [{ rejection: 401 }, 401],
+    [{ rejection: 403 }, 403],
+    [{ peer: { ...owner, principal: { kind: 'guest' } } }, 403],
+    [{ peer: { ...owner, signal: AbortSignal.abort() } }, 401],
+    [undefined, 503],
+    [new Error('service disposed'), 503],
+  ] as const) {
+    answer = result;
+    const res = fakeResponse();
+    await route.handler(req, res.res);
+    assert.equal(res.status, status);
+  }
+  assert.equal(accepted, 1);
+});

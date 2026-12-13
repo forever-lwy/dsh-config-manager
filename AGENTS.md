@@ -11,7 +11,7 @@
 ### 通用（任何改动）
 - **验证顺序**：`npm run typecheck` → `npm test` →（动 client/样式）`npm run build` →（大改）`npm run smoke`；`TEMP`/`TMP` 只给 build/install（→ `.tmp/buildtmp`，`prepare` 也算），`npm test` 用系统 `TEMP`（判据 → `docs/evidence/git-and-release.md`）；无 lint/format，typecheck 兜底。
 - **版本号按 SemVer 判定**：修复 = PATCH、兼容新增 = MINOR、破公开契约 = MAJOR；`0.1.z` 只放修复，功能进 MINOR；判据与历史保留 → `docs/contributing/versioning.md`。
-- **版本四处同步**：`package.json.version` ≡ `src/index.ts` 的 `PLUGIN_VERSION` ≡ `package-lock.json` 根 version 与 `packages[""].version` ≡ `docs/contracts/compat-matrix.md` 顶部版本声明行；`tests/packaging-contract.test.ts` 的 `V-1` 钉前三处，声明行由 `scripts/check-doc-versions.mjs` 钉住（`npm version` 不会改 `PLUGIN_VERSION`）。
+- **版本同步**要同时更新 `package.json`、`src/index.ts` 的 `PLUGIN_VERSION`、`package-lock.json` 的两个版本字段，以及 `docs/contracts/compat-matrix.md` 和 `docs/contributing/versioning.md` 顶部的版本声明。用 `tests/packaging-contract.test.ts` 和 `scripts/check-doc-versions.mjs` 核对。
 - **发版**：打 `tag v* push` 后全自动（阶段表 → `DEVELOPERS.md`）；前置 = 发布前检查清单（`docs/contributing/versioning.md` §10）+ `CHANGELOG.md` 顶部亮点段；发布成功后按 `.dsh/issue-ledger.md` 的 `awaiting-release` 行回版本号并标 `fixed`。
 - **用户可见的功能/行为/修复同轮进 `CHANGELOG.md` 的 `## [Unreleased]`**（落位见 skill `changelog-writing`）。
 - **git**：工作副本 `origin` 每次跟随 `repoUrl`（含 `--push`，不一致即 `set-url`）；同一工作副本操作一律经 `GitTransport.withWorkdir()`；拉取只许 `fetch` + `merge --ff-only`，禁 `git pull`（坏 FETCH_HEAD ⇒ SAFE MODE）。
@@ -44,7 +44,7 @@
 - **双面插件**：host `src/index.ts`（Cordis `name='config-manager'`，前缀 `/api/dsh-config-manager/*`）；web `src/client/`（React，settings.section），经 api 调 host。
 - **宿主路由只经 kit 的 `endpoint()` + `registerRoutes()`**（围栏与方法白名单在注册点统一包装；未经 kit 的路由注册直接抛错）。
 - 路由源 = `src/index.ts`（窗口守卫**钉住的 7 条**）+ `src/routes/*.ts` 其余 77 条（合计 84 条）；源码级守卫必须扫**全部**路由源。
-- **真实认证边界 = kit 围栏**：回环直接放行；回环之外委托宿主 `connection.requestRejection`（Host/bind 地址 + Origin + dsh web 会话 cookie），拿不到委托（老宿主 / 独立 CLI）退回严格回环。
+- **kit 围栏**：三参 WebRoute 必须有活动 owner Peer；旧两参回环放行，其余委托 `connection.requestRejection`，缺失则拒绝。见 `docs/evidence/security-and-credentials.md`。
 - 推论：**不得把 DSH 会话认证单独当唯一判据，也不得写成「插件 API 无认证」**；经代理/隧道暴露仍须在注册点加认证（判据 → `docs/known-issues/known-limits.md` §7）。
 - **新增一条 API** = 组文件里加 `endpoint({ path, methods }, handler)`；组文件不得 import `../index.ts`，共享工具进 `src/routes/route-support.ts`。
 - **同一 path 只许一条 exact 路由**：一个方法一个 handler 不在注册点表达，靠 handler 内按 `req.method` 分发（真机 webServer 对重复 `(kind, path)` 直接抛错 ⇒ 插件启动失败，只在 `buildRoutes()` 的 `paths.size === routes.length` 断言里才暴露）；判据 → `docs/archive/2026-10-known-pitfalls.md`（迁移历史清理一节）。
