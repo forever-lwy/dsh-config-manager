@@ -1,3 +1,6 @@
+> **@forever-lwy/dsh-config-manager 0.15.0** requires **DSH >=0.4.0-rc.2**. Install via `github:forever-lwy/dsh-config-manager`.
+> 本版移植上游 #262 和 #263 的工作区路径修复。保留本分支的同步引擎、跨机路径映射和加密凭据迁移。
+
 > **forever-lwy fork**: `@forever-lwy/dsh-config-manager`. Source lives on `master`; v* tags build the precompiled `release` branch. With `release` as the repository default, install `github:forever-lwy/dsh-config-manager` and update through dshmarket. Uninstall the unscoped upstream package before installing this fork. Host entry ids and storage keys are retained.
 
 # 🎒 DSH Config Manager

@@ -365,6 +365,7 @@ export interface PluginsFacade {
 
 export interface WorkspaceFacade {
   listRecords(): Promise<WorkspaceRecord[]>;
+  listRecordsWithWarnings?(): Promise<{ records: WorkspaceRecord[]; warnings: string[] }>;
   writeRecord(record: WorkspaceRecord): Promise<void>;
   removeRecord?(id: string): Promise<void>;
   /**

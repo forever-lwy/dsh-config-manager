@@ -1,3 +1,6 @@
+> **@forever-lwy/dsh-config-manager 0.15.0** requires **DSH >=0.4.0-rc.2**. Install via `github:forever-lwy/dsh-config-manager`.
+> 本版移植上游 #262 和 #263 的工作区路径修复。保留本分支的同步引擎、跨机路径映射和加密凭据迁移。
+
 > **forever-lwy 修复版**：包名为 `@forever-lwy/dsh-config-manager`。源码在 `master`，构建产物由 v* 标签触发 Actions 发布到 `release`。默认分支设为 `release` 后，以 `github:forever-lwy/dsh-config-manager` 安装或在 dshmarket 更新。旧无 scope 包需先在界面卸载，再安装本包；宿主行 id 和存储键沿用。
 
 # 🎒 DSH Config Manager
@@ -640,7 +643,7 @@ dsh-config-manager web            # 启动并自动打开浏览器（终端里�
 
 ### 从局域网或反向代理访问配置面板
 
-DSH 0.3.0-rc.1 需要先以所有者身份登录，本机访问也一样。宿主核验访问域名和来源，配置面板只接受有效的所有者会话。DSH 0.2.2-rc.5 沿用本机回环检查，其他请求委托宿主认证。两个版本的会话 ZIP 导出都需要所有者登录。通过反向代理访问时，保留代理认证，并把浏览器使用的域名加入宿主的 `--trusted-host`。
+DSH 0.4.0-rc.2 需要先以所有者身份登录，本机访问也一样。宿主核验访问域名和来源，配置面板只接受有效的所有者会话。DSH 0.2.2-rc.5 沿用本机回环检查，其他请求委托宿主认证。两个版本的会话 ZIP 导出都需要所有者登录。通过反向代理访问时，保留代理认证，并把浏览器使用的域名加入宿主的 `--trusted-host`。
 
 ### 🌐 走代理？(GitHub 登录 / 同步)
 

@@ -1,10 +1,13 @@
+> **@forever-lwy/dsh-config-manager 0.15.0** requires **DSH >=0.4.0-rc.2**. Install via `github:forever-lwy/dsh-config-manager`.
+> 本版移植上游 #262 和 #263 的工作区路径修复。保留本分支的同步引擎、跨机路径映射和加密凭据迁移。
+
 # DSH 兼容矩阵（compat-matrix）
 
 > 本文件回答一个问题：**本插件支持哪个 DSH 版本区间，以及 DSH 升级时哪一部分会先破。**
 > 所有断言均标注取证位置（`file:line`）或标记为「未验证」。凡未实际读取文件确认的结论一律不写入本文件。
 
-- 适用插件版本：`dsh-config-manager@0.14.2`（本 fork 包名为 `@forever-lwy/dsh-config-manager`，与 `package.json`、`src/index.ts` 一致）
-- 本 fork 构建与回归基线：DSH `0.2.2-rc.5`；`engines.dsh = "*"`，DSH peer 只保留开放下限；下文保留上游历史取证。
+- 适用插件版本：`dsh-config-manager@0.15.0`（本 fork 包名为 `@forever-lwy/dsh-config-manager`，与 `package.json`、`src/index.ts` 一致）
+- 本 fork 构建与回归基线为 DSH `0.4.0-rc.2`，`engines.dsh` 与 DSH peer 均为 `>=0.4.0-rc.2`。下文保留上游历史记录。
 - DSH `0.3.0-rc.1` 的 Web 路由使用 owner Peer，旧版仍使用两参检查。对应实现和测试见 `src/routes/kit.ts`、`tests/route/request-trust.test.ts`。会话日志代理通过共享 API 通道传递当前 Peer，见 `src/routes/session-export.ts` 和 `tests/route/session-export-routes.test.ts`。
 - 取证环境：Windows，Node `v24.13.0`，npm `11.19.0`
 - 本机 DSH 部署：`@deepseek-ai/dsh@0.1.5-rc.1`（`D:\Apps\nodejs\node_global\node_modules\@deepseek-ai\dsh\package.json`）

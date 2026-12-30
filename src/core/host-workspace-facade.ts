@@ -7,8 +7,27 @@
 import type { MsgFunc } from './messages.ts'
 import { zhMsg } from './messages.ts'
 import { readService, type ServiceGetter } from './host-service.ts'
+import {
+  resolveWorkspacePath,
+  type WorkspaceEnvironmentStoreLike,
+  type WorkspacePathEntryLike,
+} from './host-session-shapes.ts'
 import type { WorkspaceFacade } from './types.ts'
 import type { WorkspaceRecord } from '../schema/types.ts'
+
+interface WorkspaceListItemLike extends WorkspacePathEntryLike {
+  id: unknown
+  title: string
+  sessionIds: readonly unknown[]
+  createdAt: string
+  updatedAt: string
+}
+
+function formatWorkspacePathFailure(id: string, cause: unknown): string {
+  const base = `workspace '${id}' has no path and defaultEnvironmentId could not be resolved`
+  if (cause === undefined) return base
+  return `${base}: ${cause instanceof Error ? cause.message : String(cause)}`
+}
 
 export class DshWorkspaceFacade implements WorkspaceFacade {
   private readonly ctx: ServiceGetter
@@ -20,10 +39,12 @@ export class DshWorkspaceFacade implements WorkspaceFacade {
   }
 
   private registry(): {
-    list(): { id: unknown; path: string; title: string; sessionIds: readonly unknown[]; createdAt: string; updatedAt: string }[]
+    list(): WorkspaceListItemLike[]
     get(id: unknown): { title: string; setTitle(title: string): Promise<void>; attachSession(sessionId: string): Promise<void> } | undefined
     create(path: string, title?: string): Promise<unknown>
     delete(id: unknown): Promise<boolean>
+    /** DSH v3（0.4.0+）：环境存储，用于按 defaultEnvironmentId 解析主目录 */
+    readonly environments?: WorkspaceEnvironmentStoreLike | null
     /** P2：注册表级归档集（getter；老宿主没有这个属性 → undefined） */
     readonly archivedSessionIds?: readonly unknown[]
     /** P2：归档一个会话（老宿主没有这个方法 → undefined） */
@@ -41,14 +62,49 @@ export class DshWorkspaceFacade implements WorkspaceFacade {
   async listRecords(): Promise<WorkspaceRecord[]> {
     const registry = this.registry()
     if (!registry) return []
-    return registry.list().map((w) => ({
-      id: String(w.id),
-      path: w.path,
-      title: w.title,
-      sessionIds: [...w.sessionIds].map(String),
-      createdAt: w.createdAt,
-      updatedAt: w.updatedAt,
-    }))
+    return registry.list().map((w) => {
+      const id = String(w.id)
+      const resolved = resolveWorkspacePath(registry.environments, w)
+      if (!('path' in resolved)) {
+        const message = formatWorkspacePathFailure(id, resolved.cause)
+        throw resolved.cause !== undefined ? new Error(message, { cause: resolved.cause }) : new Error(message)
+      }
+      return {
+        id,
+        path: resolved.path,
+        title: w.title,
+        sessionIds: [...w.sessionIds].map(String),
+        createdAt: w.createdAt,
+        updatedAt: w.updatedAt,
+      }
+    })
+  }
+
+  async listRecordsWithWarnings(): Promise<{ records: WorkspaceRecord[]; warnings: string[] }> {
+    const registry = this.registry()
+    if (!registry) return { records: [], warnings: [] }
+    const records: WorkspaceRecord[] = []
+    const warnings: string[] = []
+    for (const w of registry.list()) {
+      const id = String(w.id)
+      const resolved = resolveWorkspacePath(registry.environments, w)
+      if (!('path' in resolved)) {
+        warnings.push(this.msg('host.workspaceSkippedUnresolvable', {
+          id,
+          reason: formatWorkspacePathFailure(id, resolved.cause),
+        }))
+        continue
+      }
+      records.push({
+        id,
+        path: resolved.path,
+        title: w.title,
+        sessionIds: [...w.sessionIds].map(String),
+        createdAt: w.createdAt,
+        updatedAt: w.updatedAt,
+      })
+    }
+    return { records, warnings }
   }
 
   async writeRecord(record: WorkspaceRecord): Promise<void> {

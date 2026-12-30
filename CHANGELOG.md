@@ -35,6 +35,11 @@ This file records release highlights of dsh-config-manager (bilingual: 中文 + 
 - **会话日志导出** 在 DSH 0.2.2 和 0.3 上沿用当前所有者会话检查可用性并下载 ZIP。
   **Session log exports** use the current owner session to check availability and download ZIP files on DSH 0.2.2 and 0.3.
 
+## [0.15.0] - 2026-12-30
+
+- 要求 DSH 0.4.0-rc.2 或更新版本。工作区导出与会话归属通过默认环境定位主目录，遇到不可用的环境时报告具体工作区。
+- Requires DSH 0.4.0-rc.2 or newer. Resolve workspace directories from the default environment for exports and session attachment.
+
 ## [0.14.1] - 2026-12-12
 
 > **多源搜索的凭据引用在跨设备同步后不再被清空。**
