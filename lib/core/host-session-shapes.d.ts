@@ -91,11 +91,42 @@ export interface SessionForkController {
         atSeq: number;
     }) => Promise<unknown>;
 }
+export interface WorkspaceEnvironmentLike {
+    readonly resources?: readonly {
+        readonly kind?: unknown;
+        readonly path?: unknown;
+    }[];
+}
+export interface WorkspaceEnvironmentStoreLike {
+    mainDirectory?(id: unknown): string;
+    get?(id: unknown): WorkspaceEnvironmentLike | undefined;
+}
+export interface WorkspacePathEntryLike {
+    /** DSH v2：直接挂在 Workspace 上；v3 已移除 */
+    path?: unknown;
+    /** DSH v3（0.4.0+）：默认环境 id，主目录经 registry.environments 解析 */
+    defaultEnvironmentId?: unknown;
+}
+/**
+ * 解析工作区记录的主目录路径（DSH v2/v3 唯一真源）。
+ *
+ * - v2：直接使用非空字符串 `entry.path`；
+ * - v3（0.4.0+）：通过 `environments.mainDirectory(defaultEnvironmentId)` 解析，
+ *   缺失或失败时回退到 `environments.get(id)?.resources[0]`（要求 `kind === 'dir'` 且非空）；
+ * - legacy：仅在 `entry.path === ''` 且无 `defaultEnvironmentId` 且无解析异常时保留空串兜底。
+ */
+export declare function resolveWorkspacePath(environments: WorkspaceEnvironmentStoreLike | null | undefined, entry: WorkspacePathEntryLike): {
+    path: string;
+} | {
+    cause?: unknown;
+};
 /** `ctx.get('workspaceRegistry')` 的结构窄化（本仓 core 不 import @deepseek-ai/*）。 */
 export interface WorkspaceRegistryLike {
     list?: () => unknown;
     /** DSH 的「按规范目录路径解析工作区」：目录不存在时在 realpath 阶段拒绝；目录存在但无人认领返回 undefined。 */
     resolveByPath?: (path: string) => Promise<unknown>;
+    /** DSH v3（0.4.0+）：环境存储，用于按 defaultEnvironmentId 解析主目录 */
+    readonly environments?: WorkspaceEnvironmentStoreLike | null;
 }
 /** 归位成功的两种情形（都经 `list()` 复核过）。 */
 export type WorkspaceAttachSuccessReason = 

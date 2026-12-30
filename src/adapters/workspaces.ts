@@ -90,7 +90,12 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
   readonly portability = 'platformSpecific' as const;
 
   async export(ctx: HostContext, options: ExportOptions): Promise<ExportSection<WorkspacesSection>> {
-    const records = await ctx.workspace.listRecords();
+    const listed = typeof ctx.workspace.listRecordsWithWarnings === 'function'
+      ? await ctx.workspace.listRecordsWithWarnings()
+      : { records: await ctx.workspace.listRecords(), warnings: [] };
+    // An incomplete project inventory cannot be used to infer remote removals.
+    if (options.projectConfigOnly && listed.warnings.length) throw new Error(listed.warnings.join('\n'));
+    const records = listed.records;
     // Phase 1 条目级选择：单元 = 一条工作区记录（id 与导入侧 `workspace:<id>` 一致）
     const allow = options.includeItems?.['workspaces'];
     const kept = allow === undefined ? records : records.filter((r) => allow.includes('workspace:' + r.id));
@@ -114,7 +119,7 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
         ...(pinned.ids === undefined ? {} : { pinnedSessionIds: pinned.ids }),
       },
       counts: { workspaces: kept.length },
-      warnings: [...archived.warnings, ...pinned.warnings],
+      warnings: [...listed.warnings, ...archived.warnings, ...pinned.warnings],
     };
   }
 
@@ -325,6 +330,14 @@ export class WorkspacesAdapter implements ConfigAdapter<WorkspacesSection> {
           if (w?.projectFiles !== undefined && (!Array.isArray(w.projectFiles) || w.projectFiles.length > 10000
             || !w.projectFiles.every(validProjectFile) || new Set(w.projectFiles.map(file => file.path)).size !== w.projectFiles.length)) {
             issues.push({ path: 'workspaces.projectFiles', message: msg('adapter.workspaceFileUnavailable', { path: String(w.id) }), severity: 'error' });
+          }
+          if (w !== null && typeof w === 'object' && typeof w.id === 'string' && w.path === undefined) {
+            issues.push({
+              path: 'workspaces[]',
+              message: msg('adapter.validate.workspaceMissingPath', { id: w.id }),
+              severity: 'error',
+            });
+            continue;
           }
           if (w === null || typeof w !== 'object' || typeof w.id !== 'string' || typeof w.path !== 'string') {
             issues.push({ path: 'workspaces[]', message: msg('adapter.validate.workspaceIdentity'), severity: 'error' });

@@ -14,6 +14,10 @@ export declare class DshWorkspaceFacade implements WorkspaceFacade {
     constructor(ctx: ServiceGetter, msg?: MsgFunc);
     private registry;
     listRecords(): Promise<WorkspaceRecord[]>;
+    listRecordsWithWarnings(): Promise<{
+        records: WorkspaceRecord[];
+        warnings: string[];
+    }>;
     writeRecord(record: WorkspaceRecord): Promise<void>;
     removeRecord(id: string): Promise<void>;
     /**

@@ -124,39 +124,12 @@ test('exports["./schema"] 指向 lib/schema/index.{js,d.ts}（而非纯类型产
 });
 /* ---------------------------------- P-3: DSH peer 范围（issue #53，2026-09） */
 
-/**
- * DSH ≥ 0.1.7 的兼容闸（`@deepseek-ai/dsh-app-boot` 的 `evaluatePluginCompatibility`）对每一条
- * 形如 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*` 的 peer 逐个跑
- * `semver.satisfies(runtimeVersion, range, { includePrerelease: true })`，任一不满足 → 整份 bundle
- * 在启动时被跳过（stderr 只多一行 skipping profile bundle，进程照常起来、功能静默消失）。
- *
- * 为什么不能用「带预发布版的 caret」：semver 会给它补一个 `-0` 上界 ——
- *   validRange('^0.1.0-rc.6') === '>=0.1.0-rc.6 <0.2.0-0'
- * 于是 0.2.0 的任何预发布版（含 0.2.0-rc.1）都落在区间外 → 0.2 线整体被闸掉。
- *
- * 现行区间（显式上下界，`-0` 锚住整条 0.2 线的上界）：
- *   >=0.1.0-rc.6 <0.3.0-0
- * 实测（DSH 自带 semver，与闸门同一份实现）：
- *   0.1.0-rc.5 ✗ ｜ 0.1.0-rc.6 ✓ ｜ 0.1.5-rc.2 ✓ ｜ 0.1.7-rc.2 ✓ ｜ 0.2.0-rc.1 ✓ ｜ 0.2.0 ✓
- *   0.3.0-0 ✗ ｜ 0.3.0-rc.1 ✗ ｜ 1.0.0 ✗
- * 另用 dsh-app-boot@0.2.0-rc.1 的 `evaluatePluginCompatibility` 真跑过本插件 manifest：
- *   改前（^0.1.0-rc.6）+ runtime 0.2.0-rc.1 → INCOMPATIBLE（14 条 peer 全中）；
- *   改后 + runtime 0.1.5-rc.1 / 0.1.7-rc.2 / 0.2.0-rc.1 → 全部 COMPATIBLE。
- */
-const DSH_PEER_RANGE = '>=0.1.0-rc.6';
+// The fork builds and runs against the first supported RC.
+const DSH_PEER_RANGE = '>=0.4.0-rc.2';
+const DSH_PEER_COUNT = 15;
 
-/**
- * DSH peer 条数期望值（**恒定**，不是下界）。
- *
- * 2026-10-12（captain 授权）：15 → 16 —— 宿主斜杠命令 /rollback 需要
- * `@deepseek-ai/dsh-commands` 的注册契约，故把它加进 peerDependencies（optional: true，
- * 未组合该服务的部署照常启动）。判据不变：条数恒定 + 每条都是显式上下界；
- * 放宽成 `>= 15` 会让「悄悄多加一条 peer」失去守卫。
- */
-const DSH_PEER_COUNT = 16;
-
-test('P-3: DSH peers use open lower bounds and the host version gate stays unrestricted', () => {
-  assert.equal(pkg.engines?.dsh, '*');
+test('P-3: DSH peers use open lower bounds and the host version gate matches the SDK', () => {
+  assert.equal(pkg.engines?.dsh, DSH_PEER_RANGE);
   const dshPeers = Object.entries(pkg.peerDependencies ?? {})
     .filter(([name]) => name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-'));
   assert.equal(
@@ -165,13 +138,13 @@ test('P-3: DSH peers use open lower bounds and the host version gate stays unres
     `DSH peer 应恒为 ${DSH_PEER_COUNT} 条，实际 ${dshPeers.length}: ${dshPeers.map(([n]) => n).join(', ')}`,
   );
   for (const [name, range] of dshPeers) {
-    assert.match(range, /^>=\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, `${name}: ${range}`);
+    assert.equal(range, DSH_PEER_RANGE, name);
   }
 });
 
 test('P-3: compatibility ranges have a lower bound without an upper bound', () => {
   const shape = /^>=\d+\.\d+\.\d+-[0-9A-Za-z.-]+$/;
-  assert.match(DSH_PEER_RANGE, shape, '必须是「显式下界 + -0 上界」形态');
+  assert.match(DSH_PEER_RANGE, shape, '必须是「显式下界」形态');
   assert.ok(!/[\^~]/.test(DSH_PEER_RANGE), '区间不得使用 caret / tilde');
   // 变异验证：被禁形态必须真的不匹配，否则这条规则形同虚设
   for (const bad of ['^0.1.0-rc.6', '~0.1.0-rc.6', '^0.2.0-rc.1', '>=0.1.0-rc.6 <0.3.0']) {

@@ -5806,6 +5806,67 @@ declare namespace StandardSchemaV1 {
   /** Infers the output type of a Standard. */
   type InferOutput<Schema extends StandardTypedV1> = StandardTypedV1.InferOutput<Schema>;
 }
+/**
+ * Base class for services that expose a named API on `ctx`.
+ *
+ * Subclasses call `super(ctx, name)` from their constructor. The service is
+ * registered immediately and is automatically removed with the owning fiber.
+ */
+declare abstract class Service<out T = never> {
+  protected ctx: Context;
+  /** Symbol key of an instance method run after construction (class plugins). */
+  static readonly init: unique symbol;
+  /** Symbol key of the availability predicate passed to `ctx.provide()`. */
+  static readonly check: unique symbol;
+  /** Symbol key of the call body making a service callable (e.g. `ctx.logger()`). */
+  static readonly invoke: unique symbol;
+  /** Symbol key of the phantom intercept-metadata type parameter. */
+  static readonly metadata: unique symbol;
+  /** Symbol key of the helper deriving an extended service instance. */
+  static readonly extend: unique symbol;
+  /** Symbol key of the tracker metadata used for context tracing. */
+  static readonly tracker: unique symbol;
+  /** Symbol key of the intercept-metadata merge hook below. */
+  static readonly mergeIntercept: unique symbol;
+  /** Symbol key of the intercept-metadata resolution helper below. */
+  static readonly resolveIntercept: unique symbol;
+  [symbols.metadata]: T;
+  /** The service name this instance is registered under. */
+  name: string;
+  /**
+   * Register this instance as `name` in the current context.
+   *
+   * Calls `ctx.reflect.provide(name, this, this[Service.check])`, so the
+   * service is unregistered automatically when the owning fiber unloads.
+   * Services with a `[Service.invoke]` body return a callable instance.
+   *
+   * @param ctx — the context to register in (stored as `this.ctx`).
+   * @param name — the service name; defaults to the static `provide` field.
+   */
+  constructor(ctx: Context, name: string);
+  protected [symbols.filter](ctx: Context): boolean;
+  protected [symbols.extend](props?: any): any;
+  /**
+   * Merge intercept metadata values, lowest precedence first.
+   *
+   * Override to customize merging; the default is a shallow `Object.assign`.
+   *
+   * @param values — the metadata values in increasing precedence.
+   * @returns the merged metadata.
+   */
+  [symbols.mergeIntercept](...values: T[]): T;
+  /**
+   * Resolve the intercept metadata visible to the current caller.
+   *
+   * The metadata injected by the fiber that admits the access applies first,
+   * then intercepts added by ancestor contexts, closest to the root first.
+   * The values are combined with `[Service.mergeIntercept]`.
+   *
+   * @returns the merged metadata.
+   */
+  [symbols.resolveIntercept](): T;
+  static [Symbol.hasInstance](instance: any): boolean;
+}
 /** Ordered collection of disposable values with O(1) deletion by value. */
 declare class DisposableList<T extends WeakKey> {
   private sn;
@@ -5823,20 +5884,22 @@ declare const symbols: {
   caller: symbol;
   receiver: symbol;
   original: symbol;
-  metadata: symbol;
+  decorator: symbol;
   initHooks: symbol;
   checkProto: symbol;
+  root: typeof Context.root;
   effect: typeof Context.effect;
   filter: typeof Context.filter;
   isolate: typeof Context.isolate;
   intercept: typeof Context.intercept;
   init: typeof Service.init;
   check: typeof Service.check;
-  config: typeof Service.config;
   invoke: typeof Service.invoke;
+  metadata: typeof Service.metadata;
   extend: typeof Service.extend;
   tracker: typeof Service.tracker;
-  resolveConfig: typeof Service.resolveConfig;
+  mergeIntercept: typeof Service.mergeIntercept;
+  resolveIntercept: typeof Service.resolveIntercept;
 };
 /**
  * Service dependency declaration accepted by plugins and the `@Inject`
@@ -5848,7 +5911,7 @@ declare const symbols: {
 type Inject<M = Dict> = (keyof M)[] | { [K in keyof M]?: M[K]; };
 /** Context keys that correspond to services with typed intercept config. */
 type InjectKey = keyof { [K in keyof Context & string as Context[K] extends {
-  [symbols.config]: any;
+  [symbols.metadata]: any;
 } ? K : never]: any; };
 /**
  * Decorator for declaring service dependencies on classes or class methods.
@@ -5858,11 +5921,11 @@ type InjectKey = keyof { [K in keyof Context & string as Context[K] extends {
  */
 /**
  * @param name — the required service name.
- * @param config — optional intercept config applied for that service.
+ * @param config — optional intercept metadata injected for that service.
  * @returns the class or method decorator.
  */
 declare function Inject<K extends InjectKey>(name: K, config?: Context[K] extends {
-  [symbols.config]: infer T;
+  [symbols.metadata]: infer T;
 } ? T : never): (value: any, decorator: ClassDecoratorContext<any> | ClassMethodDecoratorContext<any>) => void;
 /** Utilities for normalizing plugin dependency declarations. */
 declare namespace Inject {
@@ -6106,9 +6169,9 @@ declare namespace Property {
   interface Accessor {
     /** Discriminator. */
     type: 'accessor';
-    /** Compute the property value; `error` carries the caller stack for diagnostics. */
+    /** Compute the property value; throwing `error`, a stack-less placeholder, makes the access throw a native `Error` with its message and the caller stack. */
     get: (this: Context, receiver: any, error: Error) => any;
-    /** Optional setter; return `false` to reject the write. */
+    /** Optional setter; return `false` to reject the write. Throwing `error`, the same placeholder as `get` receives, throws a native `Error` at the caller. */
     set?: (this: Context, value: any, receiver: any, error: Error) => boolean;
   }
 }
@@ -6161,7 +6224,7 @@ declare class ReflectService {
    *
    * @param name — the service name.
    * @param value — the new service value.
-   * @param error — carrier for the caller stack in diagnostics.
+   * @param error — the context proxy's stack-less access-failure placeholder; unused.
    * @returns `true` on success.
    * @throws when `name` was never provided, or was provided by another fiber.
    */
@@ -6192,6 +6255,13 @@ declare class ReflectService {
    * @returns a disposer that removes the accessor.
    */
   accessor(name: string, options: Omit<Property.Accessor, 'type'>): Disposable<Promise<void>>;
+  /**
+   * Expose `name:key` as `ctx[name][key]` in the accessing context.
+   *
+   * @param name — the namespace prefix.
+   * @returns a disposer removing the namespace accessor.
+   */
+  namespace(name: string): Disposable<Promise<void>>;
   /**
    * Expose selected members of a service directly on `ctx`.
    *
@@ -6296,6 +6366,7 @@ declare class Fiber {
   readonly _disposables: DisposableList<Disposable<any>>;
   protected context: Context;
   private _error;
+  private _execution;
   private _revision;
   private _configRevision;
   private _effectiveConfig;
@@ -6322,6 +6393,19 @@ declare class Fiber {
    * @throws {CordisError} `INACTIVE_EFFECT` when the fiber's uid has been cleared.
    */
   assertActive(): void;
+  private get _isRunning();
+  /**
+   * Abort signal for this fiber, aborted when the fiber starts unloading.
+   */
+  get signal(): AbortSignal;
+  /**
+   * Run `callback` as an active task on this fiber, delaying effect disposal during unloading until the task settles.
+   *
+   * @param callback — the task body, invoked immediately.
+   * @returns a promise for the task's result.
+   * @throws {CordisError} `INACTIVE_EFFECT` when the fiber is not running.
+   */
+  task<T>(callback: () => Awaitable<T>): Promise<T>;
   private _execute;
   /**
    * Register a cleanup-aware effect on this fiber.
@@ -6424,6 +6508,11 @@ declare module './context.ts' {
     /**
      * Dispatch an event synchronously, ignoring listener return values.
      *
+     * Every listener still registered when its turn comes runs even when one
+     * throws; their synchronous errors are thrown together as one
+     * `AggregateError` afterwards, and a rejected promise returned by a
+     * listener is logged through its logger instead.
+     *
      * @param name — the event name.
      * @param args — arguments passed to every listener.
      */
@@ -6468,19 +6557,19 @@ declare module './context.ts' {
      *
      * @param name — the event name to listen for.
      * @param listener — called with the dispatch arguments.
-     * @param options — listener options; a boolean is shorthand for `prepend`.
+     * @param options — listener options.
      * @returns a disposer removing the listener; `true` if it was still registered.
      */
-    on<K extends keyof Events>(name: K, listener: Events[K], options?: boolean | EventOptions): () => boolean;
+    on<K extends keyof Events>(name: K, listener: Events[K], options?: EventOptions): () => boolean;
     /**
      * Same as `on()`, but the listener disposes itself after its first call.
      *
      * @param name — the event name to listen for.
      * @param listener — called at most once with the dispatch arguments.
-     * @param options — listener options; a boolean is shorthand for `prepend`.
+     * @param options — listener options.
      * @returns a disposer removing the listener; `true` if it was still registered.
      */
-    once<K extends keyof Events>(name: K, listener: Events[K], options?: boolean | EventOptions): () => boolean;
+    once<K extends keyof Events>(name: K, listener: Events[K], options?: EventOptions): () => boolean;
   }
 }
 /** Options accepted by `ctx.on()` and `ctx.once()`. */
@@ -6494,6 +6583,8 @@ interface EventOptions {
 interface Hook extends EventOptions {
   ctx: Context;
   callback: (...args: any[]) => any;
+  /** Set once the listener is unregistered; an active dispatch snapshot skips it. */
+  removed?: boolean;
 }
 /**
  * Event bus installed as `ctx.events` and mixed into every context.
@@ -6508,10 +6599,14 @@ declare class EventsService {
   private _resolve;
   /**
    * Resolve bound callbacks using the event's context filter.
+   *
+   * DSH retains callback enumeration so a caller can contain each observer
+   * failure separately. A callback whose listener was unregistered before it
+   * is called does not run; in `waterfall` mode it calls `next` instead.
+   *
    * @param type Dispatch mode reported to observers.
    * @param args Dispatch arguments, consumed through the event name.
    * @returns Matching callbacks bound to the dispatch receiver.
-   * DSH retains callback enumeration for per-listener error containment.
    */
   dispatch(type: string, args: any[]): ((...args: any[]) => any)[];
   /**
@@ -6523,6 +6618,10 @@ declare class EventsService {
   parallel(...args: any[]): Promise<void>;
   /**
    * Run listeners synchronously without waiting for returned promises.
+   *
+   * Every listener runs: a synchronous throw is collected and rethrown as one
+   * {@link AggregateError} after the remaining listeners, while a rejected
+   * promise returned by a listener is logged through that listener's logger.
    *
    * @param args — optional `this`, the event name, then listener arguments.
    */
@@ -6562,19 +6661,19 @@ declare class EventsService {
    *
    * @param name — the event name to listen for.
    * @param listener — called with the dispatch arguments.
-   * @param options — listener options; a boolean is shorthand for `prepend`.
+   * @param options — listener options.
    * @returns a disposer removing the listener; `true` if it was still registered.
    */
-  on(name: string | symbol, listener: (...args: any) => any, options?: boolean | EventOptions): any;
+  on(name: string | symbol, listener: (...args: any) => any, options?: EventOptions): any;
   /**
    * Register an event listener that disposes itself after the first call.
    *
    * @param name — the event name to listen for.
    * @param listener — called at most once with the dispatch arguments.
-   * @param options — listener options; a boolean is shorthand for `prepend`.
+   * @param options — listener options.
    * @returns a disposer removing the listener; `true` if it was still registered.
    */
-  once(name: string | symbol, listener: (...args: any) => any, options?: boolean | EventOptions): any;
+  once(name: string | symbol, listener: (...args: any) => any, options?: EventOptions): any;
 }
 /**
  * Built-in framework events used by core services and extension points.
@@ -6621,11 +6720,6 @@ interface Events {
   'internal/listener'(this: Context, name: string, listener: any, prepend: boolean): void;
   /** An event is being dispatched to listeners (fired for non-internal events only). */
   'internal/dispatch'(mode: DispatchMode, name: string | symbol, args: any[], thisArg: any): void;
-}
-declare module './context.ts' {
-  interface Intercept {
-    logger: LoggerService.Intercept;
-  }
 }
 /** Logger method name and severity category. */
 type LoggerType = 'error' | 'info' | 'warn' | 'debug';
@@ -6691,6 +6785,7 @@ interface LoggerService extends Record<LoggerType, LoggerMethod> {
  * directly to log with the current fiber-derived name.
  */
 declare class LoggerService {
+  [symbols.metadata]: LoggerService.Intercept;
   bufferSize: number;
   buffer: Message[];
   ctx: Context;
@@ -6705,9 +6800,13 @@ declare class LoggerService {
    * @returns a disposer that removes the exporter.
    */
   exporter(exporter: Exporter): Disposable<Promise<void>>;
-  private _resolveConfig;
   [symbols.invoke](name?: string): Logger;
 }
+/**
+ * The properties `N:foo` of `C`, exposed as the properties `foo` of an object.
+ * Properties whose remaining names contain a colon are excluded.
+ */
+type Namespace<C, N extends string> = { [K in keyof C as K extends `${N}:${infer R}` ? R extends `${string}:${string}` ? never : R : never]: C[K]; };
 /**
  * Public shape of a Cordis context.
  *
@@ -6716,12 +6815,12 @@ declare class LoggerService {
  * be read from `ctx`.
  */
 interface Context {
+  /** The root context of the application; every child context shares it. */
+  [symbols.root]: this;
   /** Isolation map: service name → scope label. Lookups for a name resolve within its label. */
   [symbols.isolate]: Dict<symbol>;
-  /** Intercept map: service name → config merged into that service's per-plugin config. */
+  /** Intercept map: service name → intercept metadata merged into that service's resolved metadata. */
   [symbols.intercept]: Dict;
-  /** The root context of the application (every child context shares it). @experimental */
-  root: this;
   /** Base URL used to resolve relative plugin/module specifiers, if the runtime sets one. */
   baseUrl?: string | undefined;
   /** The event bus. Its methods are also mixed onto `ctx` (`ctx.on`, `ctx.emit`, ...). */
@@ -6732,6 +6831,8 @@ interface Context {
   reflect: ReflectService;
   /** The plugin registry. Its methods are mixed onto `ctx` (`ctx.plugin`, `ctx.inject`). */
   registry: RegistryService;
+  /** Namespace accessor exposing `std:*` services as `ctx.std.*`. */
+  std: Namespace<this, 'std'>;
 }
 /**
  * Root and child dependency containers for Cordis plugins.
@@ -6741,13 +6842,15 @@ interface Context {
  * contexts without mutating their parent.
  */
 declare class Context {
+  /** Symbol key of the root context: `ctx[Context.root]` is the application's root context, shared by every child context. */
+  static readonly root: unique symbol;
   /** Symbol key under which a disposer exposes its {@link EffectMeta} diagnostics tree. */
   static readonly effect: unique symbol;
   /** Symbol key for a context's listener filter, consulted on every event dispatch. */
   static readonly filter: unique symbol;
-  /** Symbol key of the isolation map (see the `Context[symbols.isolate]` property). */
+  /** Symbol key of the isolation map: `ctx[Context.isolate]` maps each service name to its scope label. */
   static readonly isolate: unique symbol;
-  /** Symbol key of the intercept map (see the `Context[symbols.intercept]` property). */
+  /** Symbol key of the intercept map: `ctx[Context.intercept]` maps each service name to its intercept metadata. */
   static readonly intercept: unique symbol;
   /**
    * Returns true for Cordis context proxies and context prototypes.
@@ -6778,6 +6881,9 @@ declare class Context {
    * resolve against the new label instead of the parent's, so a different
    * implementation can be provided without affecting the parent scope.
    * Passing the same `label` to two `isolate()` calls joins their scopes.
+   * The returned context and plugins started below it never fall back to the
+   * enclosing plugin's injected `name`, even when `label` equals the parent's
+   * label; until a provider in the new scope supplies `name`, reading it throws.
    *
    * @param name — the service name to isolate.
    * @param label — scope label to join; defaults to a fresh unique symbol.
@@ -6785,73 +6891,22 @@ declare class Context {
    */
   isolate(name: string, label?: symbol): this;
   /**
-   * Add service-specific intercept config for plugins started below this
+   * Add service-specific intercept metadata for plugins started below this
    * context.
    *
    * Plugins loaded under the returned context see `config` merged into the
-   * service's resolved config (ancestor entries first; see
-   * `Service[symbols.resolveConfig]`). The parent context is not affected.
+   * service's resolved intercept metadata (injected metadata first, then
+   * ancestor intercepts; see `Service[symbols.resolveIntercept]`). The parent
+   * context is not affected.
    *
-   * @param name — the service name whose config to intercept.
-   * @param config — the intercept config to merge for that service.
+   * @param name — the service name whose metadata to intercept.
+   * @param config — the intercept metadata to merge for that service.
    * @returns a child context carrying the additional intercept entry.
    */
   intercept<K extends InjectKey>(name: K, config: Context[K] extends {
-    [symbols.config]: infer T;
+    [symbols.metadata]: infer T;
   } ? T : never): this;
   intercept(name: string, config: any): this;
-}
-/**
- * Base class for services that expose a named API on `ctx`.
- *
- * Subclasses call `super(ctx, name)` from their constructor. The service is
- * registered immediately and is automatically removed with the owning fiber.
- */
-declare abstract class Service<out T = never> {
-  protected ctx: Context;
-  /** Symbol key of an instance method run after construction (class plugins). */
-  static readonly init: unique symbol;
-  /** Symbol key of the availability predicate passed to `ctx.provide()`. */
-  static readonly check: unique symbol;
-  /** Symbol key of the phantom intercept-config type parameter. */
-  static readonly config: unique symbol;
-  /** Symbol key of the call body making a service callable (e.g. `ctx.logger()`). */
-  static readonly invoke: unique symbol;
-  /** Symbol key of the helper deriving an extended service instance. */
-  static readonly extend: unique symbol;
-  /** Symbol key of the tracker metadata used for context tracing. */
-  static readonly tracker: unique symbol;
-  /** Symbol key of the intercept-config resolution helper below. */
-  static readonly resolveConfig: unique symbol;
-  [symbols.config]: T;
-  /** The service name this instance is registered under. */
-  name: string;
-  /**
-   * Register this instance as `name` in the current context.
-   *
-   * Calls `ctx.reflect.provide(name, this, this[Service.check])`, so the
-   * service is unregistered automatically when the owning fiber unloads.
-   * Services with a `[Service.invoke]` body return a callable instance.
-   *
-   * @param ctx — the context to register in (stored as `this.ctx`).
-   * @param name — the service name; defaults to the static `provide` field.
-   */
-  constructor(ctx: Context, name: string);
-  protected [symbols.filter](ctx: Context): boolean;
-  protected [symbols.extend](props?: any): any;
-  /**
-   * Merge intercept config from ancestors with optional base and head values.
-   *
-   * Entries added closer to the root apply first; `base` is prepended and
-   * `head` appended. Uses `Config.merge` when the service declares one,
-   * otherwise a shallow `Object.assign`.
-   *
-   * @param base — lowest-precedence config merged before all intercepts.
-   * @param head — highest-precedence config merged after all intercepts.
-   * @returns the merged config.
-   */
-  [symbols.resolveConfig](base?: T, head?: T): T;
-  static [Symbol.hasInstance](instance: any): boolean;
 }
 /** The slot runtime is bundled by DSH; its former standalone package is retired. */
 type ClientContext = Context & {

@@ -245,27 +245,21 @@ test('t6b 缺 cwd 或只有 0 字节 mcp 配置时：0 字节配置报码，会�
   }
 });
 
-const REAL_GEMINI = path.join(os.homedir(), '.gemini');
-const realStat = await fs.stat(REAL_GEMINI).catch(() => null);
-
 test(
-  't7 真机取样：本机 ~/.gemini 的两个 mcp_config.json（实测 0 字节）→ 报码、无分区、不抛',
-  { skip: realStat === null ? '本机无 ~/.gemini' : false },
-  async () => {
-    const read = await readAntigravity({ geminiDir: resolveGeminiHome({ homeDir: os.homedir() }).dir });
+  't7 两个空的 mcp_config.json 报告原因且无分区',
+  async (t) => {
+    const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dcm-empty-mcp-'));
+    t.after(() => fs.rm(homeDir, { recursive: true, force: true }));
+    for (const name of ['config', 'antigravity']) {
+      const dir = path.join(homeDir, '.gemini', name);
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, 'mcp_config.json'), '');
+    }
+    const read = await readAntigravity({ geminiDir: resolveGeminiHome({ homeDir }).dir });
     assert.equal(read.found, true);
     read.input.targetSessionFormatVersion = 3;
     const result = convertAntigravity(read.input);
-    const sessionCount = (result.sections.find((s) => s.sectionId === 'sessions')?.files ?? []).length;
-    if (sessionCount > 0) {
-      assert.ok(result.sections.some((s) => s.sectionId === 'workspaces'), '有会话就必须有工作区');
-    }
-    // 本机实测两个文件都是 0 字节 → 必须报码而不是产出空分区；若将来用户填了真实配置，这里仍必须合法
-    for (const s of read.input.readFindings ?? []) {
-      assert.equal(typeof s.code, 'string');
-    }
-    if (result.sections.length === 0) {
-      assert.ok(result.skipped.some((s) => s.code === 'source-empty-file'), '没有分区时必须能解释原因');
-    }
+    assert.equal(result.sections.length, 0);
+    assert.ok(result.skipped.some((s) => s.code === 'source-empty-file'), '两个空文件应报告 source-empty-file');
   },
 );

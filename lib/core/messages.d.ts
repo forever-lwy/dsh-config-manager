@@ -215,6 +215,7 @@ export declare const zh: {
     readonly 'host.syncPullTimeout': '同步拉取超时（5 分钟）：请检查网络与仓库可达性后重试';
     readonly 'host.syncStatusTimeout': '同步状态读取超时（10 秒）：DSH 凭据服务或工作副本自检没有在预算内返回，请重试';
     readonly 'host.workspaceUnavailable': 'workspaceRegistry 服务不可用，无法写入工作区';
+    readonly 'host.workspaceSkippedUnresolvable': '已跳过无法解析目录路径的工作区 {id}：{reason}';
     readonly 'host.workspaceMissingTarget': '目标机不存在工作区 {id}（无法登记会话）';
     readonly 'host.workspaceArchiveUnavailable': '宿主未暴露会话归档能力，归档状态未恢复';
     readonly 'adapter.workspaceArchiveUnreadable': '未能读取会话归档集（本次备份不含归档状态）：{msg}';
@@ -432,6 +433,7 @@ export declare const zh: {
     readonly 'adapter.validate.hasValueFalse': '值未导出，hasValue 必须为 false';
     readonly 'adapter.validate.serverName': 'server 记录必须含非空 serverName';
     readonly 'adapter.validate.workspaceIdentity': 'workspace 记录必须含字符串 id 与 path';
+    readonly 'adapter.validate.workspaceMissingPath': 'workspace 记录 "{id}" 缺少 path 字段（常见于 DSH 0.4.0+ / v3 下旧版导出的损坏备份，无法直接恢复，请升级后重新导出）';
     readonly 'adapter.validate.missingValue': '缺少 value';
     readonly 'sync.denySensitiveSection': '同步拒绝携带敏感分区 {section}（secret 值永不参与同步）';
     readonly 'sync.sectionFailed': '分区 {adapter} 导出失败: {reason}';
